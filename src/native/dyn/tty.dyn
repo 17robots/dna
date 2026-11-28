@@ -1,7 +1,6 @@
-// Linux/glibc terminal ownership. Signal handlers use only lock-free atomics
-// and async-signal-safe libc operations; layouts match the native ABI probe.
-struct TtySize { rows, columns, width, height: u16 }
-
+// The editor's own terminal: enter and leave, input, size and suspend. The
+// platform files own the session (tty_unix.dyn through std/terminal,
+// tty_windows.dyn through console records); this file keeps the C ABI.
 tty_active: sync.AtomicU32 = sync.AtomicU32{}
 tty_resize_pending: sync.AtomicU32 = sync.AtomicU32{}
 tty_input: i32 = 0
@@ -10,7 +9,6 @@ tty_wake_descriptor: i32 = 0
 tty_registered: bool = false
 tty_handoff_flag: [8]u8
 tty_handoff_session: [4096]u8
-tty_command_line: [65536]u8
 
 fn tty_write_all(bytes: *const u8, length: usize) {
   if length > 0 {
@@ -19,19 +17,10 @@ fn tty_write_all(bytes: *const u8, length: usize) {
 }
 pub fn dna_tty_leave() {
   if sync.exchange_u32(&tty_active, 0) == 0 { return }
-  sequence: str = "\x1b[<u\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l"
-  tty_write_all(&sequence[0], sequence.len)
   tty_leave_host()
 }
 fn tty_exit_handler() {
   dna_tty_leave()
-}
-fn tty_fatal(number: i32) {
-  dna_tty_leave()
-  tty_fatal_host(number)
-}
-fn tty_resize(number: i32) {
-  sync.store_u32(&tty_resize_pending, 1)
 }
 pub fn dna_tty_enter() i32 {
   native_initialize()
@@ -47,8 +36,6 @@ pub fn dna_tty_enter() i32 {
     tty_registered = true
     tty_register_handlers()
   }
-  sequence: str = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[>1u"
-  tty_write_all(&sequence[0], sequence.len)
   return 1
 }
 pub fn dna_tty_size(columns: *i32, rows: *i32) i32 {
@@ -63,46 +50,29 @@ pub fn dna_tty_resized() i32 {
 pub fn dna_tty_read(buffer: *u8, capacity: i32, timeout: i32) i32 {
   return tty_read_host(buffer, capacity, timeout)
 }
-fn tty_read_posix(buffer: *u8, capacity: i32, timeout: i32) i32 {
-  native_initialize()
-  targets: [2]PollDescriptor = [PollDescriptor{fd: tty_input, events: 1}, PollDescriptor{fd: tty_wake_descriptor, events: 1}]
-  count: usize = 1
-  if tty_wake_descriptor >= 0 {
-    count = 2
-  }
-  if proc_poll(&targets[0], count, timeout) <= 0 { return 0 }
-  if tty_wake_descriptor >= 0 && (targets[1].returned & 1) != 0 {
-    drained: u64 = 0
-    for proc_read_raw(tty_wake_descriptor, #cast(*u8, &drained), 8) > 0 {}
-    if (targets[0].returned & 1) == 0 { return -2 }
-  }
-  if (targets[0].returned & 24) != 0 { return -1 }
-  received := proc_read_raw(tty_input, buffer, #cast(usize, capacity))
-  if received < 0 {
-    if rec_errno().* == 4 || rec_retry() { return 0 }
-    return -1
-  }
-  if received == 0 { return -1 }
-  return #cast(i32, received)
-}
 pub fn dna_tty_write(bytes: *const u8, length: usize) {
   native_initialize()
   if tty_output >= 0 {
     tty_write_all(bytes, length)
   }
 }
+// Restarts this executable in the other frontend: its own --long flags,
+// except --tui and --gui, then the handoff flag. The session file is passed
+// as DNA_HANDOFF.
 pub fn dna_handoff_run() {
   if tty_handoff_flag[0] == 0 { return }
-  arguments: [256]*const u8
+  arena := mem.arena_alloc(262144)
+  defer mem.arena_release(arena)
+  empty: [][]const u8
+  given := process_lib.arguments(arena) catch empty
+  arguments := mem.push_array<*const u8>(arena, given.len + 3)
   count: usize = 0
-  length: isize = 0
-  length = tty_arguments()
-  at: usize = 0
-  for length > 0 && at < #cast(usize, length) && count < 250 {
-    argument := &tty_command_line[at]
-    at += string_length(argument) + 1
-    if count == 0 || (#slice(argument, 2)[0] == 45 && #slice(argument, 2)[1] == 45 && !install_equal(argument, "--tui") && !install_equal(argument, "--gui")) {
-      arguments[count] = argument
+  for argument in given {
+    if count == 0 || (argument.len >= 2 && argument[0] == 45 && argument[1] == 45 && !mem.equal(argument, "--tui") && !mem.equal(argument, "--gui")) {
+      text := mem.push_bytes(arena, argument.len + 1)
+      _ = mem.copy(text, argument)
+      text[argument.len] = 0
+      arguments[count] = &text[0]
       count += 1
     }
   }

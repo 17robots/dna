@@ -31,7 +31,7 @@ use arena_owner "./owned_arena"
 use buffer "./buffer"
 use workspace "./workspace"
 use files "./files"
-use fs "./fs"
+use fs "std/fs"
 use platform "./platform"
 extern fn fill "__memset_chk"(target:*u8,byte:i32,length:usize,room:usize) rawptr
 struct Terminal {handle:rawptr}
@@ -131,7 +131,7 @@ fn main() {
  check(clean.buffers[0].reload && !clean.buffers[0].patched)
  // Capture an actual small replacement in a document larger than the old
  // recovery threshold, then decode and apply the production restore branch.
- slot.file.stamp=fs.Stamp{valid:true,inode:11,size:#cast(u64,original),modify_seconds:13,modify_nanos:14}
+ slot.file.stamp=fs.Metadata{mode:0o100644,inode:11,size:#cast(u64,original),modified_seconds:13,modified_nanoseconds:14}
  middle:=original/2
  document.anchor=middle
  document.cursor=middle+3
@@ -160,10 +160,10 @@ fn main() {
  check(!restore_patch(&app,restored,&invalid,slot.file.stamp))
  // Missing baseline identity fails before submission, preserving the exact
  // previously encoded recovery record.
- slot.file.stamp.valid=false
+ slot.file.stamp.mode=0
  capture(&app)
  assert_retained(previous[..previous_length],2,&app)
- slot.file.stamp.valid=true
+ slot.file.stamp.mode=0o100644
  // Two distant one-byte edits span 40 MiB: capture records pieces of the
  // file plus only the new bytes, and restore rebuilds the same text.
  document.anchor=0
@@ -209,7 +209,7 @@ fixture += "\n" + block(helpers, "fn path_leaf_start(") + "\n" + block(helpers, 
 fixture += "\nconst RecoveryPatchLimit: usize = 4026531840\nconst RecoveryRecordLimit: usize = 4294967295\nconst RecoveryPiecesMinimum: usize = 1048576\n"
 restore_source = source[source.index("fn session_restore("):]
 fixture += '''
-fn restore_patch(app:*App,doc:*buffer.Document,saved:*const workspace.SavedBuffer,stamp:fs.Stamp) bool {
+fn restore_patch(app:*App,doc:*buffer.Document,saved:*const workspace.SavedBuffer,stamp:fs.Metadata) bool {
 ''' + block(restore_source, "if saved.patched {") + '''
  return true
 }
@@ -219,11 +219,10 @@ with tempfile.TemporaryDirectory(prefix="dna-recovery-capture-") as temporary:
     for module in ("buffer", "workspace", "owned_arena"):
         shutil.copytree(ROOT / "src" / module, stage / module)
     for name, contents in {
-        "fs": '''pub struct Stamp {inode:u64,size:u64,modify_seconds:u64,modify_nanos:u64,valid: bool}
-''',
-        "files": '''use fs "../fs"
-pub struct State {length:usize,stamp:fs.Stamp}
-pub fn saved_stamp(state:*const State) fs.Stamp {return state.stamp}
+        "files": '''use fs "std/fs"
+pub struct State {length:usize,stamp:fs.Metadata}
+pub fn saved_stamp(state:*const State) fs.Metadata {return state.stamp}
+pub fn known(stamp:fs.Metadata) bool {return stamp.mode != 0}
 pub fn name(state:*const State) []const u8 {return "/tmp/big.log"}
 ''',
         "platform": '''pub fn ticks() u64 {return 100}

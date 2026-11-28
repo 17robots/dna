@@ -1,72 +1,114 @@
 #target(family: unix)
+use terminal_lib "std/terminal"
+use signal_lib "std/process/signal"
 
 extern fn tty_atexit "atexit"(handler: fn()) i32
-
-extern fn tty_getattr "tcgetattr"(fd: i32, value: *TtyTermios) i32
-
-extern fn tty_setattr "tcsetattr"(fd: i32, action: i32, value: *const TtyTermios) i32
-
-extern fn tty_isatty "isatty"(fd: i32) i32
-
-extern fn tty_signal "signal"(number: i32, handler: fn(i32)) rawptr
-
-extern fn tty_sigaction "sigaction"(number: i32, action: *const TtySignalAction, old: rawptr) i32
-
-extern fn tty_raise "raise"(number: i32) i32
 
 extern fn tty_setenv "setenv"(key: *const u8, value: *const u8, overwrite: i32) i32
 
 extern fn tty_execv "execv"(path: *const u8, arguments: **const u8) i32
 
-tty_saved: TtyTermios = TtyTermios{}
+// std/terminal owns raw mode, the screen modes and their restore on a crash;
+// std/process/signal reports resizes and job control. The watch blocks its
+// signals on the entering thread, which is the main thread before any service
+// thread starts, so every later thread inherits the mask.
+tty_session: terminal_lib.Session
+tty_signals: signal_lib.Watch
 
 fn tty_enter_host() bool {
-  if tty_isatty(tty_input) == 0 || tty_isatty(tty_output) == 0 || tty_getattr(tty_input, &tty_saved) != 0 {
-    return false
+  modes := terminal_lib.Modes{
+    alternate_screen: true, hide_cursor: true, bracketed_paste: true,
+    mouse: true, mouse_motion: true, kitty_keyboard: true, crash_restore: true,
   }
-  raw := tty_saved
-  tty_make_raw(&raw)
-  if tty_setattr(tty_input, 2, &raw) != 0 { return false }
+  terminal_lib.enter(&tty_session, #cast(isize, tty_input), #cast(isize, tty_output), modes) catch { return false }
+  tty_entered()
+  if !tty_signals.active {
+    tty_signals = signal_lib.watch(signal_lib.Set{window_change: true, suspend: true, continue: true}) catch signal_lib.Watch{}
+  }
   return true
 }
 
+// After every enter: the session's crash handlers are in place, so the SIGBUS
+// guard goes on top and repairs a truncated mapping before they restore.
+fn tty_entered() {
+  map_guard_install()
+}
+
 fn tty_leave_host() {
-  _ = tty_setattr(tty_input, 2, &tty_saved)
+  // The cursor shape DNA may have set (DECSCUSR) is not a session mode.
+  shape: str = "\x1b[0 q"
+  tty_write_all(&shape[0], shape.len)
+  terminal_lib.leave(&tty_session) catch {}
+  signal_lib.close(&tty_signals)
 }
 
 fn tty_register_handlers() {
+  // exit() without leave still restores the terminal.
   _ = tty_atexit(tty_exit_handler)
-  fatal := tty_fatal_signals()
-  for number in fatal {
-    _ = tty_signal(number, tty_fatal)
-  }
-  // SIGBUS first tries to repair a truncated file mapping.
-  map_guard_install()
-  action := TtySignalAction{handler: tty_resize}
-  _ = tty_sigaction(28, &action, nil)
-}
-
-fn tty_fatal_host(number: i32) {
-  _ = tty_signal(number, nil)
-  _ = tty_raise(number)
 }
 
 fn tty_size_host(columns, rows: *i32) i32 {
-  size := TtySize{}
   fd := tty_output
   if fd < 0 {
     fd = 1
   }
-  if tty_ioctl(fd, TtyGetSize, #cast(rawptr, &size)) != 0 || size.columns == 0 || size.rows == 0 {
-    return 0
-  }
-  columns.* = size.columns
-  rows.* = size.rows
+  size := terminal_lib.size(#cast(isize, fd)) catch { return 0 }
+  if size.columns == 0 || size.rows == 0 { return 0 }
+  columns.* = #cast(i32, size.columns)
+  rows.* = #cast(i32, size.rows)
   return 1
 }
 
-fn tty_read_host(buffer: *u8, capacity, timeout: i32) i32 {
-  return tty_read_posix(buffer, capacity, timeout)
+// Suspend stops the job with the terminal restored; Continue and WindowChange
+// redraw at the current size. -2 wakes the reader without input.
+fn tty_signal_events() bool {
+  woke := false
+  for tty_signals.active {
+    kind := signal_lib.poll(&tty_signals) catch signal_lib.Kind.None
+    case kind {
+      .None => { break }
+      .Suspend => {
+        _ = tty_suspend_host()
+      }
+      _ => {}
+    }
+    sync.store_u32(&tty_resize_pending, 1)
+    woke = true
+  }
+  return woke
+}
+
+fn tty_read_host(buffer: *u8, capacity: i32, timeout: i32) i32 {
+  native_initialize()
+  targets: [3]PollDescriptor = [PollDescriptor{fd: tty_input, events: 1}, PollDescriptor{fd: -1, events: 1}, PollDescriptor{fd: -1, events: 1}]
+  if tty_wake_descriptor >= 0 {
+    targets[1].fd = tty_wake_descriptor
+  }
+  if tty_signals.active {
+    targets[2].fd = #cast(i32, tty_signals.handle)
+  }
+  if proc_poll(&targets[0], 3, timeout) <= 0 { return 0 }
+  woke := false
+  if (targets[1].returned & 1) != 0 {
+    drained: u64 = 0
+    for proc_read_raw(tty_wake_descriptor, #cast(*u8, &drained), 8) > 0 {}
+    woke = true
+  }
+  if (targets[2].returned & 1) != 0 && tty_signal_events() {
+    woke = true
+  }
+  if (targets[0].returned & 1) == 0 {
+    if woke { return -2 }
+    if (targets[0].returned & 24) != 0 { return -1 }
+    return 0
+  }
+  received := proc_read_raw(tty_input, buffer, #cast(usize, capacity))
+  if received < 0 {
+    if rec_errno().* == 4 || rec_retry() { return 0 }
+    return -1
+  }
+  if received == 0 { return -1 }
+  return #cast(i32, received)
 }
 
 fn tty_handoff_host(executable: *const u8, arguments: **const u8, session: *const u8) bool {
@@ -76,9 +118,18 @@ fn tty_handoff_host(executable: *const u8, arguments: **const u8, session: *cons
   return false
 }
 
+// Stops DNA as a shell job with the terminal restored, and takes it over again
+// on fg. 0 when the terminal could not be entered again.
 fn tty_suspend_host() i32 {
   if sync.load_u32(&tty_active) == 0 { return 0 }
-  dna_tty_leave()
-  _ = tty_raise(TtySuspendSignal)
-  return dna_tty_enter()
+  shape: str = "\x1b[0 q"
+  tty_write_all(&shape[0], shape.len)
+  terminal_lib.suspend(&tty_session) catch {}
+  if !tty_session.active {
+    sync.store_u32(&tty_active, 0)
+    signal_lib.close(&tty_signals)
+    return 0
+  }
+  tty_entered()
+  return 1
 }

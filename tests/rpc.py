@@ -62,7 +62,7 @@ try:
     assert not lib.dna_rpc_send_finish(p,0)
     assert receive(p)['id']==7
 finally:lib.dna_rpc_close(p)
-for frame in (b'Content-Length: 999999999\r\n\r\n',b'Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}',b'X: y\r\n\r\n{}',b'x'*9000):
+for frame in (b'Content-Length: 999999999\r\n\r\n',b'Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}',b'X: y\r\n\r\n{}',b'Content-Length: 0\r\n\r\n',b'Content-Length 2\r\n\r\n{}',b'x'*9000):
     cmd='python3 -c '+shlex.quote('import sys,time;sys.stdout.buffer.write('+repr(frame)+');sys.stdout.flush();time.sleep(3)')
     p=lib.dna_rpc_open(cmd.encode(),b'/tmp');assert p
     try:assert receive(p) is None

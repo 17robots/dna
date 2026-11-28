@@ -1,7 +1,8 @@
 use "std/io"
 use "../cstring"
 use arena_owner "../owned_arena"
-use fs "../filesystem"
+use fs "std/fs"
+use dna_fs "../filesystem"
 use "std/mem"
 use "std/c"
 use paths "std/path"
@@ -9,8 +10,9 @@ use "../buffer"
 
 
 // stamp: the file as last opened or saved; unchanged stamps let a save skip
-// re-reading the whole file to prove nothing else wrote it.
-pub struct State { path: [4096]u8, length: usize, recovery_owned: bool, stamp: fs.Stamp }
+// re-reading the whole file to prove nothing else wrote it. fs.Metadata{}
+// (mode 0) is an unknown stamp.
+pub struct State { path: [4096]u8, length: usize, recovery_owned: bool, stamp: fs.Metadata }
 
 
 pub fn name(state: *const State) str {
@@ -74,25 +76,29 @@ pub fn resolve(path: str, output: []u8) str {
 }
 // Path stat must not open a FIFO/device and block the UI.
 pub fn metadata(path: str) fs.Metadata!io.IoErr {
-  return try fs.metadata_nofollow(path)
+  return try fs.link_metadata(path)
 }
 // A whole file read into its own reserved mapping, outside the bounded frame
 // scratch. Release with release_text once copied; FileText owns its arena.
-pub nocopy struct FileText { arena: *mem.Arena, storage: buffer.TextStorage, data: str, stamp: fs.Stamp, valid: bool, too_large: bool }
+pub nocopy struct FileText { arena: *mem.Arena, storage: buffer.TextStorage, data: str, stamp: fs.Metadata, valid: bool, too_large: bool }
 
 // Text that is copied whole elsewhere (formatters, language servers, project
 // edits) is bounded by buffer.Capacity.
-// The file's stamp as last opened or saved; ok is false when unknown.
-pub fn saved_stamp(state: *const State) fs.Stamp {
+// The file's stamp as last opened or saved; see known.
+pub fn saved_stamp(state: *const State) fs.Metadata {
   return state.stamp
 }
 // Replace the stamp after the document's saved text was replaced from disk:
-// the stamp read with that text, or none (fs.Stamp{}) when it is unknown.
-pub fn adopt_stamp(state: *State, stamp: fs.Stamp) {
+// the stamp read with that text, or none (fs.Metadata{}) when it is unknown.
+pub fn adopt_stamp(state: *State, stamp: fs.Metadata) {
   state.stamp = stamp
 }
 pub fn forget_stamp(state: *State) {
-  state.stamp = fs.Stamp{}
+  state.stamp = fs.Metadata{}
+}
+// Whether a stamp was read: every file type sets mode bits.
+pub fn known(stamp: fs.Metadata) bool {
+  return stamp.mode != 0
 }
 pub fn read_text(path: str) FileText {
   return read_bounded(path, buffer.Capacity)
@@ -109,8 +115,12 @@ fn close_origin(descriptor: isize) {
 }
 // Smaller documents close their file at once instead of holding a descriptor.
 const OriginMinimum: usize = 16777216
-fn stamp_values(stamp: fs.Stamp) [6]u64 {
-  return [stamp.inode, stamp.size, stamp.modify_seconds, stamp.modify_nanos, stamp.change_seconds, stamp.change_nanos]
+fn file_stamp(file: *const fs.File) fs.Metadata {
+  return fs.file_metadata(file) catch fs.Metadata{}
+}
+// The six values buffer origins and the native disk watcher compare.
+pub fn stamp_values(stamp: fs.Metadata) [6]u64 {
+  return [stamp.inode, stamp.size, #bitcast(u64, stamp.modified_seconds), #cast(u64, stamp.modified_nanoseconds), #bitcast(u64, stamp.changed_seconds), #cast(u64, stamp.changed_nanoseconds)]
 }
 fn same_values(a: [6]u64, b: [6]u64) bool {
   for index in 0..6 {
@@ -118,29 +128,28 @@ fn same_values(a: [6]u64, b: [6]u64) bool {
   }
   return true
 }
-fn same_stamp(a: fs.Stamp, b: fs.Stamp) bool {
-  return a.inode == b.inode && a.size == b.size && a.modify_seconds == b.modify_seconds && a.modify_nanos == b.modify_nanos && a.change_seconds == b.change_seconds && a.change_nanos == b.change_nanos
-}
 struct CloneSeed { descriptor: isize, stamp: [6]u64 }
 // Clone only an origin whose current stamp still matches its snapshot bytes.
 // A stamp change during cloning invalidates the seed before any edit is written.
-fn save_seed(destination: str, temporary: str, snapshot: *const buffer.TextSnapshot, seed: *CloneSeed) fs.AtomicFile!io.IoErr {
+fn save_seed(destination: str, temporary: str, snapshot: *const buffer.TextSnapshot, seed: *CloneSeed, scratch: []u8) fs.AtomicFile!io.IoErr {
   at: usize = 0
   for at < snapshot.length {
     source := buffer.snapshot_source_at(snapshot, at)
     if source.descriptor >= 0 && source.offset == at {
       origin := fs.File{ descriptor: source.descriptor, active: true }
-      before := fs.file_stamp(&origin)
-      if before.valid && same_values(stamp_values(before), source.stamp) {
-        cloned := fs.clone_exclusive(&origin, temporary) catch { break }
+      before := file_stamp(&origin)
+      // APFS clones only a file its owner may read and write; cloning any
+      // other would copy it whole. Do not change permissions to enable this.
+      if known(before) && (before.mode & 0o600) == 0o600 && same_values(stamp_values(before), source.stamp) {
+        cloned := fs.clone_file(&origin, temporary, scratch) catch { break }
         transaction := fs.AtomicFile{ file: cloned, destination: destination, temporary: temporary, active: true }
-        after := fs.file_stamp(&origin)
-        if after.valid && same_stamp(before, after) {
+        after := file_stamp(&origin)
+        if known(after) && fs.unchanged(before, after) {
           seed.descriptor = source.descriptor
           seed.stamp = source.stamp
           return #take(&transaction)
         }
-        fs.atomic_abort(&transaction) catch {}
+        fs.atomic_abort(&transaction)
       }
       // One clone attempt per save; other origins still use the normal writer.
       break
@@ -161,18 +170,19 @@ fn mapped_sources_current(snapshot: *const buffer.TextSnapshot) bool {
       checked = source.descriptor
       checked_stamp = source.stamp
       origin := fs.File{ descriptor: source.descriptor, active: true }
-      now := fs.file_stamp(&origin)
-      if !now.valid || !same_values(stamp_values(now), source.stamp) { return false }
+      now := file_stamp(&origin)
+      if !known(now) || !same_values(stamp_values(now), source.stamp) { return false }
     }
     at += source.bytes.len
   }
   return true
 }
 // Write a document, copying ranges still identical to an open origin file
-// through the filesystem range-copy adapter, writing the rest from the snapshot.
+// with fs.copy_range (in-kernel on Linux, block clones on ReFS), writing the
+// rest from the snapshot.
 // Text mapped from a file that has since changed may no longer be the text
 // that was opened, so it is never written: mapped_changed reports that.
-fn write_document(file: *fs.File, snapshot: *const buffer.TextSnapshot, seed: *const CloneSeed, mapped_changed: *bool) bool {
+fn write_document(file: *fs.File, snapshot: *const buffer.TextSnapshot, seed: *const CloneSeed, scratch: []u8, mapped_changed: *bool) bool {
   checked: isize = -1
   checked_stamp: [6]u64
   usable := false
@@ -186,8 +196,8 @@ fn write_document(file: *fs.File, snapshot: *const buffer.TextSnapshot, seed: *c
       if source.descriptor != checked || !same_values(checked_stamp, source.stamp) {
         checked = source.descriptor
         checked_stamp = source.stamp
-        now := fs.file_stamp(&origin)
-        usable = now.valid && same_values(stamp_values(now), source.stamp)
+        now := file_stamp(&origin)
+        usable = known(now) && same_values(stamp_values(now), source.stamp)
         current = usable
       }
       if usable {
@@ -201,19 +211,19 @@ fn write_document(file: *fs.File, snapshot: *const buffer.TextSnapshot, seed: *c
           next += following.bytes.len
         }
         if seed.descriptor == source.descriptor && source.offset == at && same_values(seed.stamp, source.stamp) {
-          fs.seek(file, next) catch { return false }
+          _ = fs.seek(file, #cast(isize, next), 0) catch { return false }
           at = next
           continue
         }
-        copied: usize = 0
-        fs.copy_range(&origin, source.offset, file, next - at, &copied) catch {
-          if copied > 0 { return false }
-          usable = false
-        }
-        if usable {
+        copied := fs.copy_range(&origin, source.offset, file, #cast(u64, next - at), scratch) catch 0
+        if copied == #cast(u64, next - at) {
           at = next
           continue
         }
+        // A failed or short copy leaves part of the range at an unknown
+        // position: write the run from the snapshot over it instead.
+        _ = fs.seek(file, #cast(isize, at), 0) catch { return false }
+        usable = false
       }
       if source.mapped && !current {
         mapped_changed.* = true
@@ -233,7 +243,7 @@ fn write_document(file: *fs.File, snapshot: *const buffer.TextSnapshot, seed: *c
 // mapping against truncation. Platform defaults use resilient Darwin mappings
 // and Windows sections; Linux installs its native guard at editor startup.
 struct Mapper { map: fn(isize, u64) *u8, unmap: fn(*u8, u64) }
-mapper: Mapper = Mapper{map: fs.map_file, unmap: fs.unmap_file}
+mapper: Mapper = Mapper{map: dna_fs.map_file, unmap: dna_fs.unmap_file}
 pub fn set_mapper(map: fn(isize, u64) *u8, unmap: fn(*u8, u64)) {
   mapper = Mapper{map: map, unmap: unmap}
 }
@@ -241,8 +251,8 @@ pub fn set_mapper(map: fn(isize, u64) *u8, unmap: fn(*u8, u64)) {
 // unchanged parts cost no private memory and open time does not copy it.
 fn read_mapped(path: str) FileText {
   opened := fs.open(path) catch { return FileText{} }
-  stamp := fs.file_stamp(&opened)
-  if stamp.valid && stamp.size >= OriginMinimum && #cast(usize, stamp.size) < DocumentLimit {
+  stamp := file_stamp(&opened)
+  if known(stamp) && stamp.size >= OriginMinimum && #cast(usize, stamp.size) < DocumentLimit {
     bytes := mapper.map(opened.descriptor, stamp.size)
     if bytes != nil {
       result := FileText{storage: buffer.storage_mapped(bytes, #cast(usize, stamp.size), mapper.unmap)}
@@ -289,7 +299,7 @@ fn read_bounded(path: str, limit: usize) FileText {
   }
   total: usize = 0
   failed := false
-  before := fs.file_stamp(&opened)
+  before := file_stamp(&opened)
   for {
     free := storage.len - total
     if free == 0 {
@@ -309,15 +319,16 @@ fn read_bounded(path: str, limit: usize) FileText {
   }
   // A large document keeps its file open: while the file's stamp is
   // unchanged, saving copies untouched ranges from it in-kernel.
-  after := fs.file_stamp(&opened)
-  if !failed && !result.too_large && result.storage.block != nil && total >= OriginMinimum && before.valid && after.valid && same_stamp(before, after) && after.size == total {
+  after := file_stamp(&opened)
+  steady := known(before) && known(after) && fs.unchanged(before, after) && after.size == total
+  if !failed && !result.too_large && result.storage.block != nil && total >= OriginMinimum && steady {
     buffer.storage_set_origin(&result.storage, opened.descriptor, stamp_values(after), close_origin)
     result.stamp = after
     result.data = storage[..total]
     result.valid = true
     return #take(&result)
   }
-  if before.valid && after.valid && same_stamp(before, after) && after.size == total {
+  if steady {
     result.stamp = after
   }
   fs.close(&opened)
@@ -364,13 +375,11 @@ pub fn open(state: *State, document: *buffer.Document, path: str) str {
     return "Save or discard the current changes before opening another file."
   }
   if path.len == 0 || path.len >= 4000 { return "Invalid or too-long file path." }
-  link_storage: [4096]u8
-  link := fs.read_link(path, link_storage[..]) catch link_storage[..0]
-  if link.len > 0 {
-    return "Open the symlink target explicitly; symlink editing is not supported yet."
-  }
   info := metadata(path) catch {
     return "Cannot open: expected a readable regular file."
+  }
+  if fs.is_symbolic_link(info) {
+    return "Open the symlink target explicitly; symlink editing is not supported yet."
   }
   if (info.mode & 61440) != 32768 { return "Cannot open: expected a readable regular file." }
   read := read_document(path)
@@ -390,16 +399,16 @@ pub fn open(state: *State, document: *buffer.Document, path: str) str {
   state.* = candidate
   return ""
 }
-fn path_stamp(path: str) fs.Stamp {
-  opened := fs.open(path) catch { return fs.Stamp{} }
-  stamp := fs.file_stamp(&opened)
+fn path_stamp(path: str) fs.Metadata {
+  opened := fs.open(path) catch { return fs.Metadata{} }
+  stamp := file_stamp(&opened)
   fs.close(&opened)
   return stamp
 }
 fn unchanged(state: *const State, document: *const buffer.Document, path: str) bool {
-  if state.stamp.valid {
+  if known(state.stamp) {
     current := path_stamp(path)
-    if current.valid && same_stamp(current, state.stamp) { return true }
+    if known(current) && fs.unchanged(state.stamp, current) { return true }
   }
   read := read_document(path)
   defer release_text(&read)
@@ -418,6 +427,9 @@ pub nocopy struct SaveJob {
   temporary: [4096]u8,
   snapshot: buffer.TextSnapshot,
   seed: CloneSeed,
+  // Copy buffer where the volume cannot clone or copy in the kernel. Here,
+  // not on the stack: save_write runs on a worker with a small stack.
+  scratch: [65536]u8,
   written, mapped_changed: bool,
   error: str,
 }
@@ -447,9 +459,7 @@ pub fn save_start(job: *SaveJob, state: *State, document: *const buffer.Document
   job.same = buffer.equal(path, name(state))
   info := metadata(path) catch fs.Metadata{}
   exists := info.mode != 0
-  link_storage: [4096]u8
-  link := fs.read_link(path, link_storage[..]) catch link_storage[..0]
-  if link.len > 0 {
+  if fs.is_symbolic_link(info) {
     job.error = "Refusing to replace a symlink."
     return false
   }
@@ -469,8 +479,8 @@ pub fn save_start(job: *SaveJob, state: *State, document: *const buffer.Document
   _ = suffix(path, "", job.path[..])
   temporary := suffix(path, ".dna-write", job.temporary[..])
   job.snapshot = buffer.snapshot_take(document)
-  if job.same && fs.WholeFileClones {
-    job.transaction = save_seed(job.path[..job.path_length], temporary, &job.snapshot, &job.seed) catch {
+  if job.same && dna_fs.WholeFileClones {
+    job.transaction = save_seed(job.path[..job.path_length], temporary, &job.snapshot, &job.seed, job.scratch[..]) catch {
       buffer.snapshot_release(&job.snapshot)
       job.error = "Cannot create save temporary file; check permissions or a leftover .dna-write file."
       return false
@@ -493,20 +503,18 @@ pub fn save_start(job: *SaveJob, state: *State, document: *const buffer.Document
 }
 // Stream the snapshot's storage chunks (no flattened copy) and flush them.
 pub fn save_write(job: *SaveJob) {
-  if !write_document(&job.transaction.file, &job.snapshot, &job.seed, &job.mapped_changed) {
+  if !write_document(&job.transaction.file, &job.snapshot, &job.seed, job.scratch[..], &job.mapped_changed) {
     return
   }
   if job.seed.descriptor >= 0 {
-    fs.resize(&job.transaction.file, job.snapshot.length) catch { return }
+    dna_fs.resize(&job.transaction.file, job.snapshot.length) catch { return }
   }
   fs.sync(&job.transaction.file) catch { return }
   job.written = true
 }
 // Drop a started save without touching the destination.
 pub fn save_abort(job: *SaveJob) {
-  if job.transaction.active {
-    fs.atomic_abort(&job.transaction) catch {}
-  }
+  fs.atomic_abort(&job.transaction)
   buffer.snapshot_release(&job.snapshot)
 }
 // Returns "" on success. The document must be the one the job started from.
@@ -534,11 +542,11 @@ pub fn save_finish(job: *SaveJob, state: *State, document: *buffer.Document) str
     checked: isize = -1
     for at < job.snapshot.length {
       source := buffer.snapshot_source_at(&job.snapshot, at)
-      if source.descriptor >= 0 && source.descriptor != checked && state.stamp.valid && same_values(source.stamp, stamp_values(state.stamp)) {
+      if source.descriptor >= 0 && source.descriptor != checked && known(state.stamp) && same_values(source.stamp, stamp_values(state.stamp)) {
         checked = source.descriptor
         origin := fs.File{ descriptor: source.descriptor, active: true }
-        now := fs.file_stamp(&origin)
-        if now.valid && now.inode == state.stamp.inode && now.size == state.stamp.size && now.modify_seconds == state.stamp.modify_seconds && now.modify_nanos == state.stamp.modify_nanos {
+        now := file_stamp(&origin)
+        if known(now) && fs.same_file(now, state.stamp) && now.size == state.stamp.size && now.modified_seconds == state.stamp.modified_seconds && now.modified_nanoseconds == state.stamp.modified_nanoseconds {
           buffer.snapshot_origin_stamp(&job.snapshot, at, source.descriptor, stamp_values(now))
         }
       }
@@ -551,7 +559,7 @@ pub fn save_finish(job: *SaveJob, state: *State, document: *buffer.Document) str
     }
     fs.close(&job.transaction.file)
     // RENAME_NOREPLACE prevents a racing creator from being overwritten.
-    fs.rename_noreplace(job.transaction.temporary, path) catch {
+    fs.rename_exclusive(job.transaction.temporary, path) catch {
       return "Cannot create new file without replacing an existing destination."
     }
     job.transaction.active = false

@@ -1,5 +1,168 @@
 #target(family: unix)
 
+// Owned child processes on Linux and macOS, through std/process: the child
+// leads its own process group, its standard streams are pipes whose parent
+// ends never block, and close kills the whole group and reaps the leader.
+// pid is the leader's id while this handle owns it; take transfers it and
+// close invalidates. exit caches what proc_peek reaped (0 while running).
+struct OwnedProcess { pid: i32, input: i32, output: i32, error: i32, exit: i32, child: process_lib.Child }
+
 fn proc_ticks() u64 {
   return dna_ticks()
+}
+
+// The live environment, as std/process takes it: entries borrowed from
+// environ, so they stay valid only until the next setenv on this thread.
+fn proc_environment(arena: *mem.Arena) [][]const u8 {
+  environment := proc_environ()
+  count: usize = 0
+  for environment != nil && #slice(environment, count + 1)[count] != nil {
+    count += 1
+  }
+  entries := mem.push_array<[]const u8>(arena, count + 1)
+  kept: usize = 0
+  for index in 0..count {
+    entry := #slice(environment, count)[index]
+    text := #slice(entry, string_length(entry))
+    // std/process refuses an entry without '=' or one that starts with it.
+    equal := false
+    for byte in text {
+      if byte == 61 {
+        equal = true
+        break
+      }
+    }
+    if equal && text[0] != 61 {
+      entries[kept] = text
+      kept += 1
+    }
+  }
+  return entries[..kept]
+}
+
+// A descriptor out of the standard stream slots, even when the embedding
+// process closed them; -1 when it cannot be moved.
+fn proc_lift(fd: isize) i32 {
+  if fd < 0 { return -1 }
+  if fd >= 3 { return #cast(i32, fd) }
+  lifted := proc_fcntl(#cast(i32, fd), 1030, 3)
+  _ = rec_close(#cast(i32, fd))
+  return lifted
+}
+
+fn proc_open(command: *const u8, directory: *const u8, shell: bool) OwnedProcess {
+  empty := proc_none()
+  if command == nil || command.* == 0 || directory == nil || directory.* != 47 || (!shell && command.* != 47) {
+    return empty
+  }
+  arena := mem.arena_alloc(262144)
+  defer mem.arena_release(arena)
+  // Child ends block, as programs expect of their standard streams.
+  input := process_lib.open_pipe(process_lib.PipeOptions{nonblocking_output: true}) catch { return empty }
+  output := process_lib.open_pipe(process_lib.PipeOptions{nonblocking_input: true}) catch {
+    process_lib.close_pipe(input.input)
+    process_lib.close_pipe(input.output)
+    return empty
+  }
+  errors := process_lib.open_pipe(process_lib.PipeOptions{nonblocking_input: true}) catch {
+    process_lib.close_pipe(input.input)
+    process_lib.close_pipe(input.output)
+    process_lib.close_pipe(output.input)
+    process_lib.close_pipe(output.output)
+    return empty
+  }
+  text := #slice(command, string_length(command))
+  path: []const u8 = text
+  arguments := mem.push_array<[]const u8>(arena, 3)
+  arguments[0] = text
+  count: usize = 1
+  if shell {
+    path = "/bin/sh"
+    arguments[0] = path
+    arguments[1] = "-c"
+    arguments[2] = text
+    count = 3
+  }
+  options := process_lib.Options{
+    input: process_lib.redirect(input.input),
+    output: process_lib.redirect(output.output),
+    error: process_lib.redirect(errors.output),
+    environment: proc_environment(arena),
+    directory: #slice(directory, string_length(directory)),
+    group: true,
+  }
+  spawned := process_lib.spawn(arena, path, arguments[..count], options) catch nil
+  process_lib.close_pipe(input.input)
+  process_lib.close_pipe(output.output)
+  process_lib.close_pipe(errors.output)
+  child := OwnedProcess{pid: 0, input: proc_lift(input.output), output: proc_lift(output.input), error: proc_lift(errors.input)}
+  if spawned != nil {
+    child.child = spawned.*
+    child.pid = #cast(i32, spawned.handle)
+  }
+  if child.pid <= 0 || child.input < 0 || child.output < 0 || child.error < 0 {
+    proc_close(&child)
+    return empty
+  }
+  return child
+}
+
+fn proc_close(child: *OwnedProcess) {
+  owned := proc_take(child)
+  proc_unwatch(owned.input)
+  proc_unwatch(owned.output)
+  proc_unwatch(owned.error)
+  if owned.pid > 0 {
+    // Kills the group, and the leader even when it left the group.
+    process_lib.close(&owned.child)
+  }
+  for fd in [owned.input, owned.output, owned.error] {
+    if fd >= 0 {
+      _ = rec_close(fd)
+    }
+  }
+}
+
+// Shared transport callers expect a negative errno; EAGAIN is -11 everywhere.
+fn proc_error(err: io.IoErr) isize {
+  case err {
+    .WouldBlock => { return -11 }
+    .Interrupted => { return -4 }
+    .System(code) => {
+      if code < 0 { return code }
+      return -5
+    }
+    _ => { return -5 }
+  }
+}
+
+fn proc_read(fd: i32, bytes: *u8, length: usize) isize {
+  if length == 0 { return 0 }
+  count := process_lib.read_pipe(#cast(isize, fd), #slice(bytes, length)) catch err {
+    return proc_error(err)
+  }
+  return #cast(isize, count)
+}
+
+// No SIGPIPE: a write without a reader fails with EPIPE.
+fn proc_write(fd: i32, bytes: *const u8, length: usize) isize {
+  if length == 0 { return 0 }
+  count := process_lib.write_pipe(#cast(isize, fd), #slice(bytes, length)) catch err {
+    return proc_error(err)
+  }
+  return #cast(isize, count)
+}
+
+// 0 running, 1 successful exit, 2 failed exit, -1 wait failure. The first
+// exit reaps the leader; call it once the child's output has ended, so the
+// group dies with its leader in proc_close.
+fn proc_peek(child: *OwnedProcess) i32 {
+  if child.exit != 0 { return child.exit }
+  exit := process_lib.wait(&child.child, true) catch { return -1 }
+  if !exit.finished { return 0 }
+  child.exit = 2
+  if exit.code == 0 && exit.signal == 0 {
+    child.exit = 1
+  }
+  return child.exit
 }

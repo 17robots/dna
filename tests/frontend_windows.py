@@ -86,7 +86,7 @@ fn main() {
   restricted:[]const u8="PATHEXT\0"
   cmd_only:[]const u8=".CMD\0"
   extensions:[]const u8=".EXE;.CMD\0"
-  if handoff_setenv(&restricted[0],&cmd_only[0],1)!=0 || server_discovery.on_path("dna-fixture-exe") || !server_discovery.on_path("dna-fixture-cmd") || !server_discovery.on_path("dna-fixture-exe.exe") || handoff_setenv(&restricted[0],&extensions[0],1)!=0 { #panic("configured Windows executable extensions") }
+  if handoff_setenv(&restricted[0],&cmd_only[0],1)!=0 || server_discovery.on_path("dna-fixture-exe") || !server_discovery.on_path("dna-fixture-cmd") || server_discovery.on_path("dna-fixture-exe.exe") || handoff_setenv(&restricted[0],&extensions[0],1)!=0 { #panic("configured Windows executable extensions") }
 
   key := "DNA_FRONTEND_QUALIFICATION\0"
   first := "session café 日本語\0"

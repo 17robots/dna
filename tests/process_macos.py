@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise Darwin process policy with mocks, then compile its real native seam.
+"""Compile the Darwin process transport (std/process under DNA's handles).
 
-Mock execution requires Linux. macOS objects prove compilation only, not native
-spawn, signal or pipe behavior. No production source or installed SDK is edited.
+std/process is qualified by its own tests; this proves DNA's transport and the
+libSystem helpers beside it build into macOS objects without foreign symbol
+collisions. It runs no macOS process.
 """
 from pathlib import Path
 import shutil
@@ -41,21 +42,11 @@ fn main() {
 '''
 
 
-def replace_once(source, before, after):
-    assert source.count(before) == 1, 'Production process mock seam changed: ' + before
-    return source.replace(before, after, 1)
-
-
 def main():
-    if not sys.platform.startswith('linux'):
-        raise SystemExit('Darwin process mock execution requires a Linux host; use native host tests on macOS.')
     compiler = real_dyn()
     if compiler is None:
         raise SystemExit('Install the pinned Dyn SDK first.')
     environment = sdk_environment(compiler)
-    libc = subprocess.check_output(['cc', '-print-file-name=libc.so.6'], text=True).strip()
-    if not Path(libc).is_file():
-        raise SystemExit('Native libc.so.6 is required for the mock executable.')
 
     def build(stage, mode, output, *arguments):
         subprocess.run([sys.executable, str(ROOT / 'scripts/compile.py'), str(compiler),
@@ -64,27 +55,6 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='dna-process-macos-') as directory:
         work = Path(directory)
-        mocked = work / 'mock'
-        mocked.mkdir()
-        source = (NATIVE / 'process_macos.dyn').read_text()
-        source = replace_once(source, '#target(kernel: darwin)', '')
-        source = replace_once(source, '#link("System")', '')
-        source = replace_once(source,
-            'extern fn proc_fcntl_native "fcntl$NOCANCEL"(fd: i32, operation: i32, ...) i32',
-            'fn proc_fcntl_native(fd: i32, operation: i32, value: i32) i32 { return fake_fcntl(fd, operation, value) }')
-        # The helpers macOS shares with Linux and Windows live beside it.
-        for shared in ('process_common.dyn', 'process_unix.dyn'):
-            source += '\n' + (NATIVE / shared).read_text().replace('#target(family: unix)\n', '')
-        (mocked / 'process.dyn').write_text(source)
-        shutil.copyfile(ROOT / 'tests/fixtures/process_macos_mock.dyn', mocked / 'main.dyn')
-        for mode in ('debug', 'release'):
-            binary = work / ('mock-' + mode)
-            build(mocked, mode, binary, '--link', libc)
-            result = subprocess.run([str(binary)], env=environment, check=True,
-                                    capture_output=True, text=True, timeout=10)
-            assert 'PASS Darwin process mock:' in result.stdout, result.stdout
-            print(mode + ': ' + result.stdout.strip(), flush=True)
-
         production = work / 'production'
         production.mkdir()
         for name in ('process_macos.dyn', 'process_unix.dyn', 'process_common.dyn',
@@ -101,7 +71,7 @@ def main():
                 build(production, mode, work / (target + '-' + mode),
                       '--target', target, '--emit-object', '--no-link')
             print('PASS Darwin process production objects: ' + target + ' (debug/release)', flush=True)
-    print('QUALIFICATION GAP: Darwin process mocks and cross objects do not qualify native macOS spawn, signals or pipe execution.')
+    print('QUALIFICATION GAP: cross objects do not qualify native macOS spawn, signals or pipe execution.')
 
 
 if __name__ == '__main__':

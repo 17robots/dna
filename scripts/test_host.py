@@ -100,6 +100,8 @@ for mode in ('debug', 'release'):
         directory.mkdir()
         if suite == 'filesystem':
             (directory / 'protected-directory').mkdir()
+            if os.name != 'nt':
+                os.mkfifo(directory / 'pipe')
             try:
                 (directory / 'link.txt').symlink_to('target 日本語.txt')
             except OSError as error:
@@ -128,7 +130,11 @@ for mode in ('debug', 'release'):
                 }
                 $original = Get-Acl -LiteralPath (Join-Path $env:DNA_TEST_DIR 'private.txt')
                 $copied = Get-Acl -LiteralPath (Join-Path $env:DNA_TEST_DIR 'copied-permissions.txt')
-                if ($original.Sddl -ne $copied.Sddl) { throw 'Source security descriptor was not preserved' }
+                # Compare what grants access, not the SDDL text: SetSecurityInfo
+                # marks a copied DACL auto-inherited, which the original that
+                # CreateFileW protected at creation is not.
+                $describe = { param($acl) ($acl.Owner, $acl.Group, $acl.AreAccessRulesProtected) + @($acl.Access | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.IdentityReference, $_.FileSystemRights, $_.AccessControlType, $_.InheritanceFlags, $_.PropagationFlags }) -join ';' }
+                if ((& $describe $original) -ne (& $describe $copied)) { throw "Source security descriptor was not preserved: $($original.Sddl) vs $($copied.Sddl)" }
                 """
                 subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', check],
                                env=dict(environment, DNA_TEST_DIR=str(directory)), check=True, timeout=20 * TIME_SCALE)

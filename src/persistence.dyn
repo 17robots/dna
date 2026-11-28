@@ -24,7 +24,7 @@ fn recovery_delay(app: *const App) u64 {
   }
   return base * steps
 }
-struct RestoredDocument { arena: *mem.Arena, document: *buffer.Document, colors: []u8, stamp: fs.Stamp }
+struct RestoredDocument { arena: *mem.Arena, document: *buffer.Document, colors: []u8, stamp: fs.Metadata }
 
 extern fn recovery_open "dna_recovery_open"(directory: *const u8) rawptr
 extern fn recovery_submit "dna_recovery_submit"(recovery: rawptr, bytes: *const u8, length: usize) i32
@@ -82,13 +82,13 @@ fn recovery_patch(saved: *workspace.SavedBuffer, state: *workspace.State, slot: 
   if buffer.load_state(doc) != .Complete { return true }
   if !buffer.dirty_cached(doc) { return true }
   stamp := files.saved_stamp(&slot.file)
-  if !stamp.valid { return false }
+  if !files.known(stamp) { return false }
   low := doc.saved_prefix
   if low > doc.saved_length || low > doc.length { return false }
   suffix := doc.saved_suffix
   if suffix > doc.saved_length - low || suffix > doc.length - low { return false }
   high := doc.length - suffix
-  saved.stamp = [stamp.inode, stamp.size, stamp.modify_seconds, stamp.modify_nanos]
+  saved.stamp = [stamp.inode, stamp.size, #bitcast(u64, stamp.modified_seconds), #cast(u64, stamp.modified_nanoseconds)]
   if high - low > RecoveryPiecesMinimum {
     // A large edited region: record pieces of the saved file plus only the
     // new bytes, never more than the region itself.
@@ -204,15 +204,13 @@ fn session_save(app: *App, argument: str) bool {
   temporary: [4096]u8
   used := copy_text(temporary[..], path)
   add_text(temporary[..], &used, ".tmp")
-  tx := fs.atomic_begin_private(path, temporary[..used]) catch {
+  // Session text must never sit in a temporary readable by others.
+  created := fs.create_private(temporary[..used]) catch {
     notice(app, "Cannot create session snapshot. Ensure its parent directory exists and no .tmp file remains.")
     return false
   }
-  defer {
-    if tx.active {
-      fs.atomic_abort(&tx) catch {}
-    }
-  }
+  tx := fs.AtomicFile{ file: created, destination: path, temporary: temporary[..used], active: true }
+  defer fs.atomic_abort(&tx)
   fs.set_permissions(&tx.file, 384) catch {
     notice(app, "Session write failed.")
     return false
@@ -318,7 +316,7 @@ fn session_restore(app: *App, argument: str) bool {
         }
         if saved.patched {
           // Edits apply only to the exact file they were made against.
-          same := stamp.valid && stamp.inode == saved.stamp[0] && stamp.size == saved.stamp[1] && stamp.modify_seconds == saved.stamp[2] && stamp.modify_nanos == saved.stamp[3]
+          same := files.known(stamp) && stamp.inode == saved.stamp[0] && stamp.size == saved.stamp[1] && #bitcast(u64, stamp.modified_seconds) == saved.stamp[2] && #cast(u64, stamp.modified_nanoseconds) == saved.stamp[3]
           if same && saved.pieces.len > 0 {
             if !recovery_apply_pieces(doc, saved) {
               notice(app, "Cannot apply recovered edits. Workspace and recovery record unchanged.")
@@ -394,7 +392,7 @@ fn session_restore(app: *App, argument: str) bool {
     current.file.length = 0
     current.file.recovery_owned = false
     current.file.path[0] = 0
-    current.file.stamp = fs.Stamp{}
+    current.file.stamp = fs.Metadata{}
     current.scroll_x = 0.0
     current.scroll_y = 0.0
     current.insert = false

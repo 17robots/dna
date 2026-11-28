@@ -10,6 +10,7 @@ import private_display  # hides the desktop display; see tests/private_display.p
 ROOT=Path(__file__).resolve().parents[1]
 source=Path(os.environ.get('DNA_PICKER_SOURCE',ROOT/'src'))
 BASE='''use "std/mem"
+use fuzzy "std/text/fuzzy"
 use "./buffer"
 use platform "./platform"
 struct Entry {name:[512]u8,length:usize,directory:bool}

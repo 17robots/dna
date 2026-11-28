@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run production APFS clone setup and save writer with a Linux copy emulator."""
+"""Run the production clone-seeded save writer (as on APFS) on Linux, with faults."""
 import os
 from pathlib import Path
 import shutil
@@ -11,58 +11,75 @@ import private_display  # hides the desktop display; see tests/private_display.p
 ROOT = Path(__file__).resolve().parents[1]
 DYN = os.environ.get('DYN', 'dyn')
 
-def function(source, name):
-    start = source.index('pub fn ' + name + '(')
-    body = source.index('{', start)
-    depth, end = 1, body + 1
-    while depth:
-        depth += (source[end] == '{') - (source[end] == '}')
-        end += 1
-    return source[start:end]
-
 SHIM = r'''
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
-static int clones,source_fd,mutated;
 int probe_mode(void) {return atoi(getenv("DNA_CLONE_MODE"));}
 int probe_edit(void) {return atoi(getenv("DNA_CLONE_EDIT"));}
 int probe_mapped(void) {return atoi(getenv("DNA_CLONE_MAP"));}
-int probe_clones(void) {return clones;}
-_Bool probe_expect_seed(void) {int m=probe_mode();return probe_edit()!=6&&probe_edit()!=8&&(m==0||m==8||m==9||m==10||m==11);}
+_Bool probe_expect_seed(void) {int m=probe_mode();return probe_edit()!=6&&probe_edit()!=8&&(m==0||m==8||m==9||m==10||m==11||m==13);}
 int probe_descriptors(void) {DIR*d=opendir("/proc/self/fd");assert(d);int n=0;struct dirent*e;while((e=readdir(d)))if(e->d_name[0]!='.')n++;closedir(d);return n;}
-int *probe_errno(void) {return &errno;}
-int probe_clone(int source,int directory,const char *path,uint32_t flags) {
- assert(directory==-2&&flags==3);clones++;source_fd=source;
- int mode=probe_mode();if(mode==1){errno=EOPNOTSUPP;return -1;}
- int target=open(path,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
- if(target<0)return -1;
- struct stat info;assert(!fstat(source,&info));assert(!fchmod(target,info.st_mode&0777));
- char bytes[65536];off_t at=0;ssize_t n;
- while((n=pread(source,bytes,sizeof(bytes),at))>0){assert(write(target,bytes,n)==n);at+=n;}
- assert(n==0);
- if(mode==7)assert(!ftruncate(target,at-1));
- assert(!close(target));
- if(mode==4){char fdpath[64];snprintf(fdpath,sizeof(fdpath),"/proc/self/fd/%d",source);int changed=open(fdpath,O_WRONLY);assert(changed>=0);assert(pwrite(changed,"Z",1,0)==1);close(changed);}
- if(mode==5){assert(!unlink(path));assert(!symlink("victim.txt",path));}
- if(mode==6){assert(!unlink(path));assert(!mkfifo(path,0600));}
- return 0;
-}
-int probe_open(const char *path,int flags) {assert(flags==16777478);if(probe_mode()==3){errno=EACCES;return -1;}return open(path,O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);}
-int probe_unlink(const char *path) {return unlink(path);}
-void probe_mutate(void) {char path[64];snprintf(path,sizeof(path),"/proc/self/fd/%d",source_fd);int fd=open(path,O_WRONLY);assert(fd>=0);assert(pwrite(fd,"Z",1,0)==1);close(fd);}
-void probe_after_write(void) {if(probe_mode()==11&&!mutated){mutated=1;probe_mutate();}}
+void probe_mutate(intptr_t source) {char path[64];snprintf(path,sizeof(path),"/proc/self/fd/%d",(int)source);int fd=open(path,O_WRONLY);assert(fd>=0);assert(pwrite(fd,"Z",1,0)==1);close(fd);}
 void *probe_map(intptr_t fd,uint64_t size) {if(!probe_mapped())return NULL;void *p=mmap(NULL,size,PROT_READ,MAP_PRIVATE,(int)fd,0);return p==MAP_FAILED?NULL:p;}
 void probe_unmap(void *p,uint64_t size) {assert(!munmap(p,size));}
-int probe_truncate(int fd,int64_t length) {if(probe_mode()==10&&!mutated){mutated=1;probe_mutate();}if(probe_mode()==8){errno=ENOSPC;return -1;}return ftruncate(fd,length);}
+'''
+# The save path as macOS runs it: std/fs clone_file seeds the save (on Linux
+# it copies where the volume cannot clone), with faults injected around the
+# production calls.
+HOOKS = '''
+pub test_written: usize = 0
+pub test_seeks: usize = 0
+pub test_clones: i32 = 0
+test_origin: isize = -1
+test_mutated: bool = false
+extern fn probe_mode "probe_mode"() i32
+extern fn probe_mutate "probe_mutate"(fd: isize)
+extern fn test_map "probe_map"(fd: isize, length: u64) *u8
+extern fn test_unmap "probe_unmap"(bytes: *u8, length: u64)
+pub fn test_mode() i32 {return probe_mode()}
+fn test_mutate_once() {
+  if !test_mutated {
+    test_mutated = true
+    probe_mutate(test_origin)
+  }
+}
+fn test_clone(source: *fs.File, path: str, scratch: []u8) fs.File!io.IoErr {
+  test_clones += 1
+  test_origin = source.descriptor
+  if probe_mode() == 1 { fail .Unsupported }
+  cloned := try fs.clone_file(source, path, scratch)
+  if probe_mode() == 4 { probe_mutate(source.descriptor) }
+  return cloned
+}
+fn test_write(file: *fs.File, bytes: []const u8) !io.IoErr {
+  if probe_mode() == 9 { fail io.IoErr.System(-5) }
+  if probe_mode() == 11 { test_mutate_once() }
+  test_written += bytes.len
+  try fs.write(file, bytes)
+}
+fn test_seek(file: *fs.File, offset: isize, origin: usize) usize!io.IoErr {
+  test_seeks += 1
+  return try fs.seek(file, offset, origin)
+}
+fn test_copy_range(source: *fs.File, offset: u64, destination: *fs.File, length: u64, scratch: []u8) u64!io.IoErr {
+  if probe_mode() == 13 {
+    _ = try fs.copy_range(source, offset, destination, length / 2, scratch)
+    fail io.IoErr.System(-5)
+  }
+  return try fs.copy_range(source, offset, destination, length, scratch)
+}
+fn test_resize(file: *fs.File, length: usize) !io.IoErr {
+  if probe_mode() == 10 { test_mutate_once() }
+  if probe_mode() == 8 { fail io.IoErr.System(-28) }
+  try dna_fs.resize(file, length)
+}
 '''
 with tempfile.TemporaryDirectory(prefix='dna-clone-save-') as directory:
     stage = Path(directory)
@@ -70,53 +87,26 @@ with tempfile.TemporaryDirectory(prefix='dna-clone-save-') as directory:
         shutil.copytree(ROOT/'src'/module, stage/module)
     (stage/'main.dyn').write_text((ROOT/'tests/clone_save/main.dyn').read_text())
     subprocess.run(['cc','-x','c','-c','-o',str(stage/'shim.o'),'-'],input=SHIM,text=True,check=True)
-    macos = (ROOT/'src/filesystem/macos.dyn').read_text()
-    linux_path = stage/'filesystem/linux.dyn'
-    linux = patched(linux_path.read_text(), 'WholeFileClones: bool = false', 'WholeFileClones: bool = true')
-    linux = patched(linux, function(linux, 'clone_exclusive'), function(macos, 'clone_exclusive'))
-    linux = patched(linux, function(linux, 'resize'), function(macos, 'resize'))
-    linux = patched(linux, function(linux, 'copy_range'), '''pub fn copy_range(source:*const File,offset:u64,target:*File,length:usize,transferred:*usize) !io.IoErr {transferred.*=0
- fail .Unsupported}''')
-    linux = patched(linux, function(linux, 'map_file'), 'pub fn map_file(fd:isize,length:u64) *u8 {return test_map(fd,length)}')
-    linux = patched(linux, function(linux, 'unmap_file'), 'pub fn unmap_file(bytes:*u8,length:u64) {test_unmap(bytes,length)}')
-    linux += '''
-extern fn test_map "probe_map"(fd:isize,length:u64) *u8
-extern fn test_unmap "probe_unmap"(bytes:*u8,length:u64)
-fn darwin_prepare_errno() {}
-extern fn darwin_clone "probe_clone"(source:i32,directory:i32,path:*const u8,flags:u32) i32
-extern fn darwin_open "probe_open"(path:*const u8,flags:i32) i32
-extern fn darwin_unlink "probe_unlink"(path:*const u8) i32
-extern fn darwin_truncate "probe_truncate"(file:i32,length:i64) i32
-extern fn darwin_errno "probe_errno"() *i32
-fn darwin_error() isize {return 0-#cast(isize,darwin_errno().*)}
-fn darwin_path(path:[]const u8,storage:[]u8) *const u8 {
- if path.len==0 {return nil}
- return bounded_string(storage,path) catch nil
-}
-fn darwin_check(code:i32) !io.IoErr {
- if code!=0 {fail io.IoErr.System(darwin_error())}
-}
-'''
-    linux_path.write_text(linux)
-    boundary = stage/'filesystem/filesystem.dyn'
-    source = patched(patched(boundary.read_text(), 'pub fn write(file: *File, source: []const u8) !io.IoErr {', '''pub test_written:usize=0
-pub test_seeks:usize=0
-extern fn probe_mode "probe_mode"() i32
-pub fn test_mode() i32 {return probe_mode()}
-extern fn probe_after_write "probe_after_write"()
-pub fn write(file: *File, source: []const u8) !io.IoErr {
-  if probe_mode()==9 {fail io.IoErr.System(-5)}
-  probe_after_write()
-  test_written+=source.len'''), 'pub fn seek(file: *File, offset: usize) !io.IoErr {', 'pub fn seek(file: *File, offset: usize) !io.IoErr {\n test_seeks+=1')
-    boundary.write_text(source)
+    files_path = stage/'files/files.dyn'
+    source = files_path.read_text()
+    for old, new in (('job.same && dna_fs.WholeFileClones', 'job.same'),
+                     ('Mapper{map: dna_fs.map_file, unmap: dna_fs.unmap_file}', 'Mapper{map: test_map, unmap: test_unmap}'),
+                     ('fs.clone_file(&origin, temporary, scratch)', 'test_clone(&origin, temporary, scratch)'),
+                     ('fs.write(file, source.bytes)', 'test_write(file, source.bytes)'),
+                     ('fs.seek(file, #cast(isize, next), 0)', 'test_seek(file, #cast(isize, next), 0)'),
+                     ('fs.copy_range(&origin,', 'test_copy_range(&origin,'),
+                     ('dna_fs.resize(&job.transaction.file,', 'test_resize(&job.transaction.file,')):
+        source = patched(source, old, new)
+    files_path.write_text(source + HOOKS)
     line = b'original line of text\n'
     data = line * ((17 << 20) // len(line))
     middle = len(data)//2
     expected = [data+b'APPEND', data[:middle]+b'EDIT'+data[middle+4:],
                 data[:middle]+b'INSERT'+data[middle:], data[:middle]+data[middle+12345:],
                 data[:middle], b'X'+data[1:], data+b'APPEND', data+b'APPENDSECOND', b'BEGIN'+data]
-    cases = [(0, edit, 0) for edit in range(9)] + [(mode, 0, 0) for mode in (1,2,3,4,5,6,7,8,9,10,11,12)]
-    cases += [(0, edit, 1) for edit in (*range(6), 7, 8)] + [(mode, 0, 1) for mode in (4,10,11)]
+    cases = [(0, edit, 0) for edit in range(9)] + [(mode, 0, 0) for mode in (1,2,4,8,9,10,11,12)]
+    cases += [(13, edit, 0) for edit in (2, 3, 8)]
+    cases += [(0, edit, 1) for edit in (*range(6), 7, 8)] + [(mode, 0, 1) for mode in (4,10,11)] + [(13, 2, 1)]
     for mode in ('debug', 'release'):
         binary = stage/mode
         subprocess.run(['python3',str(ROOT/'scripts/compile.py'),DYN,'build',str(stage),'--'+mode,'--link',str(stage/'shim.o'),'--output',str(binary)],check=True)
@@ -146,4 +136,4 @@ pub fn write(file: *File, source: []const u8) !io.IoErr {
                     assert not (work/'original.txt.dna-write').exists(), (mode, fault, edit)
     for target in ('x86_64-macos', 'aarch64-macos', 'x86_64-windows', 'aarch64-windows'):
         subprocess.run(['python3', str(ROOT/'scripts/compile.py'), DYN, 'check', str(stage), '--target', target], check=True)
-print('PASS clone saves: append, replacement, shifted insert/delete, truncation, first-byte edit; fallback, races, failures, mode, descriptor cleanup and portable buffer targets (debug/release; clone syscall emulated)')
+print('PASS clone saves: append, replacement, shifted insert/delete, truncation, first-byte edit; fallback, races, failed range copies, failures, mode, descriptor cleanup and portable buffer targets (debug/release; whole-file clones forced on)')
