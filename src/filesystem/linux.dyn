@@ -1,145 +1,5 @@
 #target(kernel: linux)
-use "../cstring"
-use "std/c"
-
-// Borrow caller storage; invalid input/capacity failure leaves it unchanged.
-fn bounded_string(storage: []u8, source: str) c.string!io.IoErr {
-  return try cstring.bounded(storage, source)
-}
-
-pub type Directory = std_fs.Directory
-
-fn linux_check(code: isize) !io.IoErr {
-  if code < 0 { fail io.linux_err(code) }
-}
-
-fn path_metadata(path: str, flags: usize) Metadata!io.IoErr {
-  if path.len == 0 { fail .InvalidInput }
-  storage: [4096]u8
-  encoded := bounded_string(storage[..], path) catch { fail .InvalidInput }
-  raw: [32]u64
-  result := #syscall(332, -100, encoded, flags, 2047, &raw[0])
-  if result < 0 { fail io.linux_err(result) }
-  if (raw[0] & 769) != 769 { fail .System(-5) }
-  return Metadata{ size: raw[5], inode: raw[4], device: raw[17], mode: #cast(u16, (raw[3] >> 32)) }
-}
-
-pub fn metadata(path: str) Metadata!io.IoErr {
-  return try path_metadata(path, 0)
-}
-
-pub fn metadata_nofollow(path: str) Metadata!io.IoErr {
-  return try path_metadata(path, 256)
-}
-
-pub fn file_metadata(file: *const File) Metadata!io.IoErr {
-  return try std_fs.file_metadata(file)
-}
-
-pub fn open_directory(path: str, storage: []u8) Directory!io.IoErr {
-  if path.len >= 4096 { fail io.linux_err(-36) }
-  return try std_fs.open_directory(path, storage)
-}
-
-pub fn directory_next(directory: *Directory) DirectoryEntry!io.IoErr {
-  return try std_fs.directory_next(directory)
-}
-
-pub fn close_directory(directory: *Directory) {
-  std_fs.close_directory(directory)
-}
-
-pub fn rename(old_path: str, new_path: str) !io.IoErr {
-  try std_fs.rename(old_path, new_path)
-}
-
-pub fn rename_noreplace(old_path: str, new_path: str) !io.IoErr {
-  if old_path.len == 0 || new_path.len == 0 { fail .InvalidInput }
-  old_storage: [4096]u8
-  new_storage: [4096]u8
-  old := bounded_string(old_storage[..], old_path) catch { fail .InvalidInput }
-  target := bounded_string(new_storage[..], new_path) catch { fail .InvalidInput }
-  try linux_check(#syscall(316, -100, old, -100, target, 1))
-}
-
-pub fn remove(path: str) !io.IoErr {
-  try std_fs.remove(path)
-}
-
-pub fn make_directory(path: str, mode: usize) !io.IoErr {
-  try std_fs.make_directory_exclusive(path, mode)
-}
-
-pub fn remove_directory(path: str) !io.IoErr {
-  try std_fs.remove_directory(path)
-}
-
-pub fn read_link(path: str, destination: []u8) []u8!io.IoErr {
-  if path.len == 0 { fail io.linux_err(-36) }
-  storage: [4096]u8
-  encoded := bounded_string(storage[..], path) catch { fail io.linux_err(-36) }
-  if destination.len == 0 { fail .InvalidInput }
-  // The arena SDK wrapper reserves 4096 bytes, but DNA accepts any output size.
-  result := #syscall(267, -100, encoded, &destination[0], destination.len)
-  if result < 0 { fail io.linux_err(result) }
-  return destination[..#cast(usize, result)]
-}
-
-pub fn set_permissions(file: *File, mode: usize) !io.IoErr {
-  if !std_fs.is_open(file) { fail io.linux_err(-9) }
-  try linux_check(#syscall(91, file.descriptor, mode))
-}
-
-pub fn open_nofollow(path: str) File!io.IoErr {
-  if path.len == 0 { fail .InvalidInput }
-  storage: [4096]u8
-  encoded := bounded_string(storage[..], path) catch { fail .InvalidInput }
-  descriptor := #syscall(257, -100, encoded, 657408, 0)
-  if descriptor < 0 { fail io.linux_err(descriptor) }
-  return std_fs.adopt_handle(descriptor)
-}
-
-// Owner-only files: mode 0600, or 0700 for executables, set at creation.
-fn create_owner_exclusive(path: str, mode: usize) File!io.IoErr {
-  if path.len == 0 { fail .InvalidInput }
-  storage: [4096]u8
-  encoded := bounded_string(storage[..], path) catch { fail .InvalidInput }
-  descriptor := #syscall(257, -100, encoded, 524482, mode)
-  if descriptor < 0 { fail io.linux_err(descriptor) }
-  return std_fs.adopt_handle(descriptor)
-}
-pub fn create_private_exclusive(path: str) File!io.IoErr {
-  return try create_owner_exclusive(path, 384)
-}
-pub fn create_private_executable_exclusive(path: str) File!io.IoErr {
-  return try create_owner_exclusive(path, 448)
-}
-
-pub fn file_stamp(file: *const File) Stamp {
-  raw: [32]u64
-  empty: [1]u8 = [0]
-  // statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS)
-  result := #syscall(332, file.descriptor, &empty[0], 4096, 2047, &raw[0])
-  if result < 0 { return Stamp{} }
-  return Stamp{inode: raw[4], size: raw[5], change_seconds: raw[12], change_nanos: raw[13] & 4294967295, modify_seconds: raw[14], modify_nanos: raw[15] & 4294967295, valid: true}
-}
-
-// Copy length bytes from source at offset to the end of destination. The
-// kernel shares extents (reflink) where the filesystem supports it.
-pub fn copy_range(source: *const File, offset: u64, destination: *File, length: usize, transferred: *usize) !io.IoErr {
-  position := offset
-  done: usize = 0
-  for done < length {
-    copied := #syscall(326, source.descriptor, &position, destination.descriptor, 0, length - done, 0)
-    if copied == -4 { continue }
-    if copied <= 0 {
-      transferred.* = done
-      fail io.linux_err(copied)
-    }
-    done += #cast(usize, copied)
-  }
-  transferred.* = done
-}
+use "std/os/linux/sys"
 
 // Linux's native host installs its SIGBUS-guarded mapper. Library users
 // without that guard keep the ordinary read fallback.
@@ -149,16 +9,24 @@ pub fn map_file(_descriptor: isize, _length: u64) *u8 {
 
 pub fn unmap_file(_bytes: *u8, _length: u64) {}
 
+// std/fs copy_range shares extents range by range (copy_file_range), so a
+// save never starts from a whole-file clone here.
 pub const WholeFileClones: bool = false
 
-pub fn clone_exclusive(source: *const File, path: str) File!io.IoErr {
-  _ = source
-  _ = path
-  fail .Unsupported
+pub fn resize(file: *std_fs.File, length: usize) !io.IoErr {
+  if !std_fs.is_open(file) || length > 9223372036854775807 { fail .InvalidInput }
+  code := #syscall(sys.Ftruncate, file.descriptor, length)
+  if code < 0 { fail io.linux_err(code) }
 }
 
-pub fn resize(file: *File, length: usize) !io.IoErr {
-  if !is_open(file) { fail .InvalidInput }
-  if length > 9223372036854775807 { fail .InvalidInput }
-  try linux_check(#syscall(77, file.descriptor, length))
+// O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC. A symbolic link fails
+// with InvalidInput, as std/fs open_no_follow.
+pub fn open_no_follow(path: str) std_fs.File!io.IoErr {
+  if path.len == 0 { fail .InvalidInput }
+  storage: [4096]u8
+  encoded := cstring.bounded(storage[..], path) catch { fail .InvalidInput }
+  descriptor := #syscall(sys.Openat, -100, encoded, NoFollow | 526336, 0)
+  if descriptor == -40 { fail .InvalidInput }
+  if descriptor < 0 { fail io.linux_err(descriptor) }
+  return std_fs.adopt_handle(descriptor)
 }

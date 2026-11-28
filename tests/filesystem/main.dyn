@@ -1,5 +1,7 @@
-use fs "../../src/filesystem"
+use fs "std/fs"
+use dna_fs "../../src/filesystem"
 use "std/io"
+use "std/mem"
 use host "../../src/host"
 
 fn equal(a: []const u8, b: []const u8) bool {
@@ -32,24 +34,21 @@ fn clone_and_patch() {
     #panic("clone source open")
   }
   defer fs.close(&source)
-  cloned := fs.clone_exclusive(&source, "clone-output.txt") catch {
-    expected: [8]u8
-    required := host.environment("DNA_TEST_REQUIRE_APFS", expected[..]) catch expected[..0]
-    if equal(required, "1") {
-      #panic("APFS clone required on this test volume")
-    }
-    return
+  scratch: [4096]u8
+  // std/fs copies where the volume cannot clone, so this runs everywhere.
+  cloned := fs.clone_file(&source, "clone-output.txt", scratch[..]) catch {
+    #panic("clone")
   }
   // Editing a clone must not alter the source; shrinking removes its old tail.
-  _ = fs.seek(&cloned, 5) catch { #panic("clone seek") }
+  _ = fs.seek(&cloned, 5, 0) catch { #panic("clone seek") }
   fs.write(&cloned, "EDIT") catch { #panic("clone patch") }
-  fs.resize(&cloned, 9) catch { #panic("clone resize") }
+  dna_fs.resize(&cloned, 9) catch { #panic("clone resize") }
   fs.close(&cloned)
   content("clone-output.txt", "01234EDIT")
   content("clone-source.txt", "0123456789")
-  _ = fs.clone_exclusive(&source, "clone-output.txt") catch {
+  _ = fs.clone_file(&source, "clone-output.txt", scratch[..]) catch {
     content("clone-output.txt", "01234EDIT")
-    io.println("PASS native exclusive whole-file clone, patch, resize and unchanged origin")
+    io.println("PASS exclusive whole-file clone, patch, resize and unchanged origin")
     return
   }
   #panic("clone replaced existing file")
@@ -64,7 +63,7 @@ fn mapping_and_ranges() {
     #panic("mapping open")
   }
   defer fs.close(&source)
-  mapped := fs.map_file(source.descriptor, #cast(u64, bytes.len))
+  mapped := dna_fs.map_file(source.descriptor, #cast(u64, bytes.len))
   expected: [8]u8
   native := host.environment("DNA_TEST_FILE_MAPPING", expected[..]) catch expected[..0]
   if mapped == nil && equal(native, "1") {
@@ -95,18 +94,18 @@ fn mapping_and_ranges() {
     } else if #slice(mapped, bytes.len)[200000] != bytes[200000] {
       #panic("mapping after refused truncation")
     }
-    fs.unmap_file(mapped, #cast(u64, bytes.len))
+    dna_fs.unmap_file(mapped, #cast(u64, bytes.len))
   }
   fs.write_all("range-source.bin", bytes[..]) catch { #panic("range fixture") }
   origin := fs.open("range-source.bin") catch { #panic("range files") }
   target := fs.create("range-target.bin") catch { #panic("range files") }
   fs.write(&target, "Z") catch { #panic("range prefix") }
-  copied: usize = 0
-  fs.copy_range(&origin, 1, &target, 200000, &copied) catch {
-    if copied != 0 {
-      #panic("partial range copy")
-    }
-    fs.write(&target, bytes[1..200001]) catch { #panic("range fallback") }
+  scratch: [16384]u8
+  copied := fs.copy_range(&origin, 1, &target, 200000, scratch[..]) catch {
+    #panic("range copy")
+  }
+  if copied != 200000 {
+    #panic("short range copy")
   }
   one: [1]u8
   _ = fs.read(&origin, one[..]) catch { #panic("range changed source position") }
@@ -141,31 +140,33 @@ fn mapping_and_ranges() {
   fs.close(&result)
 }
 fn open_nofollow_fails(path: []const u8) bool {
-  refused := fs.open_nofollow(path) catch { return true }
+  refused := dna_fs.open_no_follow(path) catch { return true }
   fs.close(&refused)
   return false
 }
 fn main() {
   mapping_and_ranges()
   clone_and_patch()
-  private := fs.create_private_exclusive("private.txt") catch {
+  private := fs.create_private("private.txt") catch {
     #panic("private create")
   }
   fs.write(&private, "private") catch { #panic("private write") }
   fs.set_permissions(&private, 384) catch { #panic("private chmod") }
   fs.close(&private)
-  fs.make_directory("private-directory", 448) catch {
+  dna_fs.make_private_directory("private-directory") catch {
     #panic("private directory permissions")
   }
-  copied := fs.create_private_exclusive("copied-permissions.txt") catch {
+  copied := fs.create_private("copied-permissions.txt") catch {
     #panic("create permission copy")
   }
   fs.preserve_permissions(&copied, "private.txt") catch { #panic("preserve permissions") }
   fs.write(&copied, "copied") catch { #panic("permission copy write") }
   fs.close(&copied)
-  private_transaction := fs.atomic_begin_private("session.txt", "session.tmp") catch {
+  // As persistence.dyn saves sessions: a private temporary, renamed.
+  session := fs.create_private("session.tmp") catch {
     #panic("private atomic save")
   }
+  private_transaction := fs.AtomicFile{ file: session, destination: "session.txt", temporary: "session.tmp", active: true }
   fs.write(&private_transaction.file, "session") catch { #panic("private atomic save") }
   fs.atomic_commit(&private_transaction) catch { #panic("private atomic save") }
   if exists("absent") {
@@ -173,7 +174,7 @@ fn main() {
   }
   fs.write_all("source café.txt", "source") catch { #panic("create fixtures") }
   fs.write_all("target 日本語.txt", "target") catch { #panic("create fixtures") }
-  safe := fs.open_nofollow("source café.txt") catch {
+  safe := dna_fs.open_no_follow("source café.txt") catch {
     #panic("safe open regular file")
   }
   info := fs.file_metadata(&safe) catch { #panic("handle metadata") }
@@ -186,13 +187,13 @@ fn main() {
     #panic("regular metadata")
   }
   renamed_existing := true
-  fs.rename_noreplace("source café.txt", "target 日本語.txt") catch { renamed_existing = false }
+  fs.rename_exclusive("source café.txt", "target 日本語.txt") catch { renamed_existing = false }
   if renamed_existing {
     #panic("rename overwrote destination")
   }
   content("source café.txt", "source")
   content("target 日本語.txt", "target")
-  fs.rename_noreplace("source café.txt", "moved.txt") catch { #panic("rename to new path") }
+  fs.rename_exclusive("source café.txt", "moved.txt") catch { #panic("rename to new path") }
   if exists("source café.txt") {
     #panic("rename to new path")
   }
@@ -207,7 +208,7 @@ fn main() {
   content("target 日本語.txt", "replacement")
   aborted := fs.atomic_begin("target 日本語.txt", "temporary.txt") catch { #panic("atomic abort") }
   fs.write(&aborted.file, "discard") catch { #panic("atomic abort") }
-  fs.atomic_abort(&aborted) catch { #panic("atomic abort") }
+  fs.atomic_abort(&aborted)
   content("target 日本語.txt", "replacement")
   if exists("temporary.txt") {
     #panic("abort left temporary")
@@ -221,9 +222,7 @@ fn main() {
   if committed_dir || !failed.active {
     #panic("invalid replacement succeeded")
   }
-  fs.atomic_abort(&failed) catch {
-    #panic("abort after failed commit")
-  }
+  fs.atomic_abort(&failed)
   protected_meta := fs.metadata("protected-directory") catch { #panic("directory lost") }
   if (protected_meta.mode & 61440) != 16384 {
     #panic("directory lost")
@@ -258,22 +257,28 @@ fn main() {
     if !open_nofollow_fails("link.txt") {
       #panic("safe open followed symlink")
     }
-    link := fs.metadata_nofollow("link.txt") catch { #panic("symlink metadata") }
+    link := fs.link_metadata("link.txt") catch { #panic("symlink metadata") }
     followed := fs.metadata("link.txt") catch { #panic("symlink metadata") }
     if (link.mode & 61440) != 40960 || followed.size != 11 {
       #panic("symlink metadata")
     }
-    target: [4096]u8
-    result := fs.read_link("link.txt", target[..]) catch { #panic("symlink target") }
+    link_arena := mem.arena_alloc(0)
+    defer mem.arena_release(link_arena)
+    result := fs.read_link(link_arena, "link.txt") catch { #panic("symlink target") }
     if !equal(result, "target 日本語.txt") {
       #panic("symlink target")
     }
     fs.remove("link.txt") catch { #panic("unlink symlink") }
     content("target 日本語.txt", "replacement")
   }
+  if exists("pipe") {
+    // A FIFO with no writer: a blocking open would hang here.
+    fifo := dna_fs.open_no_follow("pipe") catch { #panic("non-blocking FIFO open") }
+    fs.close(&fifo)
+  }
   fs.remove("moved.txt") catch { #panic("remove") }
   if exists("moved.txt") {
     #panic("remove")
   }
-  io.println("PASS filesystem Unicode, metadata, enumeration, no-overwrite, atomic commit/abort")
+  io.println("PASS filesystem Unicode, metadata, enumeration, no-overwrite, atomic commit/abort, non-blocking no-follow open")
 }

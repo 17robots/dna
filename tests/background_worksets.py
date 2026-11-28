@@ -83,9 +83,11 @@ pub fn equal(a:[]const u8,b:[]const u8) bool { if a.len!=b.len {return false} fo
 '''
 FILES = '''pub struct State { path:[4096]u8, length:usize }
 pub fn name(file:*const State) []const u8 { return file.path[..file.length] }
-pub struct Stamp { inode, size, modify_seconds, modify_nanos, change_seconds, change_nanos: u64, valid: bool }
+pub struct Stamp { inode, size: u64, mode: u16 }
 pub fn saved_stamp(file:*const State) Stamp { _ = file
   return Stamp{} }
+pub fn known(stamp:Stamp) bool { return stamp.mode != 0 }
+pub fn stamp_values(stamp:Stamp) [6]u64 { return [stamp.inode, stamp.size, 0, 0, 0, 0] }
 pub fn forget_stamp(file:*State) { _ = file }
 '''
 BASE = '''use "std/mem"

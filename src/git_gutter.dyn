@@ -4,9 +4,10 @@
 // The committed text comes from an asynchronous `git show HEAD:./NAME` job in
 // the file's directory, fetched again when the file is saved or renamed;
 // files outside a repository, untracked files and binary output get no
-// markers. The diff compares line hashes: common leading and trailing lines
-// are trimmed, then Myers' algorithm runs on the rest with a bounded number
-// of edits, beyond which the whole changed block is marked modified.
+// markers. std/text/diff compares the lines: common leading and trailing
+// lines are trimmed, then Myers' algorithm runs on the rest with a bounded
+// number of edits, beyond which the whole changed block is marked modified.
+use text_diff "std/text/diff"
 
 const GitMaxBytes: usize = 8388608
 const GitMaxEdits: usize = 500
@@ -18,7 +19,8 @@ enum GitDiffState { Idle, Fetching, Ready, Unavailable }
 // Rows of the current text; a deletion has count 0 and marks the row after it.
 struct GitHunk { first: usize, count: usize, kind: GitHunkKind }
 struct GitDiff {
-  // owner holds this struct; arena owns base and is replaced on each fetch.
+  // owner holds this struct; arena owns base, the committed text, and is
+  // replaced on each fetch.
   owner: *mem.Arena,
   arena: *mem.Arena,
   job: rawptr,
@@ -26,7 +28,7 @@ struct GitDiff {
   path: [4096]u8,
   path_length: usize,
   state: GitDiffState,
-  base: []u64,
+  base: str,
   hunks: [1024]GitHunk,
   hunk_count: usize,
   // The document revision the hunks describe, and when to recompute after edits.
@@ -54,51 +56,6 @@ fn git_waiting(app: *const App) bool {
   }
   return false
 }
-// FNV-1a over each row, rows split at newlines; the last row may be empty.
-fn git_hash_bytes(bytes: str, output: []u64) usize {
-  count: usize = 0
-  hash: u64 = 14695981039346656037
-  for byte in bytes {
-    if byte == 10 {
-      if count < output.len {
-        output[count] = hash
-      }
-      count += 1
-      hash = 14695981039346656037
-    } else {
-      hash = math.wrapping_mul(hash ^ byte, 1099511628211)
-    }
-  }
-  if count < output.len {
-    output[count] = hash
-  }
-  return count + 1
-}
-fn git_hash_document(doc: *const buffer.Document, output: []u64) usize {
-  count: usize = 0
-  hash: u64 = 14695981039346656037
-  at: usize = 0
-  for at < doc.length {
-    chunk := buffer.chunk_at(doc, at)
-    if chunk.len == 0 { break }
-    for byte in chunk {
-      if byte == 10 {
-        if count < output.len {
-          output[count] = hash
-        }
-        count += 1
-        hash = 14695981039346656037
-      } else {
-        hash = math.wrapping_mul(hash ^ byte, 1099511628211)
-      }
-    }
-    at += chunk.len
-  }
-  if count < output.len {
-    output[count] = hash
-  }
-  return count + 1
-}
 fn git_hunk(diff: *GitDiff, first: usize, inserted: usize, deleted: usize) {
   if (inserted == 0 && deleted == 0) || diff.hunk_count == GitMaxHunks { return }
   kind := GitHunkKind.Modified
@@ -110,144 +67,22 @@ fn git_hunk(diff: *GitDiff, first: usize, inserted: usize, deleted: usize) {
   diff.hunks[diff.hunk_count] = GitHunk{first: first, count: inserted, kind: kind}
   diff.hunk_count += 1
 }
-// Myers' shortest edit script between base[low..low+n] and current[low..low+m],
-// as hunks. False when it needs more than GitMaxEdits edits.
-fn git_myers(diff: *GitDiff, scratch: *mem.Arena, base: []const u64, current: []const u64, low: usize) bool {
-  n := base.len
-  m := current.len
-  limit := n + m
-  if limit > GitMaxEdits {
-    limit = GitMaxEdits
-  }
-  width := 2 * limit + 3
-  offset := limit + 1
-  trace := mem.push_array<i32>(scratch, (limit + 1) * width)
-  v := mem.push_array<i32>(scratch, width)
-  for index in 0..width {
-    v[index] = 0
-  }
-  found: usize = limit + 1
-  for d in 0..limit + 1 {
-    k: isize = -#cast(isize, d)
-    for k <= #cast(isize, d) {
-      at := #cast(usize, k + #cast(isize, offset))
-      x: i32 = 0
-      if k == -#cast(isize, d) || (k != #cast(isize, d) && v[at - 1] < v[at + 1]) {
-        x = v[at + 1]
-      } else {
-        x = v[at - 1] + 1
-      }
-      y := x - #cast(i32, k)
-      for #cast(usize, x) < n && y >= 0 && #cast(usize, y) < m && base[x] == current[y] {
-        x += 1
-        y += 1
-      }
-      v[at] = x
-      if #cast(usize, x) >= n && y >= 0 && #cast(usize, y) >= m {
-        found = d
-        break
-      }
-      k += 2
-    }
-    _ = mem.copy(trace[d * width..], v[..width])
-    if found <= limit { break }
-  }
-  if found > limit { return false }
-  // Walk back from the end, recording each edit: insertions at their row of
-  // the current text, deletions at the row they precede.
-  edits := mem.push_array<usize>(scratch, (found + 1) * 2)
-  edit_count: usize = 0
-  x := #cast(isize, n)
-  y := #cast(isize, m)
-  d := found
-  for d > 0 {
-    row := trace[(d - 1) * width..d * width]
-    k := x - y
-    previous: isize = k - 1
-    if k == -#cast(isize, d) || (k != #cast(isize, d) && row[#cast(usize, k - 1 + #cast(isize, offset))] < row[#cast(usize, k + 1 + #cast(isize, offset))]) {
-      previous = k + 1
-    }
-    previous_x := #cast(isize, row[#cast(usize, previous + #cast(isize, offset))])
-    previous_y := previous_x - previous
-    // Back along the diagonal run to the point just after this edit.
-    for x > previous_x && y > previous_y {
-      x -= 1
-      y -= 1
-    }
-    if previous == k + 1 {
-      // Inserted current[y - 1].
-      edits[edit_count * 2] = 1
-      edits[edit_count * 2 + 1] = #cast(usize, y - 1)
-    } else {
-      // Deleted base[x - 1], before current row y.
-      edits[edit_count * 2] = 0
-      edits[edit_count * 2 + 1] = #cast(usize, y)
-    }
-    edit_count += 1
-    x = previous_x
-    y = previous_y
-    d -= 1
-  }
-  // Forward: runs of edits at one place form a hunk.
-  start: usize = 0
-  inserted: usize = 0
-  deleted: usize = 0
-  open := false
-  index := edit_count
-  for index > 0 {
-    index -= 1
-    insert := edits[index * 2] == 1
-    at := edits[index * 2 + 1]
-    if !open || at != start + inserted {
-      if open {
-        git_hunk(diff, low + start, inserted, deleted)
-      }
-      open = true
-      start = at
-      inserted = 0
-      deleted = 0
-    }
-    if insert {
-      inserted += 1
-    } else {
-      deleted += 1
-    }
-  }
-  if open {
-    git_hunk(diff, low + start, inserted, deleted)
-  }
-  return true
-}
 fn git_compute(diff: *GitDiff, doc: *const buffer.Document) {
   diff.hunk_count = 0
   diff.revision = doc.revision
   if doc.length > GitMaxBytes { return }
-  scratch := arena_owner.create(doc.line_count * 8 + 65536)
-  defer arena_owner.release(scratch)
-  rows := doc.line_count + 1
-  storage := mem.push_array<u64>(scratch, rows)
-  m := git_hash_document(doc, storage)
-  if m > rows { return }
-  current := storage[..m]
-  base := diff.base
-  n := base.len
-  prefix: usize = 0
-  for prefix < n && prefix < m && base[prefix] == current[prefix] {
-    prefix += 1
-  }
-  suffix: usize = 0
-  for suffix < n - prefix && suffix < m - prefix && base[n - 1 - suffix] == current[m - 1 - suffix] {
-    suffix += 1
-  }
-  if prefix == n && prefix == m { return }
-  middle_base := base[prefix..n - suffix]
-  middle_current := current[prefix..m - suffix]
-  work := arena_owner.create((GitMaxEdits + 1) * (2 * GitMaxEdits + 3) * 4 + (GitMaxEdits + 1) * 16 + 65536)
+  // The diff needs the text as one run. Copy it into scratch released here:
+  // a document view would keep the flattened copy alive.
+  text := arena_owner.create(doc.length + 64)
+  defer arena_owner.release(text)
+  current := mem.push_bytes(text, doc.length)
+  buffer.copy_range(doc, 0, doc.length, current)
+  work := arena_owner.create(text_diff.scratch_bytes(diff.base, current, GitMaxEdits) + 65536)
   defer arena_owner.release(work)
-  if !git_myers(diff, work, middle_base, middle_current, prefix) {
-    // Too many edits to align: mark the whole changed block.
-    diff.hunk_count = 0
-    git_hunk(diff, prefix, middle_current.len, middle_base.len)
+  // Past GitMaxEdits the result is one change over the whole differing block.
+  result := text_diff.lines(work, work, diff.base, current, GitMaxEdits)
+  for hunk in result.hunks {
+    git_hunk(diff, hunk.new_start, hunk.new_count, hunk.old_count)
   }
 }
 fn git_fetch(slot: *Slot, path: str) {
@@ -309,17 +144,10 @@ fn git_tick(app: *App) bool {
         if diff.arena != nil {
           arena_owner.release(diff.arena)
         }
-        diff.arena = arena_owner.create(length * 9 + 65536)
+        diff.arena = arena_owner.create(length + 65536)
         bytes := mem.push_bytes(diff.arena, length + 1)
         _ = job_output(diff.job, &bytes[0], length + 1)
-        rows: usize = 1
-        for byte in bytes[..length] {
-          if byte == 10 {
-            rows += 1
-          }
-        }
-        storage := mem.push_array<u64>(diff.arena, rows)
-        diff.base = storage[..git_hash_bytes(bytes[..length], storage)]
+        diff.base = bytes[..length]
         diff.state = .Ready
         diff.revision = 0
         diff.due = 0

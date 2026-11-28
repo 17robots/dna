@@ -1,4 +1,6 @@
 // Bounded main-thread LSP framing. Bytes belong to this handle until take/close.
+use jsonrpc "std/encoding/jsonrpc"
+
 struct RpcTransport {
   child: OwnedProcess,
   failed: bool,
@@ -10,8 +12,10 @@ struct RpcTransport {
   capacity: usize,
   sent: usize,
   pending: usize,
+  // The frame at the front of incoming, until take: its header and body sizes.
   header: usize,
   body: usize,
+  decoder: jsonrpc.Decoder,
   building: bool,
   build_capacity: usize,
   // A parked reservation is still being written, by worker threads, after
@@ -38,6 +42,7 @@ fn rpc_spawn(command: *const u8, directory: *const u8, shell: bool) *RpcTranspor
     return nil
   }
   state.child = proc_take(&child)
+  state.decoder = jsonrpc.Decoder{}
   dna_watch(state.child.output, 0)
   dna_watch(state.child.error, 0)
   return state
@@ -136,32 +141,11 @@ pub fn dna_rpc_send_abort(state: *RpcTransport) {
     state.building = false
   }
 }
-// Content-Length header for length into header; returns its size.
-fn rpc_header(header: []u8, length: usize) usize {
-  prefix: str = "Content-Length: "
-  suffix: str = "\r\n\r\n"
-  _ = copy(&header[0], &prefix[0], prefix.len)
-  used := prefix.len
-  digits: [20]u8
-  count: usize = 0
-  number := length
-  for number > 0 {
-    digits[count] = #cast(u8, (number % 10)) + 48
-    count += 1
-    number /= 10
-  }
-  for count > 0 {
-    count -= 1
-    header[used] = digits[count]
-    used += 1
-  }
-  _ = copy(&header[used], &suffix[0], 4)
-  return used + 4
-}
 // Frame the reservation's length body bytes into the queue (or later).
 fn rpc_commit(state: *RpcTransport, length: usize) {
-  header: [64]u8
-  used := rpc_header(header[..], length)
+  framed := jsonrpc.header(length)
+  header := framed.bytes
+  used := framed.length
   if state.build_later {
     at := state.later_length
     capacity := at + state.build_capacity + 64
@@ -221,91 +205,24 @@ pub fn dna_rpc_send(state: *RpcTransport, bytes: *const u8, length: usize) i32 {
   _ = copy(target, bytes, length)
   return dna_rpc_send_commit(state, length)
 }
+// Whether a whole frame is at the front of incoming. Headers are bounded to
+// 8192 bytes and bodies to 8 MiB; a malformed header, or an empty body (which
+// take cannot return), fails the transport.
 fn rpc_parse(state: *RpcTransport) bool {
-  if state.body > 0 { return state.used >= state.header + state.body }
-  if state.used < 4 { return false }
-  text := #slice(state.incoming, state.used)
-  header: usize = 0
-  at: usize = 0
-  for at + 3 < state.used && at < 8192 {
-    if text[at] == 13 && text[at + 1] == 10 && text[at + 2] == 13 && text[at + 3] == 10 {
-      header = at + 4
-      break
-    }
-    at += 1
-  }
-  if header == 0 {
-    if state.used > 8192 {
-      state.failed = true
-    }
-    return false
-  }
-  if header > 8192 {
+  if state.body > 0 { return true }
+  if state.used == 0 { return false }
+  frame := jsonrpc.decode(&state.decoder, #slice(state.incoming, state.used)) catch {
     state.failed = true
     return false
   }
-  state.header = header
-  at = 0
-  found: bool = false
-  name: str = "content-length:"
-  for at < header - 2 {
-    end := at
-    for end + 1 < header && !(text[end] == 13 && text[end + 1] == 10) {
-      end += 1
-    }
-    if end + 1 >= header {
-      state.failed = true
-      return false
-    }
-    matched := end - at >= 15
-    index: usize = 0
-    for matched && index < 15 {
-      character := text[at + index]
-      if character >= 65 && character <= 90 {
-        character += 32
-      }
-      if character != name[index] {
-        matched = false
-      }
-      index += 1
-    }
-    if matched {
-      if found {
-        state.failed = true
-        return false
-      }
-      found = true
-      index = at + 15
-      for index < end && (text[index] == 32 || text[index] == 9) {
-        index += 1
-      }
-      if index == end {
-        state.failed = true
-        return false
-      }
-      length: usize = 0
-      for index < end {
-        digit := text[index]
-        if digit < 48 || digit > 57 || length > 838860 {
-          state.failed = true
-          return false
-        }
-        length = length * 10 + (digit - 48)
-        index += 1
-      }
-      if length == 0 || length > 8388608 {
-        state.failed = true
-        return false
-      }
-      state.body = length
-    }
-    at = end + 2
-  }
-  if !found {
+  if !frame.ready { return false }
+  if frame.body.len == 0 {
     state.failed = true
     return false
   }
-  return state.used >= state.header + state.body
+  state.header = frame.length - frame.body.len
+  state.body = frame.body.len
+  return true
 }
 fn rpc_flush(state: *RpcTransport) {
   if state.pending <= state.sent {

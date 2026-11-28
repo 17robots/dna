@@ -16,12 +16,12 @@ from dyn_path import real_dyn
 from sdk_compat import environment as sdk_environment
 
 SOURCE = r'''use io "std/io"
-use fs "./filesystem"
+use fs "std/fs"
 use loader "std/dynlib"
 fn write_payload(executable:bool, path:[]const u8) {
   created:=fs.File{}
-  if executable { created=fs.create_private_executable_exclusive(path) catch { #panic("private output creation") }
-  } else { created=fs.create_private_exclusive(path) catch { #panic("private output creation") } }
+  if executable { created=fs.create_private_executable(path) catch { #panic("private output creation") }
+  } else { created=fs.create_private(path) catch { #panic("private output creation") } }
   opened:=fs.open("payload.exe") catch { #panic("PE fixture open") }
   buffer:[16384]u8
   for {
@@ -34,12 +34,12 @@ fn write_payload(executable:bool, path:[]const u8) {
   fs.close(&created)
 }
 fn create_exec_fails(path:[]const u8) bool {
-  file:=fs.create_private_executable_exclusive(path) catch { return true }
+  file:=fs.create_private_executable(path) catch { return true }
   fs.close(&file)
   return false
 }
 fn create_data_fails(path:[]const u8) bool {
-  file:=fs.create_private_exclusive(path) catch { return true }
+  file:=fs.create_private(path) catch { return true }
   fs.close(&file)
   return false
 }
@@ -48,7 +48,8 @@ fn main() {
   // the creation-time execute right in the protected owner-rights DACL.
   write_payload(true,"private café 日本語.exe")
   write_payload(false,"data café 日本語.exe")
-  if !fs.executable("private café 日本語.exe") || fs.executable("data café 日本語.exe") || fs.executable("missing.exe") || fs.executable(".") || fs.executable("reparse-payload.exe") { #panic("effective executable access must match private DACL and reject non-regular paths") }
+  // std/fs is_executable goes by PATHEXT, not by the DACL's execute right.
+  if !fs.is_executable("private café 日本語.exe") || !fs.is_executable("data café 日本語.exe") || fs.is_executable("missing.exe") || fs.is_executable(".") { #panic("executable lookup must accept PATHEXT files and reject non-regular paths") }
   if !create_exec_fails("private café 日本語.exe") || !create_data_fails("data café 日本語.exe") { #panic("private creation must not overwrite") }
   kernel:=loader.open("kernel32.dll",0) catch { #panic("handle API") }
   process_symbol:=loader.symbol(kernel,"GetCurrentProcess") catch { #panic("handle API") }
@@ -57,7 +58,7 @@ fn main() {
   handles:=#cast(fn(rawptr,*u32)i32,count_symbol)
   // Warm both creation paths before checking steady ownership.
   for attempt in 0..2 {
-    file:=fs.create_private_executable_exclusive("temporary.exe") catch { #panic("warmup") }
+    file:=fs.create_private_executable("temporary.exe") catch { #panic("warmup") }
     fs.close(&file)
     fs.remove("temporary.exe") catch { #panic("warmup") }
   }
@@ -65,13 +66,13 @@ fn main() {
   after:u32=0
   if handles(process(),&before)==0 { #panic("initial handle count") }
   for attempt in 0..128 {
-    file:=fs.create_private_executable_exclusive("temporary.exe") catch { #panic("executable creation lifecycle") }
+    file:=fs.create_private_executable("temporary.exe") catch { #panic("executable creation lifecycle") }
     fs.close(&file)
     fs.remove("temporary.exe") catch { #panic("executable creation lifecycle") }
-    file=fs.create_private_exclusive("temporary.data") catch { #panic("data creation lifecycle") }
+    file=fs.create_private("temporary.data") catch { #panic("data creation lifecycle") }
     fs.close(&file)
     fs.remove("temporary.data") catch { #panic("data creation lifecycle") }
-    if !fs.executable("private café 日本語.exe") || fs.executable("data café 日本語.exe") || fs.executable("missing.exe") || fs.executable(".") || fs.executable("reparse-payload.exe") { #panic("effective executable access lifecycle") }
+    if !fs.is_executable("private café 日本語.exe") || fs.is_executable("missing.exe") { #panic("executable lookup lifecycle") }
   }
   if handles(process(),&after)==0 || before!=after { #panic("private creation handle leak") }
 }

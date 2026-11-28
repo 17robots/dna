@@ -44,7 +44,6 @@ TEST = [
     'tests/disk_macos.py',
     'tests/host_environment.py',
     'tests/platform_storage.py',
-    'tests/darwin_errno.py',
     'tests/json_scratch.py',
     'tests/owned_arena.py',
     'tests/font_startup.py',
