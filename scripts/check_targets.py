@@ -15,9 +15,7 @@ from pathlib import Path
 from dyn_path import real_dyn
 
 ROOT = Path(__file__).resolve().parents[1]
-# aarch64-linux is not a DNA target yet: the compiler has no aarch64 mapping
-# for renameat2, copy_file_range, fchmod or pidfd_open.
-TARGETS = ('x86_64-linux', 'x86_64-macos', 'aarch64-macos', 'x86_64-windows', 'aarch64-windows')
+TARGETS = ('x86_64-linux', 'aarch64-linux', 'x86_64-macos', 'aarch64-macos', 'x86_64-windows', 'aarch64-windows')
 # Native support imports these editor modules by relative path.
 NATIVE_MODULES = ('filesystem', 'host', 'cstring', 'owned_arena')
 
