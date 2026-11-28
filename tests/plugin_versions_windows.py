@@ -29,7 +29,7 @@ fn proc_read_raw(fd:i32,bytes:*u8,length:usize)isize {
 fn dna_notify() {}
 fn native_initialize() {}
 pub fn test_stage(root,name,manifest,executable,leaf:*const u8)i32 {
-  plugin_win_prepare()
+  install_win_prepare()
   parent:=rec_open(root,720896,0)
   if parent<0 { return 0 }
   defer _=rec_close(parent)
@@ -77,7 +77,7 @@ pub fn test_parent_diagnostic(index:usize)i32 {
   return test_parent_diagnostics[index]
 }
 pub fn test_parent_sharing(root:*const u8)i32 {
-  plugin_win_prepare()
+  install_win_prepare()
   parent:=rec_open(root,720896,0)
   if parent<0 { test_parent_diagnostics[0]=rec_errno().*
     return -1 }
@@ -137,7 +137,7 @@ pub fn test_parent_sharing(root:*const u8)i32 {
   return 1
 }
 pub fn test_private_primitive(root,name:*const u8,directory,executable:i32)i32 {
-  plugin_win_prepare()
+  install_win_prepare()
   parent:=rec_open(root,720896,0)
   if parent<0 { test_last_errno=rec_errno().*
     return -1 }

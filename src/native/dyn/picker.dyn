@@ -36,37 +36,35 @@ fn picker_capacity(current: usize, need: usize) usize {
   }
   return capacity
 }
+// Grows items to hold need entries, doubling from 4096; false when memory runs out.
+fn picker_grow<T>(items: *[]T, need: usize) bool {
+  if need <= items.*.len { return true }
+  capacity := picker_capacity(items.*.len, need)
+  old: rawptr = nil
+  if items.*.len != 0 {
+    old = #cast(rawptr, &items.*[0])
+  }
+  pointer := #cast(*T, dna_memory_realloc(old, capacity * #sizeof(T), 1))
+  if pointer == nil { return false }
+  items.* = #slice(pointer, capacity)
+  return true
+}
+// The UI reads names and offsets under the lock, so they grow under it.
 fn picker_grow_names(worker: *NativePicker, need: usize) bool {
   if need <= worker.names.len { return true }
-  capacity := picker_capacity(worker.names.len, need)
-  rec_lock(worker.lock)
-  defer rec_unlock(worker.lock)
-  old: rawptr = nil
-  if worker.names.len != 0 {
-    old = #cast(rawptr, &worker.names[0])
-  }
-  pointer := #cast(*u8, dna_memory_realloc(old, capacity, 1))
-  if pointer == nil { return false }
-  worker.names = #slice(pointer, capacity)
-  return true
+  dna_mutex_lock(worker.lock)
+  defer dna_mutex_unlock(worker.lock)
+  return picker_grow(&worker.names, need)
 }
 fn picker_grow_offsets(worker: *NativePicker, need: usize) bool {
   if need <= worker.offsets.len { return true }
-  capacity := picker_capacity(worker.offsets.len, need)
-  rec_lock(worker.lock)
-  defer rec_unlock(worker.lock)
-  old: rawptr = nil
-  if worker.offsets.len != 0 {
-    old = #cast(rawptr, &worker.offsets[0])
-  }
-  pointer := #cast(*usize, dna_memory_realloc(old, capacity * #sizeof(usize), 1))
-  if pointer == nil { return false }
-  worker.offsets = #slice(pointer, capacity)
-  return true
+  dna_mutex_lock(worker.lock)
+  defer dna_mutex_unlock(worker.lock)
+  return picker_grow(&worker.offsets, need)
 }
 fn picker_publish(scan: *PickerScan, complete: bool) {
   worker := scan.owner
-  rec_lock(worker.lock)
+  dna_mutex_lock(worker.lock)
   if !picker_cancelled(scan) {
     worker.count = scan.count
     worker.visited = scan.visited
@@ -76,8 +74,8 @@ fn picker_publish(scan: *PickerScan, complete: bool) {
     }
     worker.published = scan.generation
   }
-  rec_unlock(worker.lock)
-  rec_notify()
+  dna_mutex_unlock(worker.lock)
+  dna_notify()
 }
 // Folders waiting to be read, as NUL-terminated relative paths. Traversal is
 // breadth-first so files near the root are indexed before the visit budget is
@@ -88,28 +86,19 @@ fn picker_enqueue(scan: *PickerScan, queue: *PickerQueue, relative: *const u8, l
     scan.flags |= 1
     return
   }
-  if queue.used + length + 1 > queue.bytes.len {
-    capacity := picker_capacity(queue.bytes.len, queue.used + length + 1)
-    old: rawptr = nil
-    if queue.bytes.len != 0 {
-      old = #cast(rawptr, &queue.bytes[0])
-    }
-    pointer := #cast(*u8, dna_memory_realloc(old, capacity, 1))
-    if pointer == nil {
-      scan.flags |= 1
-      return
-    }
-    queue.bytes = #slice(pointer, capacity)
+  if !picker_grow(&queue.bytes, queue.used + length + 1) {
+    scan.flags |= 1
+    return
   }
   _ = copy(&queue.bytes[queue.used], relative, length + 1)
   queue.used += length + 1
 }
 fn picker_directory(scan: *PickerScan, queue: *PickerQueue, path: *const u8, relative: *const u8, depth: usize) {
-  rec_lock(scan.owner.lock)
+  dna_mutex_lock(scan.owner.lock)
   if dna_directory_watch_add(scan.owner.watch, path) == 0 {
     scan.flags |= 4
   }
-  rec_unlock(scan.owner.lock)
+  dna_mutex_unlock(scan.owner.lock)
   fd := rec_open(path, 589824, 0)
   if fd < 0 {
     scan.flags |= 2
@@ -219,19 +208,19 @@ fn picker_worker(pointer: rawptr) i32 {
   worker := #cast(*NativePicker, pointer)
   completed: u64 = 0
   for {
-    rec_lock(worker.lock)
+    dna_mutex_lock(worker.lock)
     for sync.load_u32(&worker.stop) == 0 && completed == sync.load_u64(&worker.generation) {
-      rec_wait(worker.wake, worker.lock)
+      dna_condition_wait(worker.wake, worker.lock)
     }
     if sync.load_u32(&worker.stop) != 0 {
-      rec_unlock(worker.lock)
+      dna_mutex_unlock(worker.lock)
       break
     }
     completed = sync.load_u64(&worker.generation)
     root := worker.root
     dna_directory_watch_clear(worker.watch)
     _ = dna_directory_watch_poll(worker.watch)
-    rec_unlock(worker.lock)
+    dna_mutex_unlock(worker.lock)
     scan := PickerScan{owner: worker, generation: completed}
     if root[0] != 0 {
       picker_walk(&scan, &root[0])
@@ -243,21 +232,21 @@ fn picker_worker(pointer: rawptr) i32 {
 pub fn dna_picker_open() *NativePicker {
   worker := #cast(*NativePicker, search_calloc(1, #sizeof(NativePicker), 1))
   if worker == nil { return nil }
-  worker.lock = rec_mutex()
-  worker.wake = rec_condition()
+  worker.lock = dna_mutex_create()
+  worker.wake = dna_condition_create()
   worker.watch = dna_directory_watch_open()
   if worker.lock != nil && worker.wake != nil {
-    worker.thread = rec_thread(picker_worker, #cast(rawptr, worker))
+    worker.thread = dna_thread_create(picker_worker, #cast(rawptr, worker))
   }
   if worker.thread == nil {
     if worker.watch != nil {
       dna_directory_watch_close(worker.watch)
     }
     if worker.wake != nil {
-      rec_condition_free(worker.wake)
+      dna_condition_destroy(worker.wake)
     }
     if worker.lock != nil {
-      rec_mutex_free(worker.lock)
+      dna_mutex_destroy(worker.lock)
     }
     search_free(#cast(rawptr, worker))
     return nil
@@ -266,18 +255,18 @@ pub fn dna_picker_open() *NativePicker {
 }
 pub fn dna_picker_submit(worker: *NativePicker, root: *const u8) u64 {
   if worker == nil { return 0 }
-  rec_lock(worker.lock)
+  dna_mutex_lock(worker.lock)
   search_copy_text(worker.root[..], root)
   request_generation := sync.fetch_add_u64(&worker.generation, 1) + 1
-  rec_signal(worker.wake)
-  rec_unlock(worker.lock)
+  dna_condition_signal(worker.wake)
+  dna_mutex_unlock(worker.lock)
   return request_generation
 }
 // -1 stale, 0 pending, 1 complete, 2 partial. flags: limited=1,error=2,watch fallback=4.
 pub fn dna_picker_poll(worker: *NativePicker, request_generation: u64, count: *usize, visited: *usize, flags: *u32) i32 {
   if worker == nil { return -1 }
-  rec_lock(worker.lock)
-  defer rec_unlock(worker.lock)
+  dna_mutex_lock(worker.lock)
+  defer dna_mutex_unlock(worker.lock)
   if sync.load_u64(&worker.generation) != request_generation { return -1 }
   if worker.published != request_generation { return 0 }
   count.* = worker.count
@@ -288,8 +277,8 @@ pub fn dna_picker_poll(worker: *NativePicker, request_generation: u64, count: *u
 }
 pub fn dna_picker_row(worker: *NativePicker, request_generation: u64, index: usize, output: *u8, capacity: usize) usize {
   if worker == nil { return 0 }
-  rec_lock(worker.lock)
-  defer rec_unlock(worker.lock)
+  dna_mutex_lock(worker.lock)
+  defer dna_mutex_unlock(worker.lock)
   if sync.load_u64(&worker.generation) != request_generation || worker.published != request_generation || index >= worker.count {
     return 0
   }
@@ -301,20 +290,20 @@ pub fn dna_picker_row(worker: *NativePicker, request_generation: u64, index: usi
 }
 pub fn dna_picker_changed(worker: *NativePicker) i32 {
   if worker == nil { return 0 }
-  rec_lock(worker.lock)
-  defer rec_unlock(worker.lock)
+  dna_mutex_lock(worker.lock)
+  defer dna_mutex_unlock(worker.lock)
   return dna_directory_watch_poll(worker.watch)
 }
 pub fn dna_picker_close(worker: *NativePicker) {
   if worker == nil { return }
-  rec_lock(worker.lock)
+  dna_mutex_lock(worker.lock)
   sync.store_u32(&worker.stop, 1)
-  rec_signal(worker.wake)
-  rec_unlock(worker.lock)
-  rec_join(worker.thread, nil)
+  dna_condition_signal(worker.wake)
+  dna_mutex_unlock(worker.lock)
+  dna_thread_join(worker.thread, nil)
   dna_directory_watch_close(worker.watch)
-  rec_condition_free(worker.wake)
-  rec_mutex_free(worker.lock)
+  dna_condition_destroy(worker.wake)
+  dna_mutex_destroy(worker.lock)
   if worker.names.len != 0 {
     dna_memory_free(#cast(rawptr, &worker.names[0]))
   }

@@ -64,6 +64,45 @@ pub fn replace_range(document: *Document, low: usize, high: usize, text: str, se
   shift(selections, low, high, text.len, length)
   return true
 }
+// Every selection as an EditRange (low <= high, direction in reversed),
+// the primary first. Returns how many; ranges needs room for 32.
+fn edit_ranges(document: *const Document, ranges: []EditRange) usize {
+  count := document.secondary.count + 1
+  ranges[0] = EditRange{low: start(document), high: end(document), primary: true, reversed: document.cursor < document.anchor}
+  for index in 1..count {
+    selected := document.secondary.ranges[index - 1]
+    forward := ordered(selected)
+    ranges[index] = EditRange{low: forward.anchor, high: forward.cursor, reversed: selected.cursor < selected.anchor}
+  }
+  return count
+}
+// Stable insertion sort by low; at most 32 ranges.
+fn sort_edit_ranges(ranges: []EditRange) {
+  for index in 1..ranges.len {
+    moving := ranges[index]
+    at := index
+    for at > 0 && ranges[at - 1].low > moving.low {
+      ranges[at] = ranges[at - 1]
+      at -= 1
+    }
+    ranges[at] = moving
+  }
+}
+// Stores [low, high) as the primary or the next secondary, in range's
+// direction. Callers clear the secondaries first.
+fn place_edit_range(document: *Document, range: EditRange, low: usize, high: usize) {
+  selection := Selection{anchor: low, cursor: high}
+  if range.reversed {
+    selection = Selection{anchor: high, cursor: low}
+  }
+  if range.primary {
+    document.anchor = selection.anchor
+    document.cursor = selection.cursor
+  } else {
+    document.secondary.ranges[document.secondary.count] = selection
+    document.secondary.count += 1
+  }
+}
 // The same range with anchor <= cursor.
 pub fn ordered(selection: Selection) Selection {
   if selection.anchor > selection.cursor {
@@ -194,29 +233,8 @@ fn replace_many(document: *Document, text: str, characters: bool) bool {
   if !valid(text) { return false }
 
   ranges: [32]EditRange
-  count := document.secondary.count + 1
-  ranges[0] = EditRange{low: start(document), high: end(document), primary: true}
-
-  for index in 1..count {
-    selection := document.secondary.ranges[index - 1]
-    low := selection.anchor
-    high := selection.cursor
-    if low > high {
-      swap := low
-      low = high
-      high = swap
-    }
-    ranges[index] = EditRange{low: low, high: high}
-  }
-  for index in 1..count {
-    moving := ranges[index]
-    at := index
-    for at > 0 && ranges[at - 1].low > moving.low {
-      ranges[at] = ranges[at - 1]
-      at -= 1
-    }
-    ranges[at] = moving
-  }
+  count := edit_ranges(document, ranges[..])
+  sort_edit_ranges(ranges[..count])
   merged: usize = 0
   for index in 0..count {
     current := ranges[index]
@@ -414,27 +432,8 @@ pub fn replace_fragments(document: *Document, fragments: []const str) bool {
   count := document.secondary.count + 1
   if fragments.len != count { return false }
   ranges: [32]EditRange
-  ranges[0] = EditRange{low: start(document), high: end(document), primary: true}
-  for index in 1..count {
-    selection := document.secondary.ranges[index - 1]
-    low := selection.anchor
-    high := selection.cursor
-    if low > high {
-      swap := low
-      low = high
-      high = swap
-    }
-    ranges[index] = EditRange{low: low, high: high}
-  }
-  for index in 1..count {
-    moving := ranges[index]
-    at := index
-    for at > 0 && ranges[at - 1].low > moving.low {
-      ranges[at] = ranges[at - 1]
-      at -= 1
-    }
-    ranges[at] = moving
-  }
+  _ = edit_ranges(document, ranges[..])
+  sort_edit_ranges(ranges[..count])
   inserted: usize = 0
   for index in 0..count {
     range := ranges[index]
@@ -589,27 +588,8 @@ pub fn rotate_contents(document: *Document, backward: bool, count: usize) bool {
   size := document.secondary.count + 1
   if size < 2 { return true }
   ranges: [32]EditRange
-  ranges[0] = EditRange{low: start(document), high: end(document), primary: true, reversed: document.cursor < document.anchor}
-  for index in 1..size {
-    selected := document.secondary.ranges[index - 1]
-    low := selected.anchor
-    high := selected.cursor
-    if low > high {
-      swap := low
-      low = high
-      high = swap
-    }
-    ranges[index] = EditRange{low: low, high: high, reversed: selected.cursor < selected.anchor}
-  }
-  for index in 1..size {
-    moving := ranges[index]
-    at := index
-    for at > 0 && ranges[at - 1].low > moving.low {
-      ranges[at] = ranges[at - 1]
-      at -= 1
-    }
-    ranges[at] = moving
-  }
+  _ = edit_ranges(document, ranges[..])
+  sort_edit_ranges(ranges[..size])
   total: usize = 0
   for index in 0..size {
     if index > 0 && (ranges[index].low < ranges[index - 1].high || ranges[index].low == ranges[index - 1].low) {
@@ -649,19 +629,7 @@ pub fn rotate_contents(document: *Document, backward: bool, count: usize) bool {
     entry := ranges[index]
     position := entry.low - removed + added
     selected_end := position + fragments[index].len
-    range_anchor := position
-    range_cursor := selected_end
-    if entry.reversed {
-      range_anchor = selected_end
-      range_cursor = position
-    }
-    if entry.primary {
-      document.anchor = range_anchor
-      document.cursor = range_cursor
-    } else {
-      document.secondary.ranges[document.secondary.count] = Selection{anchor: range_anchor, cursor: range_cursor}
-      document.secondary.count += 1
-    }
+    place_edit_range(document, entry, position, selected_end)
     removed += entry.high - entry.low
     added += fragments[index].len
   }
@@ -671,27 +639,8 @@ pub fn rotate_contents(document: *Document, backward: bool, count: usize) bool {
 
 pub fn merge_selections(document: *Document, consecutive: bool) {
   ranges: [32]EditRange
-  ranges[0] = EditRange{low: start(document), high: end(document), primary: true, reversed: document.cursor < document.anchor}
-  size := document.secondary.count + 1
-  for index in 1..size {
-    selected := document.secondary.ranges[index - 1]
-    low := selected.anchor
-    high := selected.cursor
-    if low > high {
-      low = selected.cursor
-      high = selected.anchor
-    }
-    ranges[index] = EditRange{low: low, high: high, reversed: selected.cursor < selected.anchor}
-  }
-  for index in 1..size {
-    moving := ranges[index]
-    at := index
-    for at > 0 && ranges[at - 1].low > moving.low {
-      ranges[at] = ranges[at - 1]
-      at -= 1
-    }
-    ranges[at] = moving
-  }
+  size := edit_ranges(document, ranges[..])
+  sort_edit_ranges(ranges[..size])
   count: usize = 1
   for index in 1..size {
     previous := &ranges[count - 1]
@@ -711,19 +660,7 @@ pub fn merge_selections(document: *Document, consecutive: bool) {
   }
   document.secondary.count = 0
   for index in 0..count {
-    range := ranges[index]
-    selection := Selection{anchor: range.low, cursor: range.high}
-    if range.reversed {
-      selection.anchor = range.high
-      selection.cursor = range.low
-    }
-    if range.primary {
-      document.anchor = selection.anchor
-      document.cursor = selection.cursor
-    } else {
-      document.secondary.ranges[document.secondary.count] = selection
-      document.secondary.count += 1
-    }
+    place_edit_range(document, ranges[index], ranges[index].low, ranges[index].high)
   }
   document.goal_valid = false
 }

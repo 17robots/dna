@@ -204,6 +204,8 @@ fn main() {
 '''
 fixture += "\n".join(block(source, "fn " + name + "(") for name in
                      ("recovery_pieces", "recovery_apply_pieces", "recovery_patch", "session_capture", "recovery_tick"))
+helpers = (ROOT / "src/text_helpers.dyn").read_text()
+fixture += "\n" + block(helpers, "fn path_leaf_start(") + "\n" + block(helpers, "fn config_dir_path(")
 fixture += "\nconst RecoveryPatchLimit: usize = 4026531840\nconst RecoveryRecordLimit: usize = 4294967295\nconst RecoveryPiecesMinimum: usize = 1048576\n"
 restore_source = source[source.index("fn session_restore("):]
 fixture += '''

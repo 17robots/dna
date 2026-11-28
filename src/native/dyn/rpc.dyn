@@ -26,7 +26,11 @@ struct RpcTransport {
 }
 
 pub fn dna_rpc_open(command: *const u8, directory: *const u8) *RpcTransport {
-  child := proc_open(command, directory, true)
+  return rpc_spawn(command, directory, true)
+}
+// Starts the child (through the shell when shell is set) and watches its output.
+fn rpc_spawn(command: *const u8, directory: *const u8, shell: bool) *RpcTransport {
+  child := proc_open(command, directory, shell)
   if child.pid == 0 { return nil }
   state := #cast(*RpcTransport, rec_alloc(1, #sizeof(RpcTransport)))
   if state == nil {
@@ -34,9 +38,69 @@ pub fn dna_rpc_open(command: *const u8, directory: *const u8) *RpcTransport {
     return nil
   }
   state.child = proc_take(&child)
-  proc_watch(state.child.output, 0)
-  proc_watch(state.child.error, 0)
+  dna_watch(state.child.output, 0)
+  dna_watch(state.child.error, 0)
   return state
+}
+// Moves unsent bytes to the front of the queue; returns how many remain.
+fn rpc_compact(state: *RpcTransport) usize {
+  remaining := state.pending - state.sent
+  if remaining > 0 && state.sent > 0 {
+    _ = proc_move(state.queue, &#slice(state.queue, state.pending)[state.sent], remaining)
+  }
+  state.pending = remaining
+  state.sent = 0
+  return remaining
+}
+// Grows the incoming buffer toward limit and reads once: the bytes read,
+// 0 when the read would block, or -1 after marking the transport failed.
+fn rpc_receive(state: *RpcTransport, limit: usize) isize {
+  need := state.used + 65536
+  if need > limit {
+    need = limit
+  }
+  if need == state.used {
+    state.failed = true
+    return -1
+  }
+  if need > state.capacity {
+    bytes := proc_realloc(state.incoming, need)
+    if bytes == nil {
+      state.failed = true
+      return -1
+    }
+    state.incoming = bytes
+    state.capacity = need
+  }
+  received := proc_read(state.child.output, &#slice(state.incoming, state.capacity)[state.used], need - state.used)
+  if received > 0 {
+    state.used += #cast(usize, received)
+    return received
+  }
+  if received == -11 || received == -4 { return 0 }
+  state.failed = true
+  return -1
+}
+// Watches input only while bytes wait to be sent; a failed transport is
+// unwatched entirely.
+fn rpc_arm(state: *RpcTransport) {
+  if state.failed {
+    dna_unwatch(state.child.input)
+    dna_unwatch(state.child.output)
+    dna_unwatch(state.child.error)
+    return
+  }
+  if state.pending > state.sent || (state.later_length > 0 && !state.parked) {
+    dna_watch(state.child.input, 1)
+  } else {
+    dna_unwatch(state.child.input)
+  }
+  if state.error_eof {
+    dna_unwatch(state.child.error)
+  } else {
+    dna_watch(state.child.error, 0)
+  }
+  dna_watch(state.child.output, 0)
 }
 // Outgoing document messages can be larger than incoming server responses.
 // Begin/commit lets the UI encode tree chunks straight into the owned queue.
@@ -57,13 +121,8 @@ pub fn dna_rpc_send_begin(state: *RpcTransport, capacity: usize) *u8 {
     state.build_capacity = capacity
     return &#slice(later, state.later_length + capacity + 64)[state.later_length + 64]
   }
-  remaining := state.pending - state.sent
-  if remaining > RpcOutgoingLimit + 8192 - capacity - 64 { return nil }
-  if remaining > 0 && state.sent > 0 {
-    _ = proc_move(state.queue, &#slice(state.queue, state.pending)[state.sent], remaining)
-  }
-  state.pending = remaining
-  state.sent = 0
+  if state.pending - state.sent > RpcOutgoingLimit + 8192 - capacity - 64 { return nil }
+  remaining := rpc_compact(state)
   queue := proc_realloc(state.queue, remaining + capacity + 64)
   if queue == nil { return nil }
   state.queue = queue
@@ -109,7 +168,7 @@ fn rpc_commit(state: *RpcTransport, length: usize) {
     _ = proc_move(&#slice(state.later, capacity)[at + used], &#slice(state.later, capacity)[at + 64], length)
     _ = copy(&#slice(state.later, capacity)[at], &header[0], used)
     state.later_length = at + used + length
-    proc_watch(state.child.input, 1)
+    dna_watch(state.child.input, 1)
     return
   }
   remaining := state.pending
@@ -120,13 +179,13 @@ fn rpc_commit(state: *RpcTransport, length: usize) {
     _ = copy(&#slice(state.queue, capacity)[remaining + 64 - used], &header[0], used)
     state.sent = remaining + 64 - used
     state.pending = remaining + 64 + length
-    proc_watch(state.child.input, 1)
+    dna_watch(state.child.input, 1)
     return
   }
   _ = proc_move(&#slice(state.queue, capacity)[remaining + used], &#slice(state.queue, capacity)[remaining + 64], length)
   _ = copy(&#slice(state.queue, capacity)[remaining], &header[0], used)
   state.pending = remaining + used + length
-  proc_watch(state.child.input, 1)
+  dna_watch(state.child.input, 1)
 }
 pub fn dna_rpc_send_commit(state: *RpcTransport, length: usize) i32 {
   if state == nil || !state.building { return 0 }
@@ -298,46 +357,11 @@ pub fn dna_rpc_size(state: *RpcTransport) isize {
   ready := rpc_parse(state)
   attempt: usize = 0
   for attempt < 4 && !ready && !state.failed {
-    need := state.used + 65536
-    if need > 8396800 {
-      need = 8396800
-    }
-    if need == state.used {
-      state.failed = true
-      break
-    }
-    if need > state.capacity {
-      bytes := proc_realloc(state.incoming, need)
-      if bytes == nil {
-        state.failed = true
-        break
-      }
-      state.incoming = bytes
-      state.capacity = need
-    }
-    received := proc_read(state.child.output, &#slice(state.incoming, state.capacity)[state.used], need - state.used)
-    if received > 0 {
-      state.used += #cast(usize, received)
-      ready = rpc_parse(state)
-    } else if received == -11 || received == -4 {
-      break
-    } else {
-      state.failed = true
-      break
-    }
+    if rpc_receive(state, 8396800) <= 0 { break }
+    ready = rpc_parse(state)
     attempt += 1
   }
-  if state.pending > state.sent || (state.later_length > 0 && !state.parked) {
-    proc_watch(state.child.input, 1)
-  } else {
-    proc_unwatch(state.child.input)
-  }
-  if state.error_eof {
-    proc_unwatch(state.child.error)
-  } else {
-    proc_watch(state.child.error, 0)
-  }
-  proc_watch(state.child.output, 0)
+  rpc_arm(state)
   if state.failed { return -1 }
   if ready { return #cast(isize, state.body) }
   return 0
@@ -357,17 +381,21 @@ pub fn dna_rpc_take(state: *RpcTransport, output: *u8, capacity: usize) isize {
   state.header = 0
   state.body = 0
   if state.used > 0 {
-    rec_notify()
+    dna_notify()
   }
   return #cast(isize, length)
 }
 pub fn dna_rpc_log(state: *RpcTransport, output: *u8, capacity: usize) usize {
   if state == nil || output == nil || capacity == 0 { return 0 }
-  length := state.log_length
+  return bounded_log_copy(output, capacity, &state.log[0], state.log_length)
+}
+// Copies up to capacity - 1 bytes of a log and a NUL; returns the length.
+fn bounded_log_copy(output: *u8, capacity: usize, log: *const u8, used: usize) usize {
+  length := used
   if length >= capacity {
     length = capacity - 1
   }
-  _ = copy(output, &state.log[0], length)
+  _ = copy(output, log, length)
   #slice(output, capacity)[length] = 0
   return length
 }

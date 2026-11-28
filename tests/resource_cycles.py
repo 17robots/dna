@@ -11,7 +11,7 @@ subprocess.run([sys.executable,str(root/'scripts/compile.py'),os.environ.get('DY
 lib=c.CDLL(str(root/'build/deps/install/lib/libdna_native.so'))
 for name,args in [('terminal_open',[c.c_char_p]*3),('syntax_open_named',[c.c_char_p]*2),('plugin_open',[c.c_char_p]*2),('search_open',[]),('recovery_open',[c.c_char_p]),('disk_open',[]),('rpc_open',[c.c_char_p]*2)]:
     fn=getattr(lib,'dna_'+name);fn.argtypes=args;fn.restype=c.c_void_p
-for name in ('terminal_poll','terminal_close','syntax_close','plugin_close','search_close','recovery_close','disk_close','rpc_close'):
+for name in ('terminal_poll','terminal_close','syntax_close','search_close','recovery_close','disk_close','rpc_close'):
     getattr(lib,'dna_'+name).argtypes=[c.c_void_p]
 lib.dna_syntax_update.argtypes=[c.c_void_p,c.c_char_p,c.c_uint32,c.c_uint64]
 lib.dna_syntax_colors.argtypes=[c.c_void_p,c.c_void_p,c.c_uint32,c.c_uint64]
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as d:
             lib.dna_syntax_collect(1)
         else:lib.dna_syntax_close(syntax)
         assert time.monotonic()-started<1, 'syntax cancellation/teardown stalled'
-        lib.dna_plugin_close(plugin);lib.dna_search_close(search);lib.dna_recovery_close(recovery)
+        lib.dna_rpc_close(plugin);lib.dna_search_close(search);lib.dna_recovery_close(recovery)
         assert not list((Path(d)/'recovery').glob('session-*'))
         if cycle==9:baseline=settled()
     final=settled();assert final[:2]==baseline[:2],(baseline,final)

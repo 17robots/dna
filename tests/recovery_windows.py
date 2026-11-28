@@ -23,9 +23,9 @@ fn dna_notify() {}
 fn native_initialize() {}
 // This export belongs only to the fixture; the production ABI stays opaque.
 pub fn test_failure(state:*RecoveryWorker,output:*RecoveryFailure) {
-  rec_lock(state.lock)
+  dna_mutex_lock(state.lock)
   output.*=state.failure
-  rec_unlock(state.lock)
+  dna_mutex_unlock(state.lock)
 }
 pub fn test_snapshot(path:*const u8,bytes:*const u8,length:usize)i32 {
   if rec_snapshot(path,bytes,length) { return 1 }

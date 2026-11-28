@@ -112,10 +112,31 @@ fn tree_before(tree: *const TreeState, a: *const TreeNode, b: *const TreeNode) b
   }
   return left.len < right.len
 }
+// Collapsed folders leave their names behind in `names`. Repack the names
+// of live nodes so repeated fold/unfold does not exhaust the store.
+fn tree_compact_names(app: *App) {
+  tree := &app.tree
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  repacked := mem.push_bytes(app.scratch, tree.names_used)
+  used: usize = 0
+  for index in 0..tree.count {
+    node := &tree.nodes[index]
+    name := tree.names[node.offset..#cast(usize, node.offset) + #cast(usize, node.length)]
+    _ = mem.copy(repacked[used..], name)
+    node.offset = #cast(u32, used)
+    used += name.len
+  }
+  _ = mem.copy(tree.names[..], repacked[..used])
+  tree.names_used = used
+}
 // List a directory's entries below `parent` (node 0 for the root),
 // directories first, and insert them after it.
 fn tree_expand(app: *App, parent: usize) {
   tree := &app.tree
+  if tree.names_used > TreeNameCapacity / 2 {
+    tree_compact_names(app)
+  }
   depth: u16 = 0
   path: [4096]u8
   directory: str = tree.root[..tree.root_length]
@@ -241,10 +262,7 @@ fn tree_reload(app: *App) {
   tree.loaded = true
   tree.stale = false
   root := tree.root[..tree.root_length]
-  leaf := root.len
-  for leaf > 0 && root[leaf - 1] != '/' {
-    leaf -= 1
-  }
+  leaf := path_leaf_start(root)
   tree.names_used = copy_text(tree.names[..], root[leaf..])
   tree.nodes[0] = TreeNode{offset: 0, length: #cast(u16, tree.names_used), depth: 0, directory: true}
   tree.count = 1
@@ -726,7 +744,7 @@ fn draw_tree(renderer: rawptr, app: *App, typography: *Typography, width: i32, h
   rect := place_rect(app, SurfaceExplorer, width, height, 0.0, scale, natural)
   if tree_docked(app) {
     geometry := &app.view.animation.tree_geometry
-    target := platform.PixelRect{x: #cast(i32, rect.x), y: #cast(i32, rect.y), width: #cast(i32, rect.width), height: #cast(i32, rect.height)}
+    target := pixel_rect(rect)
     if !geometry.ready && app.view.animation.surfaces_ready {
       collapsed := rectangle_edges(target)
       place := place_of(app, SurfaceExplorer)
@@ -760,20 +778,9 @@ fn draw_tree(renderer: rawptr, app: *App, typography: *Typography, width: i32, h
     rows = #cast(usize, room)
   }
   tree.rows = rows
-  frame := ui_make(ui, ui_hash(0, "tree"), UiFloating | UiBackground | UiBorder | UiClip)
-  ui.boxes[frame].floating[0] = rect.x
-  ui.boxes[frame].floating[1] = rect.y
-  ui.boxes[frame].fill = theme().surface
-  ui.boxes[frame].padding[0] = padding
-  ui.boxes[frame].padding[1] = padding
-  ui_size(ui, frame, UiAxisX, .Pixels, rect.width / scale, 1.0)
-  ui_size(ui, frame, UiAxisY, .Pixels, rect.height / scale, 1.0)
-  ui_push(ui, frame)
+  frame := ui_frame(ui, "tree", rect, padding, padding, scale)
   root := tree.root[..tree.root_length]
-  leaf := root.len
-  for leaf > 0 && root[leaf - 1] != '/' {
-    leaf -= 1
-  }
+  leaf := path_leaf_start(root)
   title: [600]u8
   title_length := copy_text(title[..], root[leaf..])
   if tree.limited {
@@ -850,10 +857,7 @@ fn draw_tree(renderer: rawptr, app: *App, typography: *Typography, width: i32, h
   ui_render(renderer, ui, typography, width, height)
   if !icons { return }
   area := ui.boxes[list].rect
-  clip := platform.PixelRect{x: #cast(i32, area.x), y: #cast(i32, area.y), width: #cast(i32, area.width), height: #cast(i32, area.height)}
-  if !platform.clip(renderer, &clip) {
-    #panic("tree icon clip")
-  }
+  ui_clip_rect(renderer, area)
   child := ui.boxes[list].first
   for child != 0 {
     item := &ui.boxes[child]
@@ -863,9 +867,7 @@ fn draw_tree(renderer: rawptr, app: *App, typography: *Typography, width: i32, h
     }
     child = item.next
   }
-  if !platform.clip(renderer, nil) {
-    #panic("tree icon clip reset")
-  }
+  ui_clip_reset(renderer)
 }
 // Clicks inside the tree: select and focus; folders fold, files open.
 // Returns true when the tree took the event.

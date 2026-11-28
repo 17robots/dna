@@ -91,6 +91,7 @@ fn main() {
 }
 '''
 fixture += "\n".join(function(source, name) for name in ("save_join", "save_completed"))
+fixture += "\n" + function((ROOT / "src/text_helpers.dyn").read_text(), "path_leaf_start")
 modules = {
     "buffer": '''pub struct Document {dirty:bool}
 pub fn dirty_cached(document:*Document) bool {return document.dirty}

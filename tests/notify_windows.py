@@ -75,7 +75,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='dna-windows-notify-') as temporary:
         stage = Path(temporary)
         native = ROOT / 'src/native/dyn'
-        for name in ('notify_windows.dyn', 'notify_gui.dyn', 'sync_desktop.dyn', 'sync_windows.dyn'):
+        for name in ('notify_windows.dyn', 'notify_common.dyn', 'notify_gui.dyn', 'sync_desktop.dyn', 'sync_windows.dyn'):
             shutil.copyfile(native / name, stage / name)
         (stage / 'sync.dyn').write_text((native / 'sync.dyn').read_text(encoding="utf-8").split("// Dyn's current executable entry point", 1)[0], encoding="utf-8")
         (stage / 'main.dyn').write_text(FIXTURE, encoding="utf-8")
