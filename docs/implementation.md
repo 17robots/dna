@@ -22,7 +22,7 @@ Reviewed 2026-10-30 against the source tree.
 - [x] Named registers and bounded macro recording/playback.
 - [x] Syntax-node selections and query-backed language text objects (queries for Dyn, Rust, C, C++, Python, Go, JavaScript, TypeScript, TSX and Bash; `tests/textobject_queries.py`).
 - [ ] Binding-by-binding compatibility inventory and input-level behavior tests.
-- [x] Process/PTY API: working directory, nonblocking transport, cancellation and child cleanup (`process.dyn`, `tty.dyn`; `tests/process_transport.py`, `tests/process_close.py`). Children inherit `environ`; per-spawn environment overrides are not implemented.
+- [x] Process/PTY API: working directory, nonblocking transport, cancellation and child cleanup (`process_unix.dyn` and `pty_unix.dyn` over std/process and std/process/pty, `tty_unix.dyn` over std/terminal; Windows keeps `process_windows.dyn` for cmd.exe command lines and `pty_windows.dyn` for the bundled ConPTY; `tests/process_transport.py`, `tests/tty_signals.py`). Children inherit `environ`; per-spawn environment overrides are not implemented.
 - [x] Worker API: synchronization, bounded queues, wakeups, explicit ownership (`sync.dyn`, `job.dyn`, `notify.dyn`; `tests/native_sync.py`).
 - [x] Filesystem: directories, metadata, watching and atomic replacement contracts on Linux (`src/filesystem`, `disk.dyn` inotify, `recovery.dyn`). Other platforms: see PRERELEASE.md.
 - [x] Complete bindings used by terminal, syntax, font and event adapters (all in `src/native/dyn`; layouts checked by `tests/native_abi.py`).

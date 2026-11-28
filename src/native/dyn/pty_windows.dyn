@@ -146,41 +146,6 @@ fn win_pty_ascii(text: []u16, used: *usize, value: str) bool {
   text[used.*] = 0
   return true
 }
-fn win_pty_unit(text: []u16, used: *usize, value: u16) bool {
-  if used.* >= text.len - 1 { return false }
-  text[used.*] = value
-  used.* += 1
-  text[used.*] = 0
-  return true
-}
-// Microsoft CRT argv quoting: double backslashes only before quotes or the
-// terminating quote. This preserves Unicode and embedded quotes in -c input.
-fn win_pty_quote(text: []u16, used: *usize, value: []const u16) bool {
-  if !win_pty_unit(text, used, 34) { return false }
-  slashes: usize = 0
-  for unit in value {
-    if unit == 92 {
-      slashes += 1
-      continue
-    }
-    copies := slashes
-    if unit == 34 {
-      copies = slashes * 2 + 1
-    }
-    for copies > 0 {
-      if !win_pty_unit(text, used, 92) { return false }
-      copies -= 1
-    }
-    slashes = 0
-    if !win_pty_unit(text, used, unit) { return false }
-  }
-  slashes *= 2
-  for slashes > 0 {
-    if !win_pty_unit(text, used, 92) { return false }
-    slashes -= 1
-  }
-  return win_pty_unit(text, used, 34)
-}
 fn win_pty_name_is(executable: []const u16, expected: str) bool {
   first: usize = 0
   for index in 0..executable.len {
@@ -222,36 +187,62 @@ fn win_pty_command(space: *WinProcSpace, shell, command: *const u8) bool {
   for unit in executable {
     if unit == 34 { return false }
   }
+  // argv[0] in quotes, which the C runtime reads with backslashes literal.
   used: usize = 0
-  if !win_pty_quote(space.command[..], &used, executable) { return false }
+  space.command[used] = 34
+  used += 1
+  for unit in executable {
+    space.command[used] = unit
+    used += 1
+  }
+  space.command[used] = 34
+  used += 1
   cmd := win_pty_name_is(executable, "cmd.exe")
   powershell := win_pty_name_is(executable, "powershell.exe") || win_pty_name_is(executable, "pwsh.exe")
   has_command := command != nil && command.* != 0
+  // The rest is UTF-8 until one conversion.
+  arena := mem.arena_alloc(262144)
+  defer mem.arena_release(arena)
+  text := ""
+  if has_command {
+    text = #slice(command, string_length(command))
+  }
+  tail := mem.push_bytes(arena, text.len * 2 + 64)
+  size: usize = 0
   if cmd {
-    if !win_pty_ascii(space.command[..], &used, " /D") { return false }
+    // cmd.exe runs what follows /S /C as written, so it is not quoted.
+    size = win_pty_append(tail, size, " /D")
     if has_command {
-      if !win_pty_ascii(space.command[..], &used, " /S /C \"") { return false }
-      command_length := win_proc_utf16(command, &space.command[used], #cast(i32, 32767 - used))
-      if command_length <= 0 { return false }
-      used += #cast(usize, command_length)
-      if !win_pty_unit(space.command[..], &used, 34) { return false }
+      size = win_pty_append(tail, size, " /S /C \"")
+      size = win_pty_append(tail, size, text)
+      size = win_pty_append(tail, size, "\"")
     }
   } else {
-    if powershell && !win_pty_ascii(space.command[..], &used, " -NoLogo -NoProfile") {
-      return false
+    if powershell {
+      size = win_pty_append(tail, size, " -NoLogo -NoProfile")
     }
     if has_command {
       if powershell {
-        if !win_pty_ascii(space.command[..], &used, " -Command ") { return false }
-      } else if !win_pty_ascii(space.command[..], &used, " -c ") { return false }
-      // The directory buffer is scratch until terminal_start converts cwd.
-      command_length := win_proc_utf16(command, &space.directory[0], 32768)
-      if command_length <= 0 || !win_pty_quote(space.command[..], &used, space.directory[..#cast(usize, command_length)]) {
-        return false
+        size = win_pty_append(tail, size, " -Command ")
+      } else {
+        size = win_pty_append(tail, size, " -c ")
       }
-    } else if !powershell && !win_pty_ascii(space.command[..], &used, " -i") { return false }
+      quoted := process_lib.windows_quote(arena, text)
+      if quoted.len > tail.len - size { return false }
+      size = win_pty_append(tail, size, quoted)
+    } else if !powershell {
+      size = win_pty_append(tail, size, " -i")
+    }
   }
-  return true
+  if size == tail.len { return false }
+  tail[size] = 0
+  return win_proc_utf16(&tail[0], &space.command[used], #cast(i32, 32768 - used)) > 0
+}
+fn win_pty_append(output: []u8, used: usize, text: []const u8) usize {
+  for index in 0..text.len {
+    output[used + index] = text[index]
+  }
+  return used + text.len
 }
 fn terminal_start(t: *Terminal, cwd, shell, command: *const u8) bool {
   if !win_pty_prepare() { return false }
@@ -341,7 +332,6 @@ fn terminal_start(t: *Terminal, cwd, shell, command: *const u8) bool {
   }
   _ = win_proc_api.close(information.thread)
   t.platform = #cast(rawptr, owner)
-  t.pid = 1
   t.fd = owner.output
   t.input_fd = owner.input
   t.exit_fd = -1
@@ -366,12 +356,10 @@ fn terminal_exit_native(t: *Terminal) bool {
 fn terminal_needs_exit_poll(t: *Terminal) bool {
   return t.platform != nil && t.exited == 0
 }
-fn terminal_resize_host(t: *Terminal, size: *const TtySize) {
+fn terminal_resize_host(t: *Terminal, columns: u16, rows: u16) {
   owner := #cast(*WinPtyOwner, t.platform)
-  if owner == nil || size.columns == 0 || size.rows == 0 || size.columns > 32767 || size.rows > 32767 {
-    return
-  }
-  packed_value := #cast(u32, size.columns) | (#cast(u32, size.rows) << 16)
+  if owner == nil || columns == 0 || rows == 0 || columns > 32767 || rows > 32767 { return }
+  packed_value := #cast(u32, columns) | (#cast(u32, rows) << 16)
   win_proc_sync.store_u32(&owner.size, packed_value)
   _ = win_pty_api.signal(owner.event)
 }
@@ -387,6 +375,15 @@ fn terminal_stop(t: *Terminal) {
   t.fd = -1
   t.input_fd = -1
   t.exit_fd = -1
-  t.pid = 0
   win_pty_release(owner)
+}
+// The count read, 0 once the pseudoconsole closed, -11 when nothing is ready.
+fn terminal_read_host(t: *Terminal, bytes: *u8, length: usize) isize {
+  received := proc_read_raw(t.fd, bytes, length)
+  if received >= 0 { return received }
+  if rec_errno().* == 5 { return 0 }
+  return -#cast(isize, rec_errno().*)
+}
+fn terminal_write_host(t: *Terminal, bytes: *const u8, length: usize) isize {
+  return proc_write(t.input_fd, bytes, length)
 }

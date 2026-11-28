@@ -46,10 +46,8 @@ HEADERS = '''#define _GNU_SOURCE
 #include <sys/epoll.h>
 #include <sys/syscall.h>
 #include <dirent.h>
-#include <spawn.h>
 #include <signal.h>
 #include <poll.h>
-#include <termios.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -60,12 +58,9 @@ HEADERS = '''#define _GNU_SOURCE
 # Opaque libc records and constants used by bindings, including original checks.
 ASSERTS = [
  'SYS_pidfd_open==434',
- 'sizeof(posix_spawn_file_actions_t)==80 && _Alignof(posix_spawn_file_actions_t)<=8',
- 'sizeof(posix_spawnattr_t)==336 && _Alignof(posix_spawnattr_t)<=8',
  'sizeof(sigset_t)==128 && _Alignof(sigset_t)<=8',
  'sizeof(siginfo_t)==128 && offsetof(siginfo_t,si_pid)==16 && offsetof(siginfo_t,si_code)==8 && offsetof(siginfo_t,si_status)==24',
  'sizeof(pthread_t)==8', 'sizeof(struct epoll_event)==12 && offsetof(struct epoll_event,data)==4',
- 'sizeof(struct termios)==60 && offsetof(struct termios,c_cc)==17 && offsetof(struct termios,c_ispeed)==52 && offsetof(struct termios,c_ospeed)==56',
  'sizeof(struct sigaction)==152 && offsetof(struct sigaction,sa_mask)==8 && offsetof(struct sigaction,sa_flags)==136 && offsetof(struct sigaction,sa_restorer)==144',
  '(PCRE2_UTF | PCRE2_UCP | PCRE2_NEVER_BACKSLASH_C)==0x001a0000',
  'sizeof(PCRE2_SIZE)==sizeof(size_t)',

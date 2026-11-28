@@ -23,13 +23,16 @@ use "std/io"
 extern fn string_length "strlen"(text:*const u8) usize
 extern fn rec_alloc "calloc"(count:usize,size:usize) rawptr
 extern fn rec_free "free"(value:rawptr)
-struct TtySize { rows,columns,width,height:u16 }
+extern fn copy "memcpy"(output:*u8, input:*const u8, size:usize) rawptr
 tty_input:i32=0
 tty_output:i32=1
 tty_wake_descriptor:i32=-1
 tty_active:sync.AtomicU32
 tty_resize_pending:sync.AtomicU32
-tty_command_line:[65536]u8
+fn tty_write_all(bytes:*const u8,length:usize) { _=rec_write(tty_output,bytes,length) }
+fn dna_watch(fd:i32,writing:i32) { _=fd
+  _=writing }
+fn dna_unwatch(fd:i32) { _=fd }
 fn dna_tty_leave() { tty_leave_host()
   sync.store_u32(&tty_active,0) }
 fn tty_exit_handler() { dna_tty_leave() }
@@ -88,15 +91,13 @@ fn main() {
   win_tty_prepare()
   tty_register_handlers()
   // A child mode validates real argument parsing, quoting and per-child env.
-  length:=tty_arguments()
-  if length<=0 { #panic("native argv") }
-  at:=string_length(&tty_command_line[0])+1
-  if at<#cast(usize,length) && tty_command_line[at]==45 {
+  argument_arena:=mem.arena_alloc(65536)
+  given:=process_lib.arguments(argument_arena) catch { #panic("native argv") }
+  if given.len>1 && given[1].len>0 && given[1][0]==45 {
     expected:[5][]const u8=["--child","", "space value", "quote\"slash\\", "日本語"]
-    for argument in expected {
-      expect_bytes(tty_command_line[at..at+argument.len],argument)
-      if tty_command_line[at+argument.len]!=0 { #panic("handoff argv terminator") }
-      at+=argument.len+1
+    if given.len!=6 { #panic("handoff argv count") }
+    for argument, index in expected {
+      expect_bytes(given[index+1],argument)
     }
     value:[128]u8
     result:=win_io_host.environment("DNA_HANDOFF",value[..]) catch { #panic("handoff environment") }
@@ -251,7 +252,7 @@ with tempfile.TemporaryDirectory(prefix='dna-tty-win-') as temporary:
     bridge.mkdir()
     for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
         shutil.copytree(ROOT / 'src' / module, bridge / module)
-    for name in ('rec_io_windows.dyn', 'tty_windows.dyn'):
+    for name in ('rec_io_windows.dyn', 'process_windows.dyn', 'process_common.dyn', 'tty_windows.dyn'):
         shutil.copyfile(ROOT / 'src/native/dyn' / name, bridge / name)
     (bridge / 'main.dyn').write_text(SOURCE, encoding='utf-8')
     environment = sdk_environment(compiler)

@@ -1,29 +1,121 @@
 #target(family: unix)
+use pty_lib "std/process/pty"
 
-fn terminal_close_on_exec(fd: i32) {
-  _ = proc_fcntl(fd, 2, 1)
+// A shell on a POSIX pseudo-terminal, through std/process/pty. The Terminal
+// owns an arena holding the std terminal; stop closes it, which kills the
+// shell's process group and reaps the shell.
+struct PosixPty { arena: *mem.Arena, terminal: *pty_lib.Terminal }
+
+fn terminal_prefix(text: []const u8, prefix: str) bool {
+  if text.len < prefix.len { return false }
+  for index in 0..prefix.len {
+    if text[index] != prefix[index] { return false }
+  }
+  return true
 }
 
 fn terminal_start(t: *Terminal, cwd, shell, command: *const u8) bool {
-  return terminal_posix_start(t, cwd, shell, command, PosixTerminalHooks{
-    fork: term_forkpty, chdir: term_chdir, exit: term_exit,
-    exec: term_execve, exit_descriptor: terminal_exit_descriptor,
-    close_on_exec: terminal_close_on_exec,
-  })
+  if cwd == nil || shell == nil || shell.* == 0 { return false }
+  arena := mem.arena_alloc(262144)
+  owner := mem.push<PosixPty>(arena)
+  owner.arena = arena
+  // The parent's environment, with the terminal's own TERM and no stale size.
+  inherited := proc_environment(arena)
+  environment := mem.push_array<[]const u8>(arena, inherited.len + 1)
+  kept: usize = 0
+  for entry in inherited {
+    if !terminal_prefix(entry, "TERM=") && !terminal_prefix(entry, "COLUMNS=") && !terminal_prefix(entry, "LINES=") {
+      environment[kept] = entry
+      kept += 1
+    }
+  }
+  environment[kept] = "TERM=xterm-256color"
+  kept += 1
+  path := #slice(shell, string_length(shell))
+  arguments := mem.push_array<[]const u8>(arena, 3)
+  arguments[0] = path
+  arguments[1] = "-i"
+  count: usize = 2
+  if command != nil && command.* != 0 {
+    arguments[1] = "-c"
+    arguments[2] = #slice(command, string_length(command))
+    count = 3
+  }
+  options := pty_lib.Options{
+    environment: environment[..kept],
+    directory: #slice(cwd, string_length(cwd)),
+    size: pty_lib.Size{columns: 80, rows: 24},
+  }
+  owner.terminal = pty_lib.spawn(arena, path, arguments[..count], options) catch nil
+  if owner.terminal == nil {
+    mem.arena_release(arena)
+    return false
+  }
+  t.platform = #cast(rawptr, owner)
+  t.fd = #cast(i32, owner.terminal.terminal)
+  t.input_fd = t.fd
+  // PTY hangup may precede the shell's exit: watch the exit on its own.
+  t.exit_fd = proc_exit_descriptor(owner.terminal.process)
+  return true
+}
+
+fn terminal_owner(t: *Terminal) *PosixPty {
+  return #cast(*PosixPty, t.platform)
+}
+
+// The count read, 0 once the terminal hung up, -11 when nothing is ready.
+fn terminal_read_host(t: *Terminal, bytes: *u8, length: usize) isize {
+  if t.platform == nil { return 0 }
+  count := pty_lib.read(terminal_owner(t).terminal, #slice(bytes, length)) catch err {
+    return proc_error(err)
+  }
+  return #cast(isize, count)
+}
+
+fn terminal_write_host(t: *Terminal, bytes: *const u8, length: usize) isize {
+  if t.platform == nil { return -5 }
+  count := pty_lib.write(terminal_owner(t).terminal, #slice(bytes, length)) catch err {
+    return proc_error(err)
+  }
+  return #cast(isize, count)
 }
 
 fn terminal_exit_native(t: *Terminal) bool {
-  return proc_wait(t.pid, &t.status, 1) == t.pid
+  if t.platform == nil { return true }
+  owner := terminal_owner(t)
+  if !owner.terminal.running { return true }
+  exit := pty_lib.wait(owner.terminal, true) catch { return false }
+  if !exit.finished { return false }
+  t.status = #cast(i32, exit.code)
+  if exit.signal != 0 {
+    t.status = 128 + #cast(i32, exit.signal)
+  }
+  return true
 }
 
 fn terminal_stop(t: *Terminal) {
-  terminal_posix_stop(t, proc_kill, proc_wait)
+  if t.platform == nil { return }
+  owner := terminal_owner(t)
+  t.platform = nil
+  dna_unwatch(t.fd)
+  if t.exit_fd >= 0 {
+    dna_unwatch(t.exit_fd)
+    _ = rec_close(t.exit_fd)
+  }
+  t.fd = -1
+  t.input_fd = -1
+  t.exit_fd = -1
+  pty_lib.close(owner.terminal)
+  mem.arena_release(owner.arena)
 }
 
-fn terminal_resize_host(t: *Terminal, size: *const TtySize) {
-  terminal_resize_native(t.fd, size)
+fn terminal_resize_host(t: *Terminal, columns: u16, rows: u16) {
+  if t.platform == nil { return }
+  pty_lib.resize(terminal_owner(t).terminal, pty_lib.Size{columns: columns, rows: rows}) catch {}
 }
 
+// Without an exit descriptor (macOS, or Linux before pidfd), a hung-up
+// terminal is polled until the shell is reaped.
 fn terminal_needs_exit_poll(t: *Terminal) bool {
   return t.exited == 0 && t.read_closed != 0 && t.exit_fd < 0
 }

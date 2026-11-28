@@ -27,8 +27,7 @@ extern fn rec_malloc "malloc"(size:usize) rawptr
 extern fn rec_free "free"(memory:rawptr)
 extern fn string_length "strlen"(text:*const u8) usize
 extern fn copy "memcpy"(output:*u8, input:*const u8, size:usize) rawptr
-struct TtySize { rows, columns, width, height:u16 }
-struct Terminal { pid,fd,input_fd,exit_fd,status,exited,read_closed:i32, platform:rawptr }
+struct Terminal { fd,input_fd,exit_fd,status,exited,read_closed:i32, platform:rawptr }
 fn dna_watch(fd:i32,writing:i32) { _=fd
   _=writing }
 fn dna_unwatch(fd:i32) { _=fd }
@@ -44,16 +43,15 @@ pub fn test_open(cwd,shell,command:*const u8) rawptr {
 }
 pub fn test_read(pointer:rawptr,bytes:*u8,size:usize) isize {
   terminal:=#cast(*Terminal,pointer)
-  received:=proc_read(terminal.fd,bytes,size)
+  received:=terminal_read_host(terminal,bytes,size)
   if received==0 { terminal.read_closed=1 }
   return received
 }
 pub fn test_write(pointer:rawptr,bytes:*const u8,size:usize) isize {
-  return proc_write((#cast(*Terminal,pointer)).input_fd,bytes,size)
+  return terminal_write_host(#cast(*Terminal,pointer),bytes,size)
 }
 pub fn test_resize(pointer:rawptr,columns,rows:u16) {
-  size:=TtySize{columns:columns,rows:rows}
-  terminal_resize_host(#cast(*Terminal,pointer),&size)
+  terminal_resize_host(#cast(*Terminal,pointer),columns,rows)
 }
 pub fn test_poll(pointer:rawptr) i32 {
   terminal:=#cast(*Terminal,pointer)

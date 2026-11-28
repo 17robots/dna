@@ -13,6 +13,10 @@ struct WinTtyMouse { position: WinTtyCoordinate, buttons, control, flags: u32 }
 struct WinTtyStartup { size: u32, reserved, desktop, title: rawptr, x, y, width, height, columns, rows, fill, flags: u32, show, reserved_size: u16, reserved_bytes, input, output, error: rawptr }
 struct WinTtyProcess { process, thread: rawptr, pid, tid: u32 }
 struct WinTtyHandoff { executable, command, argument: [32768]u16, environment: [65536]u16 }
+// The modes DNA turns on at enter, and off again (with the cursor shape and
+// colors reset) at leave.
+const WinTtyEnterSequence: str = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[>1u"
+const WinTtyLeaveSequence: str = "\x1b[<u\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[0 q\x1b[0m\x1b[?25h\x1b[?1049l"
 struct WinTtyAPI {
   standard: fn(u32) rawptr,
   mode: fn(rawptr, *u32) i32,
@@ -29,11 +33,7 @@ struct WinTtyAPI {
   process: fn() rawptr,
   ticks: fn() u64,
   control: fn(fn(u32) i32, i32) i32,
-  exit: fn(u32),
   at_exit: fn(fn())i32,
-  command_line: fn() *const u16,
-  arguments: fn(*const u16, *i32) **u16,
-  local_free: fn(rawptr) rawptr,
   executable: fn(rawptr, *u16, u32) u32,
   environment: fn() *u16,
   free_environment: fn(*u16) i32,
@@ -71,9 +71,6 @@ fn win_tty_prepare() {
     kernel := win_io_loader.open("kernel32.dll", 0) catch {
       #panic("missing Windows console library")
     }
-    shell := win_io_loader.open("shell32.dll", 0) catch {
-      #panic("missing Windows console library")
-    }
     runtime := win_io_loader.open("ucrtbase.dll", 0) catch {
       #panic("missing Windows console library")
     }
@@ -95,10 +92,6 @@ fn win_tty_prepare() {
     win_tty_api.process = #cast(fn()rawptr, win_io_symbol(kernel, "GetCurrentProcess"))
     win_tty_api.ticks = #cast(fn()u64, win_io_symbol(kernel, "GetTickCount64"))
     win_tty_api.control = #cast(fn(fn(u32)i32, i32)i32, win_io_symbol(kernel, "SetConsoleCtrlHandler"))
-    win_tty_api.exit = #cast(fn(u32), win_io_symbol(kernel, "ExitProcess"))
-    win_tty_api.command_line = #cast(fn()*const u16, win_io_symbol(kernel, "GetCommandLineW"))
-    win_tty_api.arguments = #cast(fn(*const u16, *i32)**u16, win_io_symbol(shell, "CommandLineToArgvW"))
-    win_tty_api.local_free = #cast(fn(rawptr)rawptr, win_io_symbol(kernel, "LocalFree"))
     win_tty_api.executable = #cast(fn(rawptr, *u16, u32)u32, win_io_symbol(kernel, "GetModuleFileNameW"))
     win_tty_api.environment = #cast(fn()*u16, win_io_symbol(kernel, "GetEnvironmentStringsW"))
     win_tty_api.free_environment = #cast(fn(*u16)i32, win_io_symbol(kernel, "FreeEnvironmentStringsW"))
@@ -200,6 +193,8 @@ fn tty_enter_host() bool {
   win_tty_surrogate = 0
   win_tty_button = 3
   _ = tty_size_host(&win_tty_columns, &win_tty_rows)
+  sequence := WinTtyEnterSequence
+  tty_write_all(&sequence[0], sequence.len)
   return true
 }
 fn tty_leave_host() {
@@ -207,6 +202,8 @@ fn tty_leave_host() {
   win_io_sync.lock(&win_tty_lock)
   defer win_io_sync.unlock(&win_tty_lock)
   if !win_tty_entered { return }
+  sequence := WinTtyLeaveSequence
+  tty_write_all(&sequence[0], sequence.len)
   win_tty_closing = true
   _ = win_tty_api.set_event(win_tty_wake)
   for win_tty_readers != 0 {
@@ -253,10 +250,6 @@ fn tty_register_handlers() {
   win_tty_prepare()
   _ = win_tty_api.at_exit(tty_exit_handler)
   _ = win_tty_api.control(win_tty_control, 1)
-}
-fn tty_fatal_host(number: i32) {
-  win_tty_prepare()
-  win_tty_api.exit(#cast(u32, 128 + number))
 }
 // Windows consoles have no job control. Like Vim there, suspending runs the
 // command interpreter (%ComSpec%, else cmd.exe) in this console and returns
@@ -597,28 +590,6 @@ fn tty_read_host(buffer: *u8, capacity, timeout: i32)i32 {
   }
   return -1
 }
-fn tty_arguments() isize {
-  win_tty_prepare()
-  count: i32 = 0
-  arguments := win_tty_api.arguments(win_tty_api.command_line(), &count)
-  if arguments == nil { return -1 }
-  defer _ = win_tty_api.local_free(#cast(rawptr, arguments))
-  used: usize = 0
-  for index in 0..count {
-    argument := #slice(arguments, #cast(usize, count))[#cast(usize, index)]
-    units: usize = 0
-    for #slice(argument, 32768)[units] != 0 && units < 32767 {
-      units += 1
-    }
-    amount := win_io_host.utf8(65001, 128, argument, #cast(i32, units), &tty_command_line[used], #cast(i32, 65535 - used), nil, nil)
-    if amount < 0 || (amount == 0 && units != 0) { return -1 }
-    used += #cast(usize, amount)
-    tty_command_line[used] = 0
-    used += 1
-    if used >= 65535 { return -1 }
-  }
-  return #cast(isize, used)
-}
 fn tty_executable_path() *const u8 {
   win_tty_prepare()
   wide: [32768]u16
@@ -628,44 +599,6 @@ fn tty_executable_path() *const u8 {
   if used <= 0 { return nil }
   win_tty_executable[#cast(usize, used)] = 0
   return &win_tty_executable[0]
-}
-fn win_tty_quote(output: []u16, used: *usize, argument: *const u16) bool {
-  if used.* > 32760 { return false }
-  if used.* != 0 {
-    output[used.*] = 32
-    used.* += 1
-  }
-  output[used.*] = 34
-  used.* += 1
-  at: usize = 0
-  for {
-    slashes: usize = 0
-    for #slice(argument, 32768)[at] == 92 {
-      slashes += 1
-      at += 1
-    }
-    unit := #slice(argument, 32768)[at]
-    count := slashes
-    if unit == 34 || unit == 0 {
-      count *= 2
-    }
-    if unit == 34 {
-      count += 1
-    }
-    if count + 2 > 32767 - used.* { return false }
-    for index in 0..count {
-      output[used.*] = 92
-      used.* += 1
-    }
-    if unit == 0 { break }
-    output[used.*] = unit
-    used.* += 1
-    at += 1
-  }
-  output[used.*] = 34
-  used.* += 1
-  output[used.*] = 0
-  return true
 }
 fn win_tty_environment(space: *WinTtyHandoff, session: *const u8) bool {
   source := win_tty_api.environment()
@@ -738,17 +671,25 @@ fn tty_handoff_host(executable: *const u8, arguments: **const u8, session: *cons
   if !win_io_path(executable, space.executable[..]) || !win_tty_environment(space, session) {
     return false
   }
-  used: usize = 0
   count: usize = 0
   for count < 256 && #slice(arguments, 256)[count] != nil {
-    argument := #slice(arguments, 256)[count]
-    if argument.* == 0 {
-      space.argument[0] = 0
-    } else if !win_io_path(argument, space.argument[..]) { return false }
-    if !win_tty_quote(space.command[..], &used, &space.argument[0]) { return false }
     count += 1
   }
   if count == 0 || count == 256 { return false }
+  // The C runtime's argv quoting; the command line is UTF-8 until converted.
+  arena := mem.arena_alloc(262144)
+  defer mem.arena_release(arena)
+  texts := mem.push_array<[]const u8>(arena, count)
+  for index in 0..count {
+    argument := #slice(arguments, 256)[index]
+    texts[index] = #slice(argument, string_length(argument))
+  }
+  line := process_lib.windows_command_line(arena, texts) catch { return false }
+  terminated := mem.push_bytes(arena, line.len + 1)
+  _ = mem.copy(terminated, line)
+  terminated[line.len] = 0
+  win_proc_prepare()
+  if line.len == 0 || win_proc_utf16(&terminated[0], &space.command[0], 32768) <= 0 { return false }
   startup := WinTtyStartup{size: #cast(u32, #sizeof(WinTtyStartup))}
   child := WinTtyProcess{}
   if win_tty_api.create_process(&space.executable[0], &space.command[0], nil, nil, 0, 1024, #cast(rawptr, &space.environment[0]), nil, &startup, &child) == 0 {

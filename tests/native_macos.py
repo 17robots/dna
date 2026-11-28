@@ -27,20 +27,13 @@ ABI = r'''
 #include <sys/stat.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
-#include <termios.h>
 #include <signal.h>
-#include <spawn.h>
 #include <time.h>
 #include <dirent.h>
 #include <fcntl.h>
 _Static_assert(sizeof(struct stat)==144 && offsetof(struct stat,st_ino)==8 && offsetof(struct stat,st_size)==96, "stat ABI");
 _Static_assert(sizeof(struct dirent)==1048 && offsetof(struct dirent,d_name)==21, "dirent ABI");
-_Static_assert(sizeof(struct termios)==72 && offsetof(struct termios,c_cc)==32 && offsetof(struct termios,c_ispeed)==56, "termios ABI");
-_Static_assert(sizeof(struct sigaction)==16 && offsetof(struct sigaction,sa_mask)==8 && offsetof(struct sigaction,sa_flags)==12, "sigaction ABI");
-_Static_assert(sizeof(siginfo_t)==104 && offsetof(siginfo_t,si_pid)==12 && offsetof(siginfo_t,si_status)==20, "waitid ABI");
-_Static_assert(sizeof(posix_spawnattr_t)==8 && sizeof(posix_spawn_file_actions_t)==8, "spawn pointer ABI");
 _Static_assert(sizeof(struct kevent)==32 && offsetof(struct kevent,filter)==8 && offsetof(struct kevent,data)==16 && offsetof(struct kevent,udata)==24, "kevent ABI");
-_Static_assert(TIOCGWINSZ==1074295912 && TIOCSWINSZ==2148037735 && SIGTSTP==18 && SIGBUS==10, "tty constants");
 _Static_assert(O_EVTONLY==32768 && O_CLOEXEC==16777216 && EV_DISPATCH==128 && EV_CLEAR==32, "watch constants");
 _Static_assert(CLOCK_THREAD_CPUTIME_ID==16 && CLOCK_PROCESS_CPUTIME_ID==12, "CPU clock identifiers");
 int main(void) { return 0; }
@@ -121,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix='dna-native-macos-') as temporary:
     lib.dna_terminal_snapshot.argtypes = [c.c_void_p,c.c_void_p,c.c_size_t]
     lib.dna_terminal_snapshot.restype = c.c_size_t
     terminal = lib.dna_terminal_open(os.fsencode(work), b'/bin/sh', b'printf native-pty')
-    assert terminal, 'native forkpty'
+    assert terminal, 'native pty'
     try:
         deadline = time.monotonic()+10
         while lib.dna_terminal_alive(terminal):
