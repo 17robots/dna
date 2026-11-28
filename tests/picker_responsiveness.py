@@ -88,6 +88,7 @@ with tempfile.TemporaryDirectory(prefix='dna-picker-state-',dir=ROOT/'build') as
  start=completion.index('fn expand_home(');end=completion.index('// Bounded, cached',start)
  completion=completion[:start]+completion[end:]
  index=(source/'picker_index.dyn').read_text();index=index[index.index('fn picker_index_submit('):]
+ helpers=(source/'text_helpers.dyn').read_text();start=helpers.index('fn path_leaf_start(');index+='\n'+helpers[start:helpers.index('\n}\n',start)+3]
  (stage/'main.dyn').write_text('\n'.join((patched(BASE, ';', '\n'),completion,index,patched(CHECK, ';', '\n'))).replace('}for','}\nfor').replace('}return','}\nreturn').replace('} for','}\nfor').replace('}if','}\nif'))
  (ROOT/'build/picker-probe-source.dyn').write_text((stage/'main.dyn').read_text())
  for mode in ('debug','release'):

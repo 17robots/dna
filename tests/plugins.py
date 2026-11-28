@@ -12,7 +12,7 @@ lib = c.CDLL(os.environ.get('DNA_NATIVE_LIBRARY',str(root/'build/deps/install/li
 lib.dna_plugin_open.argtypes=[c.c_char_p,c.c_char_p]; lib.dna_plugin_open.restype=c.c_void_p
 lib.dna_plugin_send.argtypes=[c.c_void_p,c.c_char_p,c.c_size_t]
 lib.dna_plugin_read.argtypes=[c.c_void_p,c.c_void_p,c.c_size_t];lib.dna_plugin_read.restype=c.c_long
-lib.dna_plugin_close.argtypes=[c.c_void_p]
+lib.dna_rpc_close.argtypes=[c.c_void_p]
 plugin=root/'examples/plugins/uppercase/uppercase'
 p=lib.dna_plugin_open(os.fsencode(plugin),os.fsencode(plugin.parent));assert p
 try:
@@ -31,7 +31,7 @@ try:
     send({'type':'command','name':'Uppercase buffer','buffer':3,'revision':42,'text':'hello α\n'})
     assert receive()=={'type':'replace','buffer':3,'revision':42,'text':'HELLO α\n'}
     assert receive()=={'type':'done'}
-finally:lib.dna_plugin_close(p)
+finally:lib.dna_rpc_close(p)
 with tempfile.TemporaryDirectory() as directory:
     executable=Path(directory)/'exit';executable.write_text('#!/bin/sh\nexit 1\n');executable.chmod(0o755)
     p=lib.dna_plugin_open(os.fsencode(executable),os.fsencode(directory));assert p
@@ -42,14 +42,14 @@ with tempfile.TemporaryDirectory() as directory:
             if n<0:break
             time.sleep(.001)
         else:raise AssertionError('exit not detected')
-    finally:lib.dna_plugin_close(p)
+    finally:lib.dna_rpc_close(p)
 print('PASS Dyn plugin protocol, edits, Unicode, process exit')
 
 lib.dna_plugin_install.argtypes=[c.c_char_p]*5
 lib.dna_plugin_remove.argtypes=[c.c_char_p]*2
 lib.dna_plugin_rollback.argtypes=[c.c_char_p]*2
-lib.dna_plugin_log.argtypes=[c.c_void_p,c.c_void_p,c.c_size_t]
-lib.dna_plugin_log.restype=c.c_size_t
+lib.dna_rpc_log.argtypes=[c.c_void_p,c.c_void_p,c.c_size_t]
+lib.dna_rpc_log.restype=c.c_size_t
 with tempfile.TemporaryDirectory() as directory:
     base=Path(directory);source=base/'source';source.mkdir();installed=base/'installed'
     manifest=source/'plugin.json';manifest.write_text('{"name":"fixture","executable":"run","permissions":[]}')
@@ -68,9 +68,9 @@ with tempfile.TemporaryDirectory() as directory:
         while time.monotonic()<deadline:
             if lib.dna_plugin_read(p,storage,len(storage))<0:break
             time.sleep(.001)
-        count=lib.dna_plugin_log(p,storage,len(storage))
+        count=lib.dna_rpc_log(p,storage,len(storage))
         assert b'updated-crash' in storage.raw[:count]
-    finally:lib.dna_plugin_close(p)
+    finally:lib.dna_rpc_close(p)
     assert not lib.dna_plugin_remove(os.fsencode(installed),b'../source')
     assert lib.dna_plugin_remove(os.fsencode(installed),b'fixture')
     assert not target.exists() and len(list(installed.glob('.removed-fixture-*')))==1

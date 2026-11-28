@@ -31,8 +31,6 @@ struct DiskEvent { descriptor:i32, mask,cookie,length:u32 }
 fn dna_watch(fd:i32,writing:i32) { _=fd
   _=writing }
 fn dna_unwatch(fd:i32) { _=fd }
-fn rec_lock(lock:rawptr) { _=sync_mutex_lock(lock) }
-fn rec_unlock(lock:rawptr) { _=sync_mutex_unlock(lock) }
 pub fn test_open() i32 { return disk_inotify(526336) }
 pub fn test_add(queue:i32,path:*const u8) i32 { return disk_add(queue,path,16781262) }
 pub fn test_remove(queue,descriptor:i32) i32 { return disk_remove(queue,descriptor) }
@@ -43,8 +41,8 @@ pub fn test_live(queue,descriptor:i32) i32 {
 pub fn test_read(queue:i32,output:*u8,capacity:usize) isize { return proc_read(queue,output,capacity) }
 pub fn test_close(queue:i32) { disk_changes_close(queue) }
 pub fn test_pressure(fd:i32,count:usize) i32 {
-  rec_lock(#cast(rawptr,&disk_windows_lock))
-  defer rec_unlock(#cast(rawptr,&disk_windows_lock))
+  sync.lock(&disk_windows_lock)
+  defer sync.unlock(&disk_windows_lock)
   queue:=disk_windows_find(fd)
   if queue==nil { return 0 }
   for index in 0..count { disk_windows_emit(queue,100000+#cast(i32,index),256) }

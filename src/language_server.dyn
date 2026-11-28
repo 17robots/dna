@@ -540,14 +540,7 @@ fn lsp_failure_record(app: *App, language: str, reason: str) {
   }
   failure := &app.lsp.failures[chosen]
   failure.length = copy_text(failure.language[..], language)
-  shown := reason
-  if shown.len > 255 {
-    shown = shown[..255]
-    for shown.len > 0 && (shown[shown.len - 1] & 192) == 128 {
-      shown = shown[..shown.len - 1]
-    }
-  }
-  failure.reason_length = copy_text(failure.reason[..], shown)
+  failure.reason_length = copy_text(failure.reason[..], utf8_prefix(reason, 255))
 }
 // One line explaining a server's stderr: the last line that mentions an
 // error, else the first nonblank line.
@@ -821,7 +814,6 @@ fn lsp_start(app: *App, language: str, command: str) {
   lsp_stop(app, index)
   lsp_failure_clear(app, language)
   server := &app.lsp.servers[index]
-  lsp_shadows_release(app, index)
   mem.clear(server)
   server.length = copy_text(server.language[..], language)
   _ = copy_text(server.command[..], command)
@@ -871,6 +863,14 @@ fn lsp_document_uri(scratch: *mem.Arena, out: []u8, used: *usize, path: str) {
 fn lsp_document_position(doc: *const buffer.Document, offset: usize) lsp.Position {
   point := buffer.document_point(doc, offset)
   return lsp.Position{line: point.line, character: point.character}
+}
+// Byte offset of a JSON {line, character} position, via the row index rather
+// than a scan of the flattened document.
+fn lsp_document_offset(doc: *const buffer.Document, value: *const json.Value) lsp.Offset {
+  line := lsp.number(json.object_get(value, "line"))
+  character := lsp.number(json.object_get(value, "character"))
+  if !line.valid || !character.valid { return lsp.Offset{} }
+  return diagnostic_offset(doc, line.value, character.value)
 }
 // One queued slot is the unit of synchronization. Never retain its metadata
 // pointer across a send that can stop the server and release the arena.
@@ -1300,13 +1300,7 @@ fn lsp_diagnostics(app: *App, index: usize, params: *const json.Value) {
             diagnostic.end_line = end_line.value
             diagnostic.end_character = end_character.value
           }
-          length := text.len
-          if length > 511 {
-            length = 511
-            for length > 0 && (text[length] & 192) == 128 {
-              length -= 1
-            }
-          }
+          length := utf8_prefix(text, 511).len
           if diagnostics.count >= old_count || previous.line != diagnostic.line || previous.character != diagnostic.character || previous.end_line != diagnostic.end_line || previous.end_character != diagnostic.end_character || previous.severity != diagnostic.severity || !buffer.equal(previous.text[..previous.length], text[..length]) {
             changed = true
           }
@@ -1909,7 +1903,27 @@ fn lsp_config(app: *App) {
     item = item.next
   }
 }
+// Commands that only send one request, by request kind.
+struct LspVerb { verb: str, kind: LspRequest }
+// Not const: an enum field is not a compile-time constant.
+lsp_request_verbs: [9]LspVerb = [
+  LspVerb{verb: "complete", kind: .Completion},
+  LspVerb{verb: "hover", kind: .Hover},
+  LspVerb{verb: "definition", kind: .Definition},
+  LspVerb{verb: "type-definition", kind: .TypeDefinition},
+  LspVerb{verb: "implementation", kind: .Implementation},
+  LspVerb{verb: "references", kind: .References},
+  LspVerb{verb: "code-actions", kind: .CodeAction},
+  LspVerb{verb: "signature-help", kind: .SignatureHelp},
+  LspVerb{verb: "lsp-format", kind: .Formatting},
+]
 fn lsp_command(app: *App, verb: str, argument: str) bool {
+  for index in 0..lsp_request_verbs.len {
+    if buffer.equal(verb, lsp_request_verbs[index].verb) {
+      lsp_request(app, lsp_request_verbs[index].kind, "")
+      return true
+    }
+  }
   case verb {
     "lsp-start" => {
       split: usize = 0
@@ -1956,30 +1970,6 @@ fn lsp_command(app: *App, verb: str, argument: str) bool {
       lsp_status(app)
       return true
     }
-    "complete" => {
-      lsp_request(app, .Completion, "")
-      return true
-    }
-    "hover" => {
-      lsp_request(app, .Hover, "")
-      return true
-    }
-    "definition" => {
-      lsp_request(app, .Definition, "")
-      return true
-    }
-    "type-definition" => {
-      lsp_request(app, .TypeDefinition, "")
-      return true
-    }
-    "implementation" => {
-      lsp_request(app, .Implementation, "")
-      return true
-    }
-    "references" => {
-      lsp_request(app, .References, "")
-      return true
-    }
     "symbols" => {
       lsp_symbols_open(app, .DocumentSymbol)
       return true
@@ -1993,18 +1983,6 @@ fn lsp_command(app: *App, verb: str, argument: str) bool {
     }
     "rename-symbol" => {
       lsp_request(app, .Rename, argument)
-      return true
-    }
-    "code-actions" => {
-      lsp_request(app, .CodeAction, "")
-      return true
-    }
-    "signature-help" => {
-      lsp_request(app, .SignatureHelp, "")
-      return true
-    }
-    "lsp-format" => {
-      lsp_request(app, .Formatting, "")
       return true
     }
     "diagnostic-next" => {

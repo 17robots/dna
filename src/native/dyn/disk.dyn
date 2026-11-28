@@ -38,7 +38,7 @@ fn disk_ready_push(d: *DiskWorker, index: usize) {
 struct DiskReady { index: usize, identity: u64 }
 pub fn dna_disk_next_ready(d: *DiskWorker, output: *DiskReady) i32 {
   if d == nil || output == nil { return 0 }
-  rec_lock(d.lock)
+  dna_mutex_lock(d.lock)
   for d.ready_first != 0 {
     index := d.ready_first - 1
     target := &d.files[index]
@@ -51,11 +51,11 @@ pub fn dna_disk_next_ready(d: *DiskWorker, output: *DiskReady) i32 {
     if target.pending && target.identity != 0 {
       output.index = index
       output.identity = target.identity
-      rec_unlock(d.lock)
+      dna_mutex_unlock(d.lock)
       return 1
     }
   }
-  rec_unlock(d.lock)
+  dna_mutex_unlock(d.lock)
   return 0
 }
 
@@ -114,7 +114,7 @@ fn disk_wake(d: *DiskWorker) {
   if d.control[1] >= 0 {
     _ = rec_write(d.control[1], &byte, 1)
   }
-  rec_signal(d.wake)
+  dna_condition_signal(d.wake)
 }
 fn disk_directories(d: *DiskWorker) bool {
   complete := d.changes >= 0 && d.control[0] >= 0
@@ -162,12 +162,12 @@ fn disk_directories(d: *DiskWorker) bool {
 }
 fn disk_wait(d: *DiskWorker, complete: bool) {
   if d.control[0] < 0 {
-    rec_lock(d.lock)
+    dna_mutex_lock(d.lock)
     if !d.stop {
       // The predicate remains protected by the same mutex on every return.
       _ = sync.condition_wait_timeout(#cast(*NativeCondition, d.wake), #cast(*NativeMutex, d.lock), 250000000) catch .TimedOut
     }
-    rec_unlock(d.lock)
+    dna_mutex_unlock(d.lock)
     return
   }
   fds: [2]PollDescriptor = [PollDescriptor{fd: d.control[0], events: 1}, PollDescriptor{fd: d.changes, events: 1}]
@@ -188,18 +188,18 @@ fn disk_wait(d: *DiskWorker, complete: bool) {
 fn disk_worker(context: rawptr) i32 {
   d := #cast(*DiskWorker, context)
   for {
-    rec_lock(d.lock)
+    dna_mutex_lock(d.lock)
     complete := disk_directories(d)
     slot_count := d.files.len
-    rec_unlock(d.lock)
+    dna_mutex_unlock(d.lock)
     for i in 0..slot_count {
-      rec_lock(d.lock)
+      dna_mutex_lock(d.lock)
       if d.stop {
-        rec_unlock(d.lock)
+        dna_mutex_unlock(d.lock)
         return 0
       }
       snapshot := d.files[i]
-      rec_unlock(d.lock)
+      dna_mutex_unlock(d.lock)
       if snapshot.identity == 0 { continue }
       stamp := InstallStat{}
       status: i32 = 0
@@ -266,7 +266,7 @@ fn disk_worker(context: rawptr) i32 {
       // A trusted watch whose file no longer carries its stamp has no
       // baseline to compare; report the contents as changed.
       changed := status != 0 || (!unchanged_hash && (snapshot.trusted || length != snapshot.baseline_length || disk_hash(bytes, length) != snapshot.baseline))
-      rec_lock(d.lock)
+      dna_mutex_lock(d.lock)
       target := &d.files[i]
       if target.generation == snapshot.generation {
         target.stamp = stamp
@@ -291,14 +291,14 @@ fn disk_worker(context: rawptr) i32 {
           target.status = 5
         }
       }
-      rec_unlock(d.lock)
+      dna_mutex_unlock(d.lock)
       search_free(#cast(rawptr, bytes))
-      rec_notify()
+      dna_notify()
     }
     disk_wait(d, complete)
-    rec_lock(d.lock)
+    dna_mutex_lock(d.lock)
     stop := d.stop
-    rec_unlock(d.lock)
+    dna_mutex_unlock(d.lock)
     if stop { return 0 }
   }
   return 0
@@ -311,10 +311,10 @@ fn disk_release(d: *DiskWorker) {
     search_free(#cast(rawptr, &d.watches[0]))
   }
   if d.wake != nil {
-    rec_condition_free(d.wake)
+    dna_condition_destroy(d.wake)
   }
   if d.lock != nil {
-    rec_mutex_free(d.lock)
+    dna_mutex_destroy(d.lock)
   }
   if d.changes >= 0 {
     disk_changes_close(d.changes)
@@ -335,13 +335,13 @@ pub fn dna_disk_open() *DiskWorker {
     d.control[0] = -1
     d.control[1] = -1
   }
-  d.lock = rec_mutex()
-  d.wake = rec_condition()
+  d.lock = dna_mutex_create()
+  d.wake = dna_condition_create()
   if d.lock == nil || d.wake == nil {
     disk_release(d)
     return nil
   }
-  d.thread = rec_thread(disk_worker, #cast(rawptr, d))
+  d.thread = dna_thread_create(disk_worker, #cast(rawptr, d))
   if d.thread == nil {
     disk_release(d)
     return nil
@@ -413,26 +413,26 @@ pub fn dna_disk_watch_stamped(d: *DiskWorker, index: usize, identity: u64, path:
     return 0
   }
   if disk_watch_baseline(d, index, identity, path, 0, length) == 0 { return 0 }
-  rec_lock(d.lock)
+  dna_mutex_lock(d.lock)
   w := &d.files[index]
   w.trusted = true
   for i in 0..6 {
     w.trust[i] = #slice(stamp, 6)[i]
   }
-  rec_unlock(d.lock)
+  dna_mutex_unlock(d.lock)
   return 1
 }
 fn disk_trusted(w: *const DiskWatched, stamp: *const InstallStat) bool {
   return w.trust[0] == stamp.inode && w.trust[1] == #cast(u64, stamp.size) && w.trust[1] == w.baseline_length && w.trust[2] == #cast(u64, stamp.modify_seconds) && w.trust[3] == #cast(u64, stamp.modify_nanos) && w.trust[4] == #cast(u64, stamp.change_seconds) && w.trust[5] == #cast(u64, stamp.change_nanos)
 }
 fn disk_watch_baseline(d: *DiskWorker, index: usize, identity: u64, path: *const u8, baseline: u64, length: usize) i32 {
-  rec_lock(d.lock)
+  dna_mutex_lock(d.lock)
   if !d.stop && identity == 0 && index >= d.files.len {
-    rec_unlock(d.lock)
+    dna_mutex_unlock(d.lock)
     return 1
   }
   if d.stop || !disk_reserve(d, index) {
-    rec_unlock(d.lock)
+    dna_mutex_unlock(d.lock)
     return 0
   }
   w := &d.files[index]
@@ -451,17 +451,14 @@ fn disk_watch_baseline(d: *DiskWorker, index: usize, identity: u64, path: *const
   w.baseline = baseline
   w.baseline_length = length
   disk_wake(d)
-  rec_unlock(d.lock)
+  dna_mutex_unlock(d.lock)
   return 1
-}
-pub fn dna_disk_watch(d: *DiskWorker, index: u32, identity: u64, path: *const u8, saved: *const u8, length: usize) {
-  _ = dna_disk_watch_checked(d, index, identity, path, saved, length)
 }
 pub fn dna_disk_pending_at(d: *DiskWorker, index: usize, identity: u64) isize {
   if d == nil { return 0 }
-  rec_lock(d.lock)
+  dna_mutex_lock(d.lock)
   if index >= d.files.len {
-    rec_unlock(d.lock)
+    dna_mutex_unlock(d.lock)
     return 0
   }
   w := &d.files[index]
@@ -472,17 +469,14 @@ pub fn dna_disk_pending_at(d: *DiskWorker, index: usize, identity: u64) isize {
       result = -#cast(isize, w.status)
     }
   }
-  rec_unlock(d.lock)
+  dna_mutex_unlock(d.lock)
   return result
-}
-pub fn dna_disk_pending(d: *DiskWorker, index: u32, identity: u64) isize {
-  return dna_disk_pending_at(d, index, identity)
 }
 pub fn dna_disk_take_at(d: *DiskWorker, index: usize, identity: u64, output: *u8, capacity: usize) i32 {
   if d == nil { return 0 }
-  rec_lock(d.lock)
+  dna_mutex_lock(d.lock)
   if index >= d.files.len {
-    rec_unlock(d.lock)
+    dna_mutex_unlock(d.lock)
     return 0
   }
   w := &d.files[index]
@@ -505,19 +499,16 @@ pub fn dna_disk_take_at(d: *DiskWorker, index: usize, identity: u64, output: *u8
       w.length = 0
     }
   }
-  rec_unlock(d.lock)
+  dna_mutex_unlock(d.lock)
   return result
-}
-pub fn dna_disk_take(d: *DiskWorker, index: u32, identity: u64, output: *u8, capacity: usize) i32 {
-  return dna_disk_take_at(d, index, identity, output, capacity)
 }
 pub fn dna_disk_close(d: *DiskWorker) {
   if d == nil { return }
-  rec_lock(d.lock)
+  dna_mutex_lock(d.lock)
   d.stop = true
   disk_wake(d)
-  rec_unlock(d.lock)
-  rec_join(d.thread, nil)
+  dna_mutex_unlock(d.lock)
+  dna_thread_join(d.thread, nil)
   for i in 0..d.files.len {
     search_free(#cast(rawptr, d.files[i].bytes))
   }
@@ -558,41 +549,50 @@ pub fn dna_path_watch_open(path: *const u8) *DiskPathWatch {
   proc_watch(fd, 0)
   return watch
 }
-pub fn dna_path_watch_poll(watch: *DiskPathWatch) i32 {
-  if watch == nil { return -1 }
+// What one drain of an inotify descriptor saw: any event, an event with a
+// mask bit in `marked`, an event without one, and a read failure.
+struct DiskDrain { events, marked, unmarked, failed: bool }
+fn disk_drain(fd: i32, marked: u32) DiskDrain {
+  result := DiskDrain{}
   storage: [1024]u64
   bytes := #cast(*u8, &storage[0])
-  changed: i32 = 0
-  invalid := false
   for {
-    count := proc_read_raw(watch.fd, bytes, 8192)
+    count := proc_read_raw(fd, bytes, 8192)
     if count < 0 && rec_errno().* == 4 { continue }
     if count < 0 && !rec_retry() {
-      invalid = true
+      result.failed = true
     }
     if count <= 0 { break }
-    changed = 1
+    result.events = true
     offset: usize = 0
     for offset < #cast(usize, count) {
       event := #cast(*DiskEvent, &#slice(bytes, 8192)[offset])
-      if (event.mask & 44032) != 0 {
-        invalid = true
+      if (event.mask & marked) != 0 {
+        result.marked = true
+      } else {
+        result.unmarked = true
       }
       offset += #sizeof(DiskEvent) + #cast(usize, event.length)
     }
   }
-  if !disk_target_watch(watch.fd, &watch.path[0], watch.parent) {
-    invalid = true
-  }
-  proc_watch(watch.fd, 0)
-  if invalid { return -1 }
-  return changed
+  proc_watch(fd, 0)
+  return result
+}
+fn disk_watch_close(fd: i32, watch: rawptr) {
+  proc_unwatch(fd)
+  disk_changes_close(fd)
+  search_free(watch)
+}
+pub fn dna_path_watch_poll(watch: *DiskPathWatch) i32 {
+  if watch == nil { return -1 }
+  drained := disk_drain(watch.fd, 44032)
+  if !disk_target_watch(watch.fd, &watch.path[0], watch.parent) || drained.failed || drained.marked { return -1 }
+  if drained.events { return 1 }
+  return 0
 }
 pub fn dna_path_watch_close(watch: *DiskPathWatch) {
   if watch == nil { return }
-  proc_unwatch(watch.fd)
-  disk_changes_close(watch.fd)
-  search_free(#cast(rawptr, watch))
+  disk_watch_close(watch.fd, #cast(rawptr, watch))
 }
 pub fn dna_directory_watch_open() *DiskDirectoryWatch {
   fd := disk_inotify(526336)
@@ -623,28 +623,11 @@ pub fn dna_directory_watch_clear(watch: *DiskDirectoryWatch) {
 }
 pub fn dna_directory_watch_poll(watch: *DiskDirectoryWatch) i32 {
   if watch == nil { return 0 }
-  storage: [1024]u64
-  bytes := #cast(*u8, &storage[0])
-  changed: i32 = 0
-  for {
-    count := proc_read_raw(watch.fd, bytes, 8192)
-    if count < 0 && rec_errno().* == 4 { continue }
-    if count <= 0 { break }
-    offset: usize = 0
-    for offset < #cast(usize, count) {
-      event := #cast(*DiskEvent, &#slice(bytes, 8192)[offset])
-      if (event.mask & 32768) == 0 {
-        changed = 1
-      }
-      offset += #sizeof(DiskEvent) + #cast(usize, event.length)
-    }
-  }
-  proc_watch(watch.fd, 0)
-  return changed
+  // IN_IGNORED alone is not a change.
+  if disk_drain(watch.fd, 32768).unmarked { return 1 }
+  return 0
 }
 pub fn dna_directory_watch_close(watch: *DiskDirectoryWatch) {
   if watch == nil { return }
-  proc_unwatch(watch.fd)
-  disk_changes_close(watch.fd)
-  search_free(#cast(rawptr, watch))
+  disk_watch_close(watch.fd, #cast(rawptr, watch))
 }

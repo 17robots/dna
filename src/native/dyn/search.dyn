@@ -206,13 +206,13 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
         row.text[i] = 32
       }
     }
-    rec_lock(scan.owner.lock)
+    dna_mutex_lock(scan.owner.lock)
     full := scan.owner.count == 1024
     if sync.load_u64(&scan.owner.generation) == scan.generation && !full {
       scan.owner.rows[scan.owner.count] = row
       scan.owner.count += 1
     }
-    rec_unlock(scan.owner.lock)
+    dna_mutex_unlock(scan.owner.lock)
     if full {
       scan.partial = true
       break
@@ -327,9 +327,9 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
     } else if (stat.mode & 61440) == 32768 {
       search_file(scan, parent, name, &path[0])
     }
-    rec_lock(scan.owner.lock)
+    dna_mutex_lock(scan.owner.lock)
     full := scan.owner.count == 1024
-    rec_unlock(scan.owner.lock)
+    dna_mutex_unlock(scan.owner.lock)
     if full || scan.visited > 20000 {
       scan.partial = true
       break
@@ -340,18 +340,18 @@ fn search_worker(opaque: rawptr) i32 {
   search := #cast(*SearchWorker, opaque)
   completed: u64 = 0
   for sync.load_u32(&search.stop) == 0 {
-    rec_lock(search.lock)
+    dna_mutex_lock(search.lock)
     for sync.load_u32(&search.stop) == 0 && completed == sync.load_u64(&search.generation) {
-      rec_wait(search.wake, search.lock)
+      dna_condition_wait(search.wake, search.lock)
     }
     if sync.load_u32(&search.stop) != 0 {
-      rec_unlock(search.lock)
+      dna_mutex_unlock(search.lock)
       break
     }
     completed = sync.load_u64(&search.generation)
     root := search.root
     query := search.query
-    rec_unlock(search.lock)
+    dna_mutex_unlock(search.lock)
     scan := SearchScan{owner: search, generation: completed, query: &query[0], query_length: string_length(&query[0])}
     scan.literal = search_plain_literal(scan.query, scan.query_length)
     error: i32 = 0
@@ -389,34 +389,34 @@ fn search_worker(opaque: rawptr) i32 {
     search_context_free(scan.context)
     search_data_free(scan.data)
     search_code_free(scan.code)
-    rec_lock(search.lock)
+    dna_mutex_lock(search.lock)
     if completed == sync.load_u64(&search.generation) {
       search.status = status
     }
-    rec_unlock(search.lock)
-    rec_notify()
+    dna_mutex_unlock(search.lock)
+    dna_notify()
   }
   return 0
 }
 fn search_release(search: *SearchWorker) {
   if search.wake != nil {
-    rec_condition_free(search.wake)
+    dna_condition_destroy(search.wake)
   }
   if search.lock != nil {
-    rec_mutex_free(search.lock)
+    dna_mutex_destroy(search.lock)
   }
   search_free(#cast(rawptr, search))
 }
 pub fn dna_search_open() *SearchWorker {
   search := #cast(*SearchWorker, search_calloc(1, #sizeof(SearchWorker), 1))
   if search == nil { return nil }
-  search.lock = rec_mutex()
-  search.wake = rec_condition()
+  search.lock = dna_mutex_create()
+  search.wake = dna_condition_create()
   if search.lock == nil || search.wake == nil {
     search_release(search)
     return nil
   }
-  search.thread = rec_thread(search_worker, #cast(rawptr, search))
+  search.thread = dna_thread_create(search_worker, #cast(rawptr, search))
   if search.thread == nil {
     search_release(search)
     return nil
@@ -425,43 +425,43 @@ pub fn dna_search_open() *SearchWorker {
 }
 pub fn dna_search_submit(search: *SearchWorker, root: *const u8, query: *const u8) {
   if search == nil { return }
-  rec_lock(search.lock)
+  dna_mutex_lock(search.lock)
   search_copy_text(search.root[..], root)
   search_copy_text(search.query[..], query)
   search.count = 0
   search.status = 1
   _ = sync.fetch_add_u64(&search.generation, 1)
-  rec_signal(search.wake)
-  rec_unlock(search.lock)
+  dna_condition_signal(search.wake)
+  dna_mutex_unlock(search.lock)
 }
 pub fn dna_search_count(search: *SearchWorker, status: *i32) usize {
   if search == nil {
     status.* = 0
     return 0
   }
-  rec_lock(search.lock)
+  dna_mutex_lock(search.lock)
   count := search.count
   status.* = search.status
-  rec_unlock(search.lock)
+  dna_mutex_unlock(search.lock)
   return count
 }
 pub fn dna_search_row(search: *SearchWorker, index: usize, row: *SearchRow) i32 {
   if search == nil { return 0 }
-  rec_lock(search.lock)
+  dna_mutex_lock(search.lock)
   ok := index < search.count
   if ok {
     row.* = search.rows[index]
   }
-  rec_unlock(search.lock)
+  dna_mutex_unlock(search.lock)
   if ok { return 1 }
   return 0
 }
 pub fn dna_search_close(search: *SearchWorker) {
   if search == nil { return }
-  rec_lock(search.lock)
+  dna_mutex_lock(search.lock)
   sync.store_u32(&search.stop, 1)
-  rec_signal(search.wake)
-  rec_unlock(search.lock)
-  rec_join(search.thread, nil)
+  dna_condition_signal(search.wake)
+  dna_mutex_unlock(search.lock)
+  dna_thread_join(search.thread, nil)
   search_release(search)
 }

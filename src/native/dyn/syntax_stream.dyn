@@ -14,7 +14,6 @@ struct SyntaxStreamInput {
   failed: bool,
 }
 fn syntax_stream_read(context: rawptr, byte: u32, point: SyntaxPoint, length: *u32) *const u8 {
-  _ = point
   input := #cast(*SyntaxStreamInput, context)
   return input.request.read(input.request.context, byte, length)
 }
@@ -54,9 +53,9 @@ pub fn dna_syntax_stream(worker: *SyntaxWorker, request: *const SyntaxStream) i3
   if worker == nil || request == nil || request.read == nil || request.done == nil || request.low > request.high || request.high > request.length || request.high - request.low >= 16777216 {
     return 0
   }
-  rec_lock(worker.mutex)
+  dna_mutex_lock(worker.mutex)
   if worker.revision == request.revision && !worker.retry {
-    rec_unlock(worker.mutex)
+    dna_mutex_unlock(worker.mutex)
     return 0
   }
   syntax_stream_drop(worker)
@@ -68,8 +67,8 @@ pub fn dna_syntax_stream(worker: *SyntaxWorker, request: *const SyntaxStream) i3
   worker.retry = false
   worker.ready = false
   sync.store_u32(&worker.cancel, 1)
-  rec_signal(worker.wake)
-  rec_unlock(worker.mutex)
+  dna_condition_signal(worker.wake)
+  dna_mutex_unlock(worker.mutex)
   return 1
 }
 fn syntax_stream_run(worker: *SyntaxWorker, request: *const SyntaxStream, cache: *SyntaxStreamCache) {
@@ -93,76 +92,19 @@ fn syntax_stream_run(worker: *SyntaxWorker, request: *const SyntaxStream, cache:
   complete := cache.tree != nil && syntax_reserve(&stream_colors, request.high - request.low)
   if complete {
     _ = syntax_fill(&stream_colors[0], 0, request.high - request.low)
-    cursor := syntax_cursor_new()
-    if cursor != nil {
-      defer syntax_cursor_delete(cursor)
-      syntax_cursor_limit(cursor, 4294967295)
-      syntax_cursor_range(cursor, request.low, request.high)
-      options := SyntaxQueryOptions{payload: #cast(rawptr, &deadline), progress: syntax_query_progress}
-      syntax_cursor_exec(cursor, worker.query, syntax_root(cache.tree), &options)
-      source := PredicateSource{context: #cast(rawptr, &input), length: request.length, range: syntax_stream_capture}
-      match := TsMatch{}
-      capture: u32 = 0
-      for !syntax_cooperate(&deadline) && syntax_cursor_next(cursor, &match, &capture) {
-        if !predicates_pass_source(worker.query_predicates, &match, &source) { continue }
-        entry := #slice(match.captures, match.capture_count)[capture]
-        size: u32 = 0
-        name := syntax_capture_name(worker.query, entry.index, &size)
-        color := syntax_style(#slice(name, size))
-        start := pred_start(entry.node)
-        end := pred_end(entry.node)
-        if start < request.low {
-          start = request.low
-        }
-        if end > request.high {
-          end = request.high
-        }
-        if color != 0 && start < end {
-          _ = syntax_fill(&stream_colors[start - request.low], color, end - start)
-        }
-      }
-      complete = !input.failed && !syntax_cursor_exceeded(cursor) && sync.load_u32(&worker.cancel) == 0
-    } else {
-      complete = false
-    }
+    source := PredicateSource{context: #cast(rawptr, &input), length: request.length, range: syntax_stream_capture}
+    complete = syntax_query_colors(worker, cache.tree, &deadline, &source, request.low, request.high, true, &stream_colors[0]) && !input.failed
   }
   // Every text object overlapping the colored window, from the same full
   // tree. The window bounds the count; the storage replaces the worker's.
   no_ranges: [0]u8
   ranges: []u8 = no_ranges[..]
   object_count: u32 = 0
-  if complete && worker.objects != nil {
-    cursor := syntax_cursor_new()
-    if cursor != nil {
-      defer syntax_cursor_delete(cursor)
-      syntax_cursor_limit(cursor, 4294967295)
-      syntax_cursor_range(cursor, request.low, request.high)
-      options := SyntaxQueryOptions{payload: #cast(rawptr, &deadline), progress: syntax_query_progress}
-      syntax_cursor_exec(cursor, worker.objects, syntax_root(cache.tree), &options)
-      source := PredicateSource{context: #cast(rawptr, &input), length: request.length, range: syntax_stream_capture}
-      match := TsMatch{}
-      capture: u32 = 0
-      names: [8]str = ["function.inside", "function.around", "class.inside", "class.around", "parameter.inside", "parameter.around", "comment.inside", "comment.around"]
-      for complete && !syntax_cooperate(&deadline) && syntax_cursor_next(cursor, &match, &capture) {
-        if !predicates_pass_source(worker.object_predicates, &match, &source) { continue }
-        entry := #slice(match.captures, match.capture_count)[capture]
-        size: u32 = 0
-        name := syntax_capture_name(worker.objects, entry.index, &size)
-        for kind in 0..8 {
-          if pred_equal(names[kind], #slice(name, size)) {
-            if !syntax_reserve(&ranges, (#cast(usize, object_count) + 1) * #sizeof(SyntaxRange)) {
-              complete = false
-              break
-            }
-            #slice(#cast(*SyntaxRange, &ranges[0]), #cast(usize, object_count) + 1)[object_count] = SyntaxRange{start: pred_start(entry.node), end: pred_end(entry.node), kind: #cast(u32, kind)}
-            object_count += 1
-            break
-          }
-        }
-      }
-    }
+  if complete {
+    source := PredicateSource{context: #cast(rawptr, &input), length: request.length, range: syntax_stream_capture}
+    complete = syntax_query_objects(worker, cache.tree, &deadline, &source, request.low, request.high, true, &ranges, &object_count)
   }
-  rec_lock(worker.mutex)
+  dna_mutex_lock(worker.mutex)
   if worker.revision == request.revision && sync.load_u32(&worker.cancel) == 0 {
     if complete {
       spare := worker.colors
@@ -182,14 +124,14 @@ fn syntax_stream_run(worker: *SyntaxWorker, request: *const SyntaxStream, cache:
       worker.retry = true
     }
   }
-  rec_unlock(worker.mutex)
+  dna_mutex_unlock(worker.mutex)
   // The worker's previous ranges, or these when they were not published.
   syntax_buffer_free(ranges)
 }
 pub fn dna_syntax_stream_needed(worker: *SyntaxWorker, revision: u64) i32 {
-  if syntax_trylock(worker.mutex) != 0 { return 0 }
+  if !sync.try_lock(#cast(*NativeMutex, worker.mutex)) { return 0 }
   needed := worker.revision != revision || worker.retry
-  rec_unlock(worker.mutex)
+  dna_mutex_unlock(worker.mutex)
   if needed { return 1 }
   return 0
 }

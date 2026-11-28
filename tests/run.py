@@ -52,6 +52,8 @@ TEST = [
 ]
 # Smoke adds these to TEST.
 CHECKS = [
+    'scripts/platform_api.py',
+    'scripts/check_targets.py',
     'scripts/test_host.py',
     'scripts/test_host.py filesystem',
     'scripts/test_host.py threads',

@@ -3,28 +3,25 @@
 // a failed realloc leaves the old allocation intact.
 struct MemoryHeader { size: usize, born: u64, category: u32, padding: [3]u32 }
 memory_lock: NativeMutex = NativeMutex{}
-memory_configured: bool = false
-memory_enabled: bool = false
+// 0 until the first allocation reads DNA_RENDER_TRACE, then 1 (off) or
+// 2 (on). Racing first readers compute the same answer, so no lock.
+memory_mode: sync.AtomicU32 = sync.AtomicU32{}
 memory_totals: [42]u64
 fn memory_active() bool {
-  _ = sync_mutex_lock(#cast(rawptr, &memory_lock))
-  if !memory_configured {
+  mode := sync.load_u32(&memory_mode)
+  if mode == 0 {
     name: str = "DNA_RENDER_TRACE\0"
     value := memory_environment(&name[0])
-    memory_enabled = value != nil && value.* != 0
-    memory_configured = true
+    mode = 1
+    if value != nil && value.* != 0 { mode = 2 }
+    sync.store_u32(&memory_mode, mode)
   }
-  result := memory_enabled
-  _ = sync_mutex_unlock(#cast(rawptr, &memory_lock))
-  return result
-}
-fn memory_now() u64 {
-  return native_elapsed_nanoseconds()
+  return mode == 2
 }
 
 fn memory_record(category: u32, size: usize, lifetime: u64, release: bool) {
   if category >= 6 { return }
-  _ = sync_mutex_lock(#cast(rawptr, &memory_lock))
+  sync.lock(&memory_lock)
   offset := #cast(usize, category) * 7
   if release {
     memory_totals[offset + 1] += 1
@@ -42,14 +39,14 @@ fn memory_record(category: u32, size: usize, lifetime: u64, release: bool) {
       memory_totals[offset + 3] = memory_totals[offset + 2]
     }
   }
-  _ = sync_mutex_unlock(#cast(rawptr, &memory_lock))
+  sync.unlock(&memory_lock)
 }
 pub fn dna_memory_alloc(size: usize, category: u32) rawptr {
   if !memory_active() { return #cast(rawptr, rec_malloc(size)) }
   if size > 18446744073709551615 - #sizeof(MemoryHeader) { return nil }
   header := #cast(*MemoryHeader, rec_malloc(#sizeof(MemoryHeader) + size))
   if header == nil { return nil }
-  header.* = MemoryHeader{size: size, born: memory_now(), category: category}
+  header.* = MemoryHeader{size: size, born: native_elapsed_nanoseconds(), category: category}
   memory_record(category, size, 0, false)
   return #cast(rawptr, (#cast(usize, header) + #sizeof(MemoryHeader)))
 }
@@ -60,7 +57,7 @@ pub fn dna_memory_calloc(count: usize, size: usize, category: u32) rawptr {
   if total > 18446744073709551615 - #sizeof(MemoryHeader) { return nil }
   header := #cast(*MemoryHeader, rec_alloc(1, #sizeof(MemoryHeader) + total))
   if header == nil { return nil }
-  header.* = MemoryHeader{size: total, born: memory_now(), category: category}
+  header.* = MemoryHeader{size: total, born: native_elapsed_nanoseconds(), category: category}
   memory_record(category, total, 0, false)
   return #cast(rawptr, (#cast(usize, header) + #sizeof(MemoryHeader)))
 }
@@ -71,7 +68,7 @@ pub fn dna_memory_free(pointer: rawptr) {
     return
   }
   header := #cast(*MemoryHeader, (#cast(usize, pointer) - #sizeof(MemoryHeader)))
-  memory_record(header.category, header.size, memory_now() - header.born, true)
+  memory_record(header.category, header.size, native_elapsed_nanoseconds() - header.born, true)
   rec_free(#cast(rawptr, header))
 }
 pub fn dna_memory_realloc(pointer: rawptr, size: usize, category: u32) rawptr {
@@ -95,7 +92,7 @@ pub fn dna_memory_realloc(pointer: rawptr, size: usize, category: u32) rawptr {
 }
 pub fn dna_memory_snapshot(category: u32, output: *u64) {
   if category >= 6 { return }
-  _ = sync_mutex_lock(#cast(rawptr, &memory_lock))
+  sync.lock(&memory_lock)
   _ = copy(#cast(*u8, output), #cast(*const u8, &memory_totals[#cast(usize, category) * 7]), 56)
-  _ = sync_mutex_unlock(#cast(rawptr, &memory_lock))
+  sync.unlock(&memory_lock)
 }

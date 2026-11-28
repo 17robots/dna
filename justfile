@@ -25,6 +25,10 @@ clean-scratch *flags:
 # dyn fmt skips nested module directories, so visit each one.
 fmt:
     find src tests examples modules -name '*.dyn' -printf '%h\n' | sort -u | xargs -n1 "$DYN" fmt
+# Every platform still provides what each module's interface calls.
+check-targets:
+    python3 scripts/platform_api.py
+    python3 scripts/check_targets.py
 fmt-check:
     find src tests examples modules -name '*.dyn' -printf '%h\n' | sort -u | xargs -n1 "$DYN" fmt --check
 # The step lists live in tests/run.py. DNA_TEST_JOBS=1 runs them one at a time;

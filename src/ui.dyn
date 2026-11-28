@@ -41,6 +41,9 @@ struct UiBox {
   touched: u64,
   // Tree links for the frame being built; pool indexes, 0 means none.
   parent, first, last, next: usize,
+  // Top-level ancestor (itself for a root), so layout skips other panels
+  // without walking parent chains.
+  top: usize,
   flags: u32,
   axis: usize,
   size: [2]UiSize,
@@ -230,7 +233,9 @@ fn ui_make(ui: *UiState, key: u64, flags: u32) usize {
   if made.parent == 0 {
     // Each top-level box is the root the next ui_layout/ui_render handle.
     ui.root = found
+    made.top = found
   } else {
+    made.top = ui.boxes[made.parent].top
     owner := &ui.boxes[made.parent]
     if owner.last == 0 {
       owner.first = found
@@ -290,6 +295,21 @@ fn ui_label(ui: *UiState, name: str, text: str, flags: u32) usize {
   ui_size(ui, label, UiAxisX, .Text, 0.0, 1.0)
   ui_size(ui, label, UiAxisY, .Text, 0.0, 1.0)
   return label
+}
+fn pixel_rect(rect: platform.Rect) platform.PixelRect {
+  return platform.PixelRect{x: #cast(i32, rect.x), y: #cast(i32, rect.y), width: #cast(i32, rect.width), height: #cast(i32, rect.height)}
+}
+// Clip drawing to rect until ui_clip_reset.
+fn ui_clip_rect(renderer: rawptr, rect: platform.Rect) {
+  clip := pixel_rect(rect)
+  if !platform.clip(renderer, &clip) {
+    #panic("UI clip")
+  }
+}
+fn ui_clip_reset(renderer: rawptr) {
+  if !platform.clip(renderer, nil) {
+    #panic("UI clip reset")
+  }
 }
 fn ui_contains(rect: platform.Rect, x: f32, y: f32) bool {
   return rect.width > 0.0 && x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
@@ -364,15 +384,6 @@ fn ui_shared_size(size: UiSize) box_ui.Size {
   return box_ui.children(size.strictness)
 }
 
-fn ui_layout_member(ui: *const UiState, index: usize) bool {
-  current := index
-  for current != 0 {
-    if current == ui.root { return true }
-    current = ui.boxes[current].parent
-  }
-  return false
-}
-
 // Compatibility boundary for the indexed DNA widgets and custom native renderer.
 // Geometry is solved by std/ui/box; these records retain application-specific
 // colors, values, tweening and lookup identities until widget migration ends.
@@ -380,7 +391,7 @@ fn ui_layout(ui: *UiState) {
   if ui.root == 0 { return }
   for index in 1..UiCapacity {
     source := &ui.boxes[index]
-    if source.touched != ui.frame || !ui_layout_member(ui, index) { continue }
+    if source.touched != ui.frame || source.top != ui.root { continue }
     target := source.shared
     target.key = source.key
     target.axis = #cast(u8, source.axis)
@@ -446,7 +457,7 @@ fn ui_layout(ui: *UiState) {
   root.next = following
   for index in 1..UiCapacity {
     source := &ui.boxes[index]
-    if source.touched != ui.frame || !ui_layout_member(ui, index) { continue }
+    if source.touched != ui.frame || source.top != ui.root { continue }
     target := source.shared
     source.extent = target.size
     source.position[0] = target.rect[0]
@@ -566,9 +577,7 @@ fn ui_render(renderer: rawptr, ui: *UiState, typography: *Typography, width: i32
     #panic("UI clip")
   }
   ui_draw_box(renderer, ui, typography, ui.root, full)
-  if !platform.clip(renderer, nil) {
-    #panic("UI clip reset")
-  }
+  ui_clip_reset(renderer)
 }
 
 // Fixed-row lists. Keyboard moves keep the selection visible, the wheel
@@ -641,6 +650,39 @@ fn ui_spacer(ui: *UiState, name: str, pixels: f32) {
   ui_size(ui, space, UiAxisY, .Pixels, pixels / ui.scale, 1.0)
 }
 
+// Pointer handling shared by popups: motion only updates hover, releases do
+// nothing, and a press outside the frame named name dismisses like Escape.
+// Returns the pressed box, or 0 when nothing else should happen.
+fn ui_popup_press(app: *App, typography: *Typography, name: str, x: f32, y: f32, pressed: bool, moved: bool) usize {
+  ui := &app.ui
+  if moved {
+    ui_pointer(ui, x, y)
+    return 0
+  }
+  if !pressed { return 0 }
+  hit := ui_hit(ui, x, y)
+  if hit == 0 {
+    frame := ui_make_lookup(ui, ui_hash(0, name))
+    if frame == 0 || !ui_contains(ui.boxes[frame].rect, x, y) {
+      key_input(app, typography, KeyEscape, 0)
+    }
+  }
+  return hit
+}
+// A floating surface-colored popup at rect (pixels) with the given padding,
+// pushed so the caller's boxes become its children. Returns its pool index.
+fn ui_frame(ui: *UiState, name: str, rect: platform.Rect, pad_x: f32, pad_y: f32, scale: f32) usize {
+  frame := ui_make(ui, ui_hash(0, name), UiFloating | UiBackground | UiBorder | UiClip)
+  ui.boxes[frame].floating[0] = rect.x
+  ui.boxes[frame].floating[1] = rect.y
+  ui.boxes[frame].fill = theme().surface
+  ui.boxes[frame].padding[0] = pad_x
+  ui.boxes[frame].padding[1] = pad_y
+  ui_size(ui, frame, UiAxisX, .Pixels, rect.width / scale, 1.0)
+  ui_size(ui, frame, UiAxisY, .Pixels, rect.height / scale, 1.0)
+  ui_push(ui, frame)
+  return frame
+}
 // Large centered panel used by project search and replace preview: a header,
 // a scrolling list, and a footer. Returns the list's pool index; rows are
 // added by the caller between ui_sheet_begin and ui_sheet_end.
@@ -652,15 +694,7 @@ fn ui_sheet_begin(app: *App, ui: *UiState, typography: *const Typography, name: 
     motion.snap(&ui.sheet_open, 0.0)
   }
   slide := animated_value(app, &ui.sheet_open, 0.0, app.config.popup_animation_ms, false)
-  frame := ui_make(ui, ui_hash(0, name), UiFloating | UiBackground | UiBorder | UiClip)
-  ui.boxes[frame].floating[0] = rect.x
-  ui.boxes[frame].floating[1] = rect.y + slide
-  ui.boxes[frame].fill = theme().surface
-  ui.boxes[frame].padding[0] = padding
-  ui.boxes[frame].padding[1] = padding
-  ui_size(ui, frame, UiAxisX, .Pixels, rect.width / scale, 1.0)
-  ui_size(ui, frame, UiAxisY, .Pixels, rect.height / scale, 1.0)
-  ui_push(ui, frame)
+  frame := ui_frame(ui, name, platform.Rect{x: rect.x, y: rect.y + slide, width: rect.width, height: rect.height}, padding, padding, scale)
   title := ui_label(ui, "header", header, 0)
   ui_size(ui, title, UiAxisX, .Percent, 1.0, 0.0)
   ui_spacer(ui, "gap", typography.line)
