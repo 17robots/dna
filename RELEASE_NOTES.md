@@ -1,59 +1,61 @@
-# DNA 0.1.0-preview.22
+# DNA 0.1.0-preview.23
 
 Experimental Linux x86-64 preview built with the published Dyn
-**0.1.0-preview.41** compiler, SDK and runtime. It modernizes DNA to Dyn
-preview.41 idioms across the codebase and delivers major startup, search,
-typing-burst, and memory optimizations (**−46% RSS**, **−78% private dirty
-memory**, **4.6× faster 50 MB literal search**, **3–6× faster typing bursts**,
-and **1.80 ms** terminal cold startup). The package still needs only
-**glibc 2.38**.
+**0.1.0-preview.50** compiler, SDK and runtime. It moves DNA from Dyn
+preview 41 to preview 50, replaces DNA's private platform helpers with Dyn's
+standard library, merges the two settings systems into one options table, and
+fixes five bugs. The package targets glibc 2.39 (Ubuntu 24.04, Debian 13,
+Fedora 40 and current Arch).
 
-## Performance & Memory
+## Fixes
 
-- **Typing bursts & input stack frames:** Moved `ExplorerVimBorrow` off the
-  stack into `Explorer.saved_vim`, collapsing five hot input stack frames from
-  282.5 KiB to 16–208 B and cutting 61-character typing burst input latency from
-  774 µs to 55 µs (~0.29–0.37 ms end-to-end).
-- **Startup & resident memory:** Switched fresh-arena large struct allocations
-  (`App`, `UiTextCache`, `Document`, `Slot`, `PaneText`) to lazy zero pages,
-  compacted `UiTextCache` (2.01 MiB → 128 KiB), deduplicated Vim file marks into
-  `VimSession`, lazy-allocated `TuiText` and `Terminal` cell buffers (cutting
-  `.bss` from 2.15 MiB to 421 KiB in `dna-release` and 105 KiB in
-  `dna-terminal`), and eliminated per-lookup Linux `host.environment` arenas.
-  Terminal cold startup drops to ~1.80 ms at ~5.75 MiB RSS (1.43 MiB private
-  dirty).
-- **Search:** Added a zero-copy rope-chunk literal fast path (`memchr`) and
-  PCRE2 JIT compilation for both foreground and background (>16 MiB) searches,
-  shrunk literal worker arenas from 17 MiB to ~140 KiB, coalesced incremental
-  search previews per event batch, and replaced 1 ms polling loops with direct
-  thread joins (`task_wait` / `save_wait`). 1 MB literal search drops to
-  ~0.32 ms and 50 MB literal search drops from 6.4 ms to ~1.40 ms.
-- **Rendering & buffer hot paths:** Added an O(1) 4096-entry GPU glyph atlas
-  hash table (5.4× faster lookups), reusable `NativeFont.selection_scratch`,
-  3-tier `rope_leaf` newline scanning, O(1) `line_slot_claim`, cursor-based TUI
-  input parsing, and whole-row TUI diff skipping.
-- **Save memory reclamation:** `set_saved()` now releases stale flattened text
-  views, preventing up to ~94 MiB of retained snapshot memory in repeated
-  save-in-group workloads.
+- **`[terminal]` config section:** a config with a `[terminal]` section
+  (`shell`, `terminal_escape`) failed to load. It now loads.
+- **Sorting in batch line edits:** a stray index increment in the insertion
+  sort could skip a line.
+- **UTF-8 truncation:** language-server failure reasons, diagnostic text and
+  diff previews could end in a lone UTF-8 lead byte. They now cut on a
+  character boundary.
+- **Completion replace fallback:** the fallback edit for completions without a
+  text edit never ran. It does now.
+- **Tree explorer names:** repeatedly folding and unfolding a large tree could
+  exhaust the explorer's name store.
 
-## Cleanup & Modernization
+## Settings
 
-- Modernized across 200+ files to Dyn preview.41 idioms (`str`, typed enums
-  including `Command`, `.Variant` shorthand, exhaustive `case`, `nocopy` +
-  `#take`, `T!` errors, range loops, `mem.copy`) with zero `dyn vet` warnings
-  across Linux, Windows, and macOS targets.
-- Removed obsolete one-off migration scripts and scratch helpers (−583 net lines
-  overall).
+- One options table now drives validation, defaults, `:set`, `:settings` and
+  the settings view, replacing two systems that had drifted
+  (`close_last_buffer` was missing from `:settings`).
+- An out-of-range `font_size` or `line_height` is refused before it is stored.
+- A 977-input comparison against preview 22 showed every other accepted
+  configuration behaves the same.
+
+## Speed
+
+- Cheaper per-allocation render-trace check, cached theme lookups, O(1) layout
+  membership, indexed language-server document offsets instead of flattening
+  the document, and less duplicate work in the palette, dialogs, hover and
+  search.
+
+## Platform and toolchain
+
+- Built with Dyn preview 50. Files, PATH lookup, text algorithms, processes,
+  PTYs and terminal sessions now use Dyn's standard library instead of
+  per-platform copies in DNA.
+- Linux and macOS share one Unix file for common platform code; the platform
+  layer no longer carries SDL names.
+- Language-server requests and other numbered states are named enums.
 
 ## Compatibility
 
-Configuration, document and session formats are unchanged from preview 21.
+Configuration, document and session formats are unchanged from preview 22,
+apart from `[terminal]` sections now loading.
 
 ## Qualification
 
-Formatting, cross-target `dyn vet` (Linux, Windows, macOS), the complete Linux
-smoke suite, deterministic archive verification, clean Ubuntu 24.04, Debian 13
-and Fedora 40 package container runs, and native host-adapter checks across
-Linux, macOS (Cocoa), Windows x64 and Windows ARM64.
+Cross-target `dyn check` (Linux, Windows, macOS), formatting, the Linux test
+suite and the CI matrix (including native host-adapter checks on Linux, macOS,
+Windows x64 and Windows ARM64) pass on Dyn preview 50. The package is built in
+a clean Ubuntu 24.04 container.
 
 See `PRERELEASE.md` for the remaining limitations.
