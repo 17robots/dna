@@ -4,7 +4,7 @@ Experimental Linux x86-64 preview built with the published Dyn
 **0.1.0-preview.50** compiler, SDK and runtime. It moves DNA from Dyn
 preview 41 to preview 50, replaces DNA's private platform helpers with Dyn's
 standard library, merges the two settings systems into one options table, and
-fixes five bugs. The package targets glibc 2.39 (Ubuntu 24.04, Debian 13,
+fixes five bugs. The package still needs only glibc 2.38 (Ubuntu 24.04, Debian 13,
 Fedora 40 and current Arch).
 
 ## Fixes
