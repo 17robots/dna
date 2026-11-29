@@ -6,7 +6,7 @@ DNA pins one Dyn preview at a time and ports in batches; see
 [dyn-versions.md](dyn-versions.md).
 
 Current source uses **Dyn 0.1.0-preview.37**, pinned with verified platform
-checksums in `mise.toml`. Its installed SDK includes the required `std/ui/box`,
+checksums in `mise.toml`. Its installed SDK includes the required `heap/ui/box`,
 native window bridge sources, and runtime objects; a sibling checkout is optional.
 
 ```sh
@@ -96,7 +96,7 @@ the user can fix (no terminal for `--tui`, no display, no font) print a
 `dna:` message and exit with status 1 instead of panicking.
 
 `just build`, `just run`, and `just run-release` now use the native Linux GUI:
-Dyn `std/ui` windowing/rendering and native HarfBuzz/FreeType/FriBidi text.
+Dyn `heap/ui` windowing/rendering and native HarfBuzz/FreeType/FriBidi text.
 Wayland is selected when `WAYLAND_DISPLAY` is set; otherwise X11 is used.
 These binaries do not link SDL or SDL_ttf. Dyn preview.28 or newer is required. To explicitly select a backend, run
 `python3 scripts/build_native.py --backend wayland --release` (or `x11`).

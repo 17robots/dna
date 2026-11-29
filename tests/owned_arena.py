@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DYN = os.environ.get('DYN', 'dyn')
 SOURCE = r'''use owner "./owned_arena"
 use cstring "./cstring"
-use "std/mem"
+use "heap/mem"
 fn check(ok: bool) { if !ok { #panic("arena ownership contract") } }
 fn cstr_ok(storage: []u8, text: []const u8) bool {
   _ = cstring.bounded(storage, text) catch { return false }

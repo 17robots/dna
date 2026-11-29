@@ -2,7 +2,7 @@
 """Real font C ABI over std/font/system; no Fontconfig aliases/configuration.
 
 Creates supported TrueType fixtures under an isolated initial HOME. Collections
-and CFF faces are intentionally unsupported until std/font supports them.
+and CFF faces are intentionally unsupported until heap/font supports them.
 Run after scripts/deps.py rebuilds the native bridge.
 """
 import ctypes as c

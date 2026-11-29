@@ -23,13 +23,13 @@ def bytes_literal(value):
 
 source = (ROOT / 'src/language_server.dyn').read_text()
 helpers = source[source.index('// Preflight the complete encoding'):source.index('extern fn rpc_open')]
-fixture = '''use "std/encoding/json"
-use "std/mem"
-use "std/io"
+fixture = '''use "heap/encoding/json"
+use "heap/mem"
+use "heap/io"
 use "std/thread"
 use "std/sync"
-use "std/parse"
-use "std/math"
+use "core/parse"
+use "core/math"
 use buffer "./buffer"
 ''' + helpers + '''
 fn same(a: []const u8, b: []const u8) bool {

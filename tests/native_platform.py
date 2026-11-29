@@ -229,7 +229,7 @@ with tempfile.TemporaryDirectory(prefix='dna-native-platform-') as directory:
         declarations.append(types[match.start():end])
     # Every event constant the native GUI uses lives with these records.
     constants=re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M)
-    (stage/'types.dyn').write_text('use "std/mem"\n#link("dna_native")\n'+'\n'.join(constants)+'\n'+'\n'.join(declarations))
+    (stage/'types.dyn').write_text('use "heap/mem"\n#link("dna_native")\n'+'\n'.join(constants)+'\n'+'\n'.join(declarations))
     shutil.copyfile(ROOT/'src/platform/gui.dyn',stage/'platform.dyn')
     for module in ('host','owned_arena','cstring'):
         shutil.copytree(ROOT/'src'/module,stage/module)

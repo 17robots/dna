@@ -90,7 +90,7 @@ pub fn known(stamp:Stamp) bool { return stamp.mode != 0 }
 pub fn stamp_values(stamp:Stamp) [6]u64 { return [stamp.inode, stamp.size, 0, 0, 0, 0] }
 pub fn forget_stamp(file:*State) { _ = file }
 '''
-BASE = '''use "std/mem"
+BASE = '''use "heap/mem"
 use "./buffer"
 use "./files"
 use arena_owner "./owned_arena"

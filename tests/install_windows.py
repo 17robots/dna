@@ -15,7 +15,7 @@ from dyn_path import real_dyn
 from sdk_compat import environment as sdk_environment
 
 SOURCE = r'''#link("ucrt")
-use "std/io"
+use "heap/io"
 extern fn string_length "strlen"(text:*const u8) usize
 extern fn rec_alloc "calloc"(count:usize, size:usize) rawptr
 extern fn rec_free "free"(value:rawptr)

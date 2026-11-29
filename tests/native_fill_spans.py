@@ -11,8 +11,8 @@ ROOT=Path(__file__).resolve().parents[1];SOURCE=ROOT/'src/platform/gui.dyn';REFE
 from native_software_source import function
 from source_patch import patched
 
-HEADER=patched('''use "std/ui"
-use "std/ui/software"
+HEADER=patched('''use "heap/ui"
+use "heap/ui/software"
 struct PixelRect {x,y,width,height:i32}
 struct Rect {x,y,width,height:f32}
 struct NativeTexture {pixels:[]u8,width,height:i32}

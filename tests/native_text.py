@@ -12,8 +12,8 @@ import private_display  # hides the desktop display; see tests/private_display.p
 ROOT = Path(__file__).resolve().parents[1]
 DYN = str(Path(os.environ.get('DYN', ROOT.parent/'dyn/compiler/build/dyn-release')).resolve())
 SOURCE = r'''
-use io "std/io"
-use byte_ops "std/bytes"
+use io "heap/io"
+use byte_ops "core/bytes"
 pub struct Substring { flags:u32, offset:i32, length:i32, line:i32, cluster:i32, x:i32, y:i32, width:i32, height:i32 }
 fn check(ok:bool) { if !ok { #panic("native text contract") } }
 fn main() {

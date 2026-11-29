@@ -36,7 +36,7 @@ pub fn elapsed(start,end:Instant) i64 {
  return end.value-start.value
 }
 ''')
-    (stage / 'window/window.dyn').write_text('''use io "std/io"
+    (stage / 'window/window.dyn').write_text('''use io "heap/io"
 use "vendor/window/events"
 pub struct Window {}
 pub polls:usize=0
@@ -52,8 +52,8 @@ pub fn paste_status(window:*Window) !io.IoErr {
 pub fn clipboard(window:*Window) []const u8 {return "slow clipboard"}
 pub fn wait(window:*Window,milliseconds:i32) {}
 ''')
-    (stage / 'main.dyn').write_text('''use io "std/io"
-use "std/mem"
+    (stage / 'main.dyn').write_text('''use io "heap/io"
+use "heap/mem"
 use time "./clock"
 use window_api "./window"
 use "vendor/window/events"

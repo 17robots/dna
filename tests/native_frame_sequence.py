@@ -20,9 +20,9 @@ if not private_display.available():
 ROOT=Path(__file__).resolve().parents[1]
 FIXTURE=r'''use window_api "vendor/window/wayland"
 use "vendor/window/events"
-use "std/ui/software"
-use io "std/io"
-use "std/mem"
+use "heap/ui/software"
+use io "heap/io"
+use "heap/mem"
 use presenter "./presenter"
 #link("c")
 extern fn sequence_compare "memcmp"(first:*const u8,second:*const u8,length:usize)i32

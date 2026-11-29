@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory(prefix='dna-selection-') as directory:
     shutil.rmtree(stage/'platform/native_present')
     shutil.rmtree(stage/'platform/backend')
     with (stage/'platform/tui.dyn').open('a') as stream:stream.write('\npub fn selection_probe_active(){state.active=true}\n')
-    (stage/'main.dyn').write_text('use "std/mem"\n'+TUI)
+    (stage/'main.dyn').write_text('use "heap/mem"\n'+TUI)
     native=ROOT/'build/deps/install/lib'
     if not (native/'libdna_native.so').exists():raise SystemExit('Run just deps before TUI selection adapter oracle')
     run_fixture(stage,dict(os.environ,DYN_LIBRARY_PATH=str(native),LD_LIBRARY_PATH=str(native)))

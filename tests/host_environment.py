@@ -30,8 +30,8 @@ with tempfile.TemporaryDirectory(prefix='dna-host-environment-') as directory:
     (host / 'windows.dyn').write_text(adapter)
     process = stage / 'process'
     process.mkdir()
-    (process / 'process.dyn').write_text('''use "std/mem"
-use "std/io"
+    (process / 'process.dyn').write_text('''use "heap/mem"
+use "heap/io"
 extern fn invoked "probe_invoked"() i32
 pub fn environment(arena: *mem.Arena, name: []const u8) []u8!io.IoErr {
   _ = name
@@ -70,7 +70,7 @@ int probe_calls(void) { return calls; }
 ''')
     subprocess.run(['cc', '-c', str(stage / 'probe.c'), '-o', str(stage / 'probe.o')], check=True, timeout=30)
     source = ['''use host "./host"
-use "std/io"
+use "heap/io"
 extern fn set "probe_set"(mode: i32)
 extern fn calls "probe_calls"() i32
 fn rejected(name: []const u8, expected: io.IoErr) {
