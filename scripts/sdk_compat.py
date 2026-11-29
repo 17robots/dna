@@ -16,12 +16,8 @@ def environment(compiler, base=None):
               compiler.parent.parent / 'share/dyn']
     source = next((root for root in roots if (root/'std/dynlib/windows.dyn').is_file()), None)
     if source is None:
-        installed = compiler.parent.parent/'share/dyn'
-        if not (installed/'dynlib/windows.dyn').is_file():
-            raise SystemExit('Cannot locate pinned SDK for compatibility fixes')
-        source = installed
-    installed_layout = not (source/'std').is_dir()
-    standard = source if installed_layout else source/'std'
+        raise SystemExit('Cannot locate pinned SDK for compatibility fixes')
+    standard = source/'std'
     errno_files = ('thread/macos.dyn', 'process/macos.dyn', 'fs/watch/macos.dyn')
     darwin_sources = [(standard/name).read_text() for name in errno_files if (standard/name).is_file()]
     needs_darwin = sum('extern fn native_errno "__error"() *i32' in text for text in darwin_sources) > 1
@@ -40,13 +36,8 @@ def environment(compiler, base=None):
     with compiler_lock(destination.parent/'prepare.lock'):
         if not (destination/'.ready').is_file():
             destination.mkdir(parents=True, exist_ok=True)
-            if installed_layout:
-                shutil.copytree(standard, destination/'std', dirs_exist_ok=True,
-                                ignore=shutil.ignore_patterns('vendor'))
-                shutil.copytree(source/'vendor', destination/'vendor', dirs_exist_ok=True)
-            else:
-                shutil.copytree(source/'std', destination/'std', dirs_exist_ok=True)
-                shutil.copytree(source/'vendor', destination/'vendor', dirs_exist_ok=True)
+            for library in ('core', 'heap', 'std', 'vendor'):
+                shutil.copytree(source/library, destination/library, dirs_exist_ok=True)
             # The pinned Darwin thread/process/watch modules independently import
             # __error. Route all three through one declaration, without calling a
             # loader after a failed syscall (which could overwrite errno).

@@ -31,7 +31,7 @@ def main():
         source_sdk = compiler.parent.parent
         if (source_sdk / 'std').is_dir():
             sdk = source_sdk
-        elif not (source_sdk / 'share/dyn/mem').is_dir():
+        elif not (source_sdk / 'share/dyn/std').is_dir():
             parser.error('cannot locate the selected compiler SDK; set DYN_SDK explicitly')
     preview = ROOT / 'build/sdk-preview'
     preview.mkdir(parents=True, exist_ok=True)

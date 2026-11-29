@@ -12,13 +12,13 @@ end=source.index('\nfn release_config_font(',start)
 with tempfile.TemporaryDirectory(prefix='dna-font-startup-') as directory:
     root=Path(directory)
     for module in ('buffer','ttf'):(root/module).mkdir()
-    (root/'buffer/buffer.dyn').write_text('use "std/bytes"\npub fn equal(a,b:[]const u8)bool{return bytes.equal(a,b)}\n')
+    (root/'buffer/buffer.dyn').write_text('use "core/bytes"\npub fn equal(a,b:[]const u8)bool{return bytes.equal(a,b)}\n')
     (root/'ttf/ttf.dyn').write_text('''pub opens:usize
 pub fn open(path:*const u8,points:f32)rawptr {opens+=1
  return #cast(rawptr,2)}
 ''')
-    (root/'main.dyn').write_text('''use "std/c"
-use "std/mem"
+    (root/'main.dyn').write_text('''use "heap/c"
+use "heap/mem"
 use buffer "./buffer"
 use ttf "./ttf"
 struct Fonts {original_font_path:[4096]u8,original_font_length:usize}

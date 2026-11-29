@@ -31,7 +31,7 @@ pub fn set_font(text,font:rawptr)bool{return true}
 pub fn draw(text:rawptr,x,y:f32)bool{return true}
 pub fn substring(text:rawptr,offset:i32,out:*Substring)bool{return true}
 ''')
-main='''use "std/mem"
+main='''use "heap/mem"
 use arena_owner "./owned_arena"
 use buffer "./buffer"
 use ttf "./ttf"

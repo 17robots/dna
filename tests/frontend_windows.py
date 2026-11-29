@@ -19,7 +19,7 @@ from dyn_path import real_dyn
 from sdk_compat import environment
 
 FIXTURE = r'''
-use "std/c"
+use "heap/c"
 use host "./host"
 use server_discovery "./servers"
 use frontend_test_fs "std/fs"

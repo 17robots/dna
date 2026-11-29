@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from dyn_path import real_dyn
 from sdk_compat import environment as sdk_environment
 
-FIXTURE = r'''use "std/io"
+FIXTURE = r'''use "heap/io"
 pub fn test_system(command:*const u8) i32 { return system(command) }
 pub fn test_directory(output:*u8,capacity:usize) usize { return installer_directory(#slice(output, capacity)) }
 pub fn test_absolute(path:*const u8) i32 {

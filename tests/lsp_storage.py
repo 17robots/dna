@@ -18,7 +18,7 @@ def function(source,name):
         elif source[end]=='}':depth-=1
         end+=1
     return source[start:end]
-HEADER='''use "std/mem"
+HEADER='''use "heap/mem"
 use arena_owner "./owner"
 use buffer "./buffer"
 use host "./host"

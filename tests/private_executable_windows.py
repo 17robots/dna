@@ -15,7 +15,7 @@ from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 from sdk_compat import environment as sdk_environment
 
-SOURCE = r'''use io "std/io"
+SOURCE = r'''use io "heap/io"
 use fs "std/fs"
 use loader "std/dynlib"
 fn write_payload(executable:bool, path:[]const u8) {

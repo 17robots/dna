@@ -10,14 +10,13 @@ def require_ui_sdk(compiler, environment=None):
     roots = []
     if environment.get('DYN_SDK'):
         roots.append(Path(environment['DYN_SDK']).resolve())
-    roots.extend((compiler.parent.parent / 'compiler', compiler.parent.parent))
-    candidates = [root / 'std/ui/box' for root in roots]
-    candidates.append(compiler.parent.parent / 'share/dyn/ui/box')
-    if any(candidate.is_dir() for candidate in candidates):
+    roots.extend((compiler.parent.parent / 'compiler', compiler.parent.parent,
+                  compiler.parent.parent / 'share/dyn'))
+    if any((root / 'heap/ui/box').is_dir() for root in roots):
         return
     raise SystemExit(
-        'Current DNA UI requires Dyn preview.28 or newer containing std/ui/box. '
-        'The published preview.27 SDK does not contain it.\n'
+        'Current DNA UI requires Dyn preview.49 or newer containing heap/ui/box. '
+        'Earlier SDKs keep the UI modules under std/.\n'
         'Select the pinned SDK with: mise install && mise exec -- just run\n'
         'For a source SDK, select the matching development compiler and SDK:\n'
         'DYN="$PWD/../dyn/compiler/build/dyn-release" '
