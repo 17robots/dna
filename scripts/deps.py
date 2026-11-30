@@ -51,14 +51,12 @@ def native_archive(archive, support_object):
         work = Path(directory)
         private_object = work / Path(support_object).name
         shutil.copyfile(support_object, private_object)
-        defined = subprocess.check_output(
-            ['nm', '--defined-only', '-g', '--format=posix', str(private_object)], text=True)
-        symbols = sorted({line.split()[0] for line in defined.splitlines()
-                          if line.split() and line.split()[0].startswith('dyn_m')})
-        if symbols:
-            localize = work / 'localize.txt'
-            localize.write_text('\n'.join(symbols) + '\n')
-            run(['objcopy', '--localize-symbols=' + str(localize), private_object])
+        # Dyn names a module's functions by import path (heap.io.println,
+        # heap.container.array.push.([]const u8)); only the entry module's
+        # pub functions, export fns and the runtime's dyn_ symbols have no
+        # dot. A generic instance's name can hold spaces, which a symbol file
+        # cannot, so match by wildcard.
+        run(['objcopy', '--wildcard', '--localize-symbol=*.*', private_object])
         product = work / archive.name
         run(['ar', 'rcs', product, private_object])
         product.replace(archive)

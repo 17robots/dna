@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise native archive initialization without a shared-library constructor."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import shutil
@@ -16,8 +17,10 @@ environment = dict(os.environ,
 for archive_name in ('libdna_native.a', 'libdna_native_tui.a'):
     archive = ROOT/'build/deps/install/lib'/archive_name
     symbols = subprocess.check_output(['nm','--defined-only','-g','--format=posix',str(archive)],text=True)
-    exports = {line.split()[0] for line in symbols.splitlines() if line.split()}
-    assert not any(symbol.startswith('dyn_m') for symbol in exports), (archive_name,'generated SDK symbol escaped')
+    # A name may hold spaces (generic instances); the type, value and size follow it.
+    exports = {re.sub(r' [A-Za-z] [0-9a-fA-F]+( [0-9a-fA-F]+)?$', '', line) for line in symbols.splitlines() if line.split()}
+    # SDK and module functions are named by import path, so they hold a dot.
+    assert not any('.' in symbol for symbol in exports if not symbol.endswith(':')), (archive_name,'generated SDK symbol escaped')
     for symbol in ('dna_mutex_create','dna_condition_wait','dna_thread_create','dna_terminal_open'):
         assert symbol in exports, (archive_name,symbol)
 with tempfile.TemporaryDirectory(prefix='dna-static-sdk-') as directory:
