@@ -1,5 +1,6 @@
 #target(kernel: linux)
 use "std/os/linux/sys"
+use "core/sync/atomic"
 // Read-only file mappings for large documents, guarded against truncation.
 //
 // A mapped file that shrinks underneath the editor would raise SIGBUS on the
@@ -11,7 +12,7 @@ struct MapSignalAction { handler: fn(i32, rawptr, rawptr), mask: [16]u64, flags:
 extern fn map_sigaction "sigaction"(number: i32, action: *const MapSignalAction, old: rawptr) i32
 extern fn map_signal "signal"(number: i32, handler: rawptr) rawptr
 extern fn map_raise "raise"(number: i32) i32
-struct MapRange { base, length: sync.AtomicU64 }
+struct MapRange { base, length: atomic.AtomicU64 }
 const MapSlots: usize = 256
 const MapPage: u64 = 4096
 
@@ -21,8 +22,8 @@ fn map_bus(number: i32, information: rawptr, context: rawptr) {
   // siginfo_t.si_addr sits at offset 16 on Linux x86_64 and aarch64.
   address := #cast(*u64, #cast(usize, information) + 16).*
   for index in 0..MapSlots {
-    base := sync.load_u64(&map_ranges[index].base)
-    length := sync.load_u64(&map_ranges[index].length)
+    base := atomic.load_u64(&map_ranges[index].base, atomic.SeqCst)
+    length := atomic.load_u64(&map_ranges[index].length, atomic.SeqCst)
     if length == 0 || address < base || address >= base + length { continue }
     page := address & ~(MapPage - 1)
     end := (base + length + MapPage - 1) & ~(MapPage - 1)
@@ -51,12 +52,12 @@ pub fn dna_map_file(fd: isize, length: u64) *u8 {
   if length == 0 { return nil }
   map_guard_install()
   for index in 0..MapSlots {
-    if sync.load_u64(&map_ranges[index].length) != 0 { continue }
+    if atomic.load_u64(&map_ranges[index].length, atomic.SeqCst) != 0 { continue }
     // PROT_READ, MAP_PRIVATE.
     result := sys.syscall6(sys.Mmap, 0, length, 1, 2, fd, 0)
     if result < 0 { return nil }
-    sync.store_u64(&map_ranges[index].base, #cast(u64, result))
-    sync.store_u64(&map_ranges[index].length, length)
+    atomic.store_u64(&map_ranges[index].base, #cast(u64, result), atomic.SeqCst)
+    atomic.store_u64(&map_ranges[index].length, length, atomic.SeqCst)
     return #cast(*u8, result)
   }
   return nil
@@ -65,8 +66,8 @@ pub fn dna_map_file(fd: isize, length: u64) *u8 {
 pub fn dna_unmap_file(bytes: *u8, length: u64) {
   base := #cast(u64, #cast(usize, bytes))
   for index in 0..MapSlots {
-    if sync.load_u64(&map_ranges[index].base) == base && sync.load_u64(&map_ranges[index].length) == length {
-      sync.store_u64(&map_ranges[index].length, 0)
+    if atomic.load_u64(&map_ranges[index].base, atomic.SeqCst) == base && atomic.load_u64(&map_ranges[index].length, atomic.SeqCst) == length {
+      atomic.store_u64(&map_ranges[index].length, 0, atomic.SeqCst)
       break
     }
   }

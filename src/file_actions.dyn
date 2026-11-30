@@ -1,5 +1,6 @@
 use "std/thread"
 use "std/sync"
+use "core/sync/atomic"
 fn directory_refresh(app: *App) {
   if app.explorer.document != nil && buffer.dirty_cached(app.explorer.document) {
     notice(app, "Explorer has staged edits. Use :write to preview or discard explorer edits first.")
@@ -20,7 +21,7 @@ fn directory_refresh(app: *App) {
   app.directory_state.count = 0
   app.directory_state.selected = 0
   for app.directory_state.count < 256 {
-    entry := fs.directory_next(&opened) catch {
+    entry := fs.next_entry(&opened) catch {
       notice(app, "Directory read failed.")
       break
     }
@@ -43,7 +44,7 @@ fn directory_refresh(app: *App) {
   }
   explorer_load(app)
 }
-fn joined(app: *const App, leaf: str, output: []u8) str {
+fn joined(app: *const App, leaf: []const u8, output: []u8) []const u8 {
   count: usize = 0
   add_text(output, &count, app.directory_state.path[..app.directory_state.length])
   separator: usize = 0
@@ -55,7 +56,7 @@ fn joined(app: *const App, leaf: str, output: []u8) str {
   if count != app.directory_state.length + separator + leaf.len { return output[..0] }
   return output[..count]
 }
-fn open_file(app: *App, path: str) {
+fn open_file(app: *App, path: []const u8) {
   normalized: [4096]u8
   resolved := files.resolve(path, normalized[..])
   if resolved.len == 0 {
@@ -99,7 +100,7 @@ fn open_file(app: *App, path: str) {
   }
   plugin_event(app, "buffer-opened")
 }
-fn save_file(app: *App, path: str) {
+fn save_file(app: *App, path: []const u8) {
   if app.formatting.process != nil {
     save_cancel(app)
     notice(app, "A formatter is already running. Wait or use :format-cancel.")
@@ -116,7 +117,7 @@ fn save_file(app: *App, path: str) {
   }
   save_file_ready(app, path)
 }
-fn save_file_ready(app: *App, path: str) {
+fn save_file_ready(app: *App, path: []const u8) {
   if app.documents.slots[app.documents.active].terminal.handle != nil {
     save_cancel(app)
     notice(app, "Terminal buffers cannot be saved as files; copy their output instead.")
@@ -149,15 +150,15 @@ struct SaveTask {
   arena: *mem.Arena,
   job: files.SaveJob,
   identity: u64,
-  done: sync.AtomicU32,
+  done: atomic.AtomicU32,
   worker: *thread.Thread,
 }
 fn save_task_run(task: *SaveTask) isize {
   files.save_write(&task.job)
-  sync.store_u32(&task.done, 1)
+  atomic.store_u32(&task.done, 1, atomic.SeqCst)
   return 0
 }
-fn save_background(app: *App, path: str) {
+fn save_background(app: *App, path: []const u8) {
   if app.documents.save_task != nil {
     save_cancel(app)
     notice(app, "A save is already writing; wait for it to finish.")
@@ -177,7 +178,7 @@ fn save_background(app: *App, path: str) {
   if task.worker == nil {
     // No worker: write here instead.
     files.save_write(&task.job)
-    sync.store_u32(&task.done, 1)
+    atomic.store_u32(&task.done, 1, atomic.SeqCst)
   }
   app.documents.save_task = task
   notice(app, "Saving...")
@@ -186,14 +187,14 @@ fn save_background(app: *App, path: str) {
 // view changed.
 fn save_tick(app: *App) bool {
   task := app.documents.save_task
-  if task == nil || sync.load_u32(&task.done) == 0 { return false }
+  if task == nil || atomic.load_u32(&task.done, atomic.SeqCst) == 0 { return false }
   save_join(app)
   return true
 }
 fn save_join(app: *App) {
   task := app.documents.save_task
   if task.worker != nil {
-    _ = thread.join(task.worker) catch {
+    thread.join(task.worker) catch {
       #panic("cannot join save worker")
     }
   }
@@ -263,7 +264,7 @@ fn save_completed(app: *App, index: usize) {
     }
   }
 }
-fn valid_leaf(name: str) bool {
+fn valid_leaf(name: []const u8) bool {
   if name.len == 0 || name.len >= 512 || buffer.equal(name, ".") || buffer.equal(name, "..") {
     return false
   }
@@ -272,7 +273,7 @@ fn valid_leaf(name: str) bool {
   }
   return utf8.valid(name)
 }
-fn trash_leaf(app: *const App, name: str, output: []u8) usize {
+fn trash_leaf(app: *const App, name: []const u8, output: []u8) usize {
   for suffix in 0..1000 {
     leaf: [1024]u8
     used: usize = 0

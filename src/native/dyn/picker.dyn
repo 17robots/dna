@@ -1,3 +1,4 @@
+use "core/sync/atomic"
 // Traversal belongs to one worker. Each generation publishes growing immutable
 // prefixes so a cold picker need not wait for the entire tree. Callers reject
 // stale roots by generation; the worker only appends until the final snapshot.
@@ -7,8 +8,8 @@
 const PickerVisitLimit: usize = 262144
 struct NativePicker {
   thread, lock, wake: rawptr,
-  stop: sync.AtomicU32,
-  generation: sync.AtomicU64,
+  stop: atomic.AtomicU32,
+  generation: atomic.AtomicU64,
   root: [4096]u8,
   published: u64,
   count, visited: usize,
@@ -24,7 +25,7 @@ struct PickerScan {
   flags: u32,
 }
 fn picker_cancelled(scan: *PickerScan) bool {
-  return sync.load_u32(&scan.owner.stop) != 0 || sync.load_u64(&scan.owner.generation) != scan.generation
+  return atomic.load_u32(&scan.owner.stop, atomic.SeqCst) != 0 || atomic.load_u64(&scan.owner.generation, atomic.SeqCst) != scan.generation
 }
 fn picker_capacity(current: usize, need: usize) usize {
   capacity := current
@@ -134,9 +135,9 @@ fn picker_directory(scan: *PickerScan, queue: *PickerQueue, path: *const u8, rel
       continue
     }
     if (info.mode & 61440) == 16384 {
-      skip_build: str = "build\0"
-      skip_target: str = "target\0"
-      skip_modules: str = "node_modules\0"
+      skip_build: []const u8 = "build\0"
+      skip_target: []const u8 = "target\0"
+      skip_modules: []const u8 = "node_modules\0"
       if search_compare(name, &skip_build[0]) == 0 || search_compare(name, &skip_target[0]) == 0 || search_compare(name, &skip_modules[0]) == 0 {
         continue
       }
@@ -209,14 +210,14 @@ fn picker_worker(pointer: rawptr) i32 {
   completed: u64 = 0
   for {
     dna_mutex_lock(worker.lock)
-    for sync.load_u32(&worker.stop) == 0 && completed == sync.load_u64(&worker.generation) {
+    for atomic.load_u32(&worker.stop, atomic.SeqCst) == 0 && completed == atomic.load_u64(&worker.generation, atomic.SeqCst) {
       dna_condition_wait(worker.wake, worker.lock)
     }
-    if sync.load_u32(&worker.stop) != 0 {
+    if atomic.load_u32(&worker.stop, atomic.SeqCst) != 0 {
       dna_mutex_unlock(worker.lock)
       break
     }
-    completed = sync.load_u64(&worker.generation)
+    completed = atomic.load_u64(&worker.generation, atomic.SeqCst)
     root := worker.root
     dna_directory_watch_clear(worker.watch)
     _ = dna_directory_watch_poll(worker.watch)
@@ -257,7 +258,7 @@ pub fn dna_picker_submit(worker: *NativePicker, root: *const u8) u64 {
   if worker == nil { return 0 }
   dna_mutex_lock(worker.lock)
   search_copy_text(worker.root[..], root)
-  request_generation := sync.fetch_add_u64(&worker.generation, 1) + 1
+  request_generation := atomic.fetch_add_u64(&worker.generation, 1, atomic.SeqCst) + 1
   dna_condition_signal(worker.wake)
   dna_mutex_unlock(worker.lock)
   return request_generation
@@ -267,7 +268,7 @@ pub fn dna_picker_poll(worker: *NativePicker, request_generation: u64, count: *u
   if worker == nil { return -1 }
   dna_mutex_lock(worker.lock)
   defer dna_mutex_unlock(worker.lock)
-  if sync.load_u64(&worker.generation) != request_generation { return -1 }
+  if atomic.load_u64(&worker.generation, atomic.SeqCst) != request_generation { return -1 }
   if worker.published != request_generation { return 0 }
   count.* = worker.count
   visited.* = worker.visited
@@ -279,7 +280,7 @@ pub fn dna_picker_row(worker: *NativePicker, request_generation: u64, index: usi
   if worker == nil { return 0 }
   dna_mutex_lock(worker.lock)
   defer dna_mutex_unlock(worker.lock)
-  if sync.load_u64(&worker.generation) != request_generation || worker.published != request_generation || index >= worker.count {
+  if atomic.load_u64(&worker.generation, atomic.SeqCst) != request_generation || worker.published != request_generation || index >= worker.count {
     return 0
   }
   row := &worker.names[worker.offsets[index]]
@@ -297,7 +298,7 @@ pub fn dna_picker_changed(worker: *NativePicker) i32 {
 pub fn dna_picker_close(worker: *NativePicker) {
   if worker == nil { return }
   dna_mutex_lock(worker.lock)
-  sync.store_u32(&worker.stop, 1)
+  atomic.store_u32(&worker.stop, 1, atomic.SeqCst)
   dna_condition_signal(worker.wake)
   dna_mutex_unlock(worker.lock)
   dna_thread_join(worker.thread, nil)
