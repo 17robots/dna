@@ -52,7 +52,7 @@ PROBE = r'''fn startup_probe(app:*App, typography:*Typography, renderer:rawptr, 
     add_text(output[..],&at," ")
     add_number(output[..],&at,#cast(usize,cpu_elapsed))
     add_text(output[..],&at,"\n")
-    _=#syscall(1,1,&output[0],at)
+    io.write(io.stdout(),output[..at]) catch {}
    }
   }
  }
@@ -124,7 +124,7 @@ fn frame_probe_components(begin,paint,composite:u64) {
  add_text(output[..],&at," ")
  add_number(output[..],&at,#cast(usize,composite/1000))
  add_text(output[..],&at,"\n")
- _=#syscall(1,1,&output[0],at)
+ io.write(io.stdout(),output[..at]) catch {}
 }
 ''')
         with (work/'build.log').open('w') as log:

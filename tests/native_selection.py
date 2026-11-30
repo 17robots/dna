@@ -59,7 +59,7 @@ fn main(){
  defer quit()
  path: [4096]u8
  name:="FONT_PATH"
- _=mem.copy(path[..name.len],name)
+ _=slice.copy(path[..name.len],name)
  font:=ttf_open(&path[0],32.0)
  check(font!=nil)
  defer ttf_close(font)
@@ -223,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix='dna-selection-') as directory:
                     lines+=[f'check(received.regions[{i}].x=={left} && received.regions[{i}].width=={right-left} && received.regions[{i}].offset=={low} && received.regions[{i}].length=={high-low} && received.regions[{i}].line==0 && received.regions[{i}].y==0 && received.regions[{i}].height>0)']
                 lines+=['}']
         lines+=['ttf_destroy(handle)','}'];cases.append('\n'.join(lines))
-    source=SUBSTRING+patched(patched(NATIVE, 'FONT_PATH', str(font)), 'CASES', '\n'.join(cases))
+    source='use "core/slice"\n'+SUBSTRING+patched(patched(NATIVE, 'FONT_PATH', str(font)), 'CASES', '\n'.join(cases))
     counter=[0]
     def number(match):counter[0]+=1;return 'check_'+str(counter[0])+'('
     source=re.sub(r'\bcheck\(',number,source)

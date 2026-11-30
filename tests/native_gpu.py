@@ -21,6 +21,7 @@ BACKEND=os.environ.get('DNA_NATIVE_BACKEND','wayland')
 DYN=os.environ['DYN']
 SOURCE=r'''
 use "heap/mem"
+use "core/slice"
 use "heap/c"
 #link("c")
 extern fn report "dprintf"(fd:i32,format:*const u8,x,y,a,b:i32)i32
@@ -137,7 +138,7 @@ fn snapshot(destination:[]u8) {
  width:=native_gui.surface.width
  height:=native_gui.surface.height
  if !native_gui.direct {
-  _=mem.copy(destination,native_gui.surface.pixels)
+  _=slice.copy(destination,native_gui.surface.pixels)
   return
  }
  check(native_present.gpu_flush(&native_gui.gpu),"flush")

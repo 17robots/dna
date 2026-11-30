@@ -1,4 +1,5 @@
 use "heap/io"
+use "core/sync/atomic"
 // One worker owns traversal/regex state
 // Generation changes cancel stale work.
 #link("pcre2-8")
@@ -6,8 +7,8 @@ use "heap/io"
 struct SearchRow { path: [4096]u8, text: [256]u8, start, end, line, column: usize }
 struct SearchWorker {
   thread, lock, wake: rawptr,
-  generation: sync.AtomicU64,
-  stop: sync.AtomicU32,
+  generation: atomic.AtomicU64,
+  stop: atomic.AtomicU32,
   root, query: [4096]u8,
   rows: [1024]SearchRow,
   count: usize,
@@ -56,7 +57,7 @@ fn search_cancelled(scan: *SearchScan) bool {
     scan.partial = true
     return true
   }
-  return sync.load_u32(&scan.owner.stop) != 0 || sync.load_u64(&scan.owner.generation) != scan.generation
+  return atomic.load_u32(&scan.owner.stop, atomic.SeqCst) != 0 || atomic.load_u64(&scan.owner.generation, atomic.SeqCst) != scan.generation
 }
 fn search_callout(block: rawptr, data: rawptr) i32 {
   if search_cancelled(#cast(*SearchScan, data)) { return -37 }
@@ -74,7 +75,7 @@ fn search_copy_text(output: []u8, input: *const u8) {
 // flags, anchors and all other patterns retain the existing PCRE2 path.
 fn search_plain_literal(query: *const u8, length: usize) bool {
   if length == 0 { return false }
-  syntax: str = "\\.^$|?*+()[]{}"
+  syntax: []const u8 = "\\.^$|?*+()[]{}"
   for i in 0..length {
     byte := #slice(query, length)[i]
     if byte < 32 || byte > 126 { return false }
@@ -208,7 +209,7 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     }
     dna_mutex_lock(scan.owner.lock)
     full := scan.owner.count == 1024
-    if sync.load_u64(&scan.owner.generation) == scan.generation && !full {
+    if atomic.load_u64(&scan.owner.generation, atomic.SeqCst) == scan.generation && !full {
       scan.owner.rows[scan.owner.count] = row
       scan.owner.count += 1
     }
@@ -263,9 +264,9 @@ fn search_valid_name(name: *const u8) bool {
   return true
 }
 fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
-  skip_build: str = "build\0"
-  skip_target: str = "target\0"
-  skip_modules: str = "node_modules\0"
+  skip_build: []const u8 = "build\0"
+  skip_target: []const u8 = "target\0"
+  skip_modules: []const u8 = "node_modules\0"
   directory := install_fdopendir(fd)
   if directory == nil {
     _ = rec_close(fd)
@@ -339,16 +340,16 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
 fn search_worker(opaque: rawptr) i32 {
   search := #cast(*SearchWorker, opaque)
   completed: u64 = 0
-  for sync.load_u32(&search.stop) == 0 {
+  for atomic.load_u32(&search.stop, atomic.SeqCst) == 0 {
     dna_mutex_lock(search.lock)
-    for sync.load_u32(&search.stop) == 0 && completed == sync.load_u64(&search.generation) {
+    for atomic.load_u32(&search.stop, atomic.SeqCst) == 0 && completed == atomic.load_u64(&search.generation, atomic.SeqCst) {
       dna_condition_wait(search.wake, search.lock)
     }
-    if sync.load_u32(&search.stop) != 0 {
+    if atomic.load_u32(&search.stop, atomic.SeqCst) != 0 {
       dna_mutex_unlock(search.lock)
       break
     }
-    completed = sync.load_u64(&search.generation)
+    completed = atomic.load_u64(&search.generation, atomic.SeqCst)
     root := search.root
     query := search.query
     dna_mutex_unlock(search.lock)
@@ -372,7 +373,7 @@ fn search_worker(opaque: rawptr) i32 {
         _ = search_depth_limit(scan.context, 128)
         _ = search_heap_limit(scan.context, 4096)
         _ = search_set_callout(scan.context, search_callout, #cast(rawptr, &scan))
-        empty: str = "\0"
+        empty: []const u8 = "\0"
         fd := rec_open(&root[0], 589824, 0)
         if fd >= 0 {
           search_walk(&scan, fd, &empty[0], 0)
@@ -390,7 +391,7 @@ fn search_worker(opaque: rawptr) i32 {
     search_data_free(scan.data)
     search_code_free(scan.code)
     dna_mutex_lock(search.lock)
-    if completed == sync.load_u64(&search.generation) {
+    if completed == atomic.load_u64(&search.generation, atomic.SeqCst) {
       search.status = status
     }
     dna_mutex_unlock(search.lock)
@@ -430,7 +431,7 @@ pub fn dna_search_submit(search: *SearchWorker, root: *const u8, query: *const u
   search_copy_text(search.query[..], query)
   search.count = 0
   search.status = 1
-  _ = sync.fetch_add_u64(&search.generation, 1)
+  _ = atomic.fetch_add_u64(&search.generation, 1, atomic.SeqCst)
   dna_condition_signal(search.wake)
   dna_mutex_unlock(search.lock)
 }
@@ -459,7 +460,7 @@ pub fn dna_search_row(search: *SearchWorker, index: usize, row: *SearchRow) i32 
 pub fn dna_search_close(search: *SearchWorker) {
   if search == nil { return }
   dna_mutex_lock(search.lock)
-  sync.store_u32(&search.stop, 1)
+  atomic.store_u32(&search.stop, 1, atomic.SeqCst)
   dna_condition_signal(search.wake)
   dna_mutex_unlock(search.lock)
   dna_thread_join(search.thread, nil)

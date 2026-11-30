@@ -50,7 +50,7 @@ fn test_mutate_once() {
     probe_mutate(test_origin)
   }
 }
-fn test_clone(source: *fs.File, path: str, scratch: []u8) fs.File!io.IoErr {
+fn test_clone(source: *fs.File, path: []const u8, scratch: []u8) fs.File!io.IoErr {
   test_clones += 1
   test_origin = source.descriptor
   if probe_mode() == 1 { fail .Unsupported }

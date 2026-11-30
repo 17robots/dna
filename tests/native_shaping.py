@@ -29,7 +29,8 @@ PLATFORM=r'''pub fn native_color(renderer:rawptr,r,g,b,a:u8)bool{return renderer
 pub fn native_fill(renderer:rawptr,x,y,w,h:f32)bool{return renderer!=nil}
 pub fn native_text_cached_bitmap(renderer:rawptr,key:u64,pixels:*const u8,width,height:i32,x,y:f32,r,g,b,a:u8)bool{return renderer!=nil && pixels!=nil && width>0 && height>0}
 '''
-SOURCE=r'''pub struct Substring {flags:u32,offset:i32,length:i32,line:i32,cluster:i32,x:i32,y:i32,width:i32,height:i32}
+SOURCE=r'''use "core/slice"
+pub struct Substring {flags:u32,offset:i32,length:i32,line:i32,cluster:i32,x:i32,y:i32,width:i32,height:i32}
 fn check(ok:bool){if !ok{#panic("native shaping oracle")}}
 fn close_enough(a,b:f64)bool{return a-b<0.0001 && b-a<0.0001}
 fn main(){
@@ -37,7 +38,7 @@ fn main(){
  defer quit()
  name: [4096]u8
  path: []const u8="FONT_PATH"
- _=mem.copy(name[..path.len],path)
+ _=slice.copy(name[..path.len],path)
  font:=ttf_open(&name[0],16.0)
  check(font!=nil)
  defer ttf_close(font)

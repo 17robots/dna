@@ -18,6 +18,7 @@ SOURCE = r'''#link("ucrt")
 use parse "core/parse"
 use sync "std/sync"
 use "std/thread"
+use "core/sync/atomic"
 use "heap/mem"
 use "heap/io"
 extern fn string_length "strlen"(text:*const u8) usize
@@ -27,27 +28,27 @@ extern fn copy "memcpy"(output:*u8, input:*const u8, size:usize) rawptr
 tty_input:i32=0
 tty_output:i32=1
 tty_wake_descriptor:i32=-1
-tty_active:sync.AtomicU32
-tty_resize_pending:sync.AtomicU32
+tty_active:atomic.AtomicU32
+tty_resize_pending:atomic.AtomicU32
 fn tty_write_all(bytes:*const u8,length:usize) { _=rec_write(tty_output,bytes,length) }
 fn dna_watch(fd:i32,writing:i32) { _=fd
   _=writing }
 fn dna_unwatch(fd:i32) { _=fd }
 fn dna_tty_leave() { tty_leave_host()
-  sync.store_u32(&tty_active,0) }
+  atomic.store_u32(&tty_active,0, atomic.SeqCst) }
 fn tty_exit_handler() { dna_tty_leave() }
 fn dna_tty_enter() i32 { if !tty_enter_host() { return 0 }
-  sync.store_u32(&tty_active,1)
+  atomic.store_u32(&tty_active,1, atomic.SeqCst)
   return 1 }
 read_result:i32=100
-read_started:sync.AtomicU32
+read_started:atomic.AtomicU32
 fn read_worker(context:*u8)isize {
   _=context
   bytes:[64]u8
-  sync.store_u32(&read_started,1)
+  atomic.store_u32(&read_started,1, atomic.SeqCst)
   for {
     read_result=tty_read_host(&bytes[0],64,-1)
-    if read_result!=-2 || sync.exchange_u32(&tty_resize_pending,0)==0 { break }
+    if read_result!=-2 || atomic.exchange_u32(&tty_resize_pending,0, atomic.SeqCst)==0 { break }
   }
   return 0
 }
@@ -139,10 +140,10 @@ fn main() {
   before_input_page:=win_tty_api.input_page()
   before_output_page:=win_tty_api.output_page()
   if !tty_enter_host() { #panic("console enter") }
-  sync.store_u32(&tty_active,1)
+  atomic.store_u32(&tty_active,1, atomic.SeqCst)
   // Suspend runs %ComSpec% (here a shell that exits at once) and must come
   // back in the same raw console mode, checked just below.
-  if tty_suspend_host()!=1 || sync.load_u32(&tty_active)!=1 { #panic("Windows suspend round trip") }
+  if tty_suspend_host()!=1 || atomic.load_u32(&tty_active, atomic.SeqCst)!=1 { #panic("Windows suspend round trip") }
   mode:u32=0
   if win_tty_api.mode(input,&mode)==0 || (mode&7)!=0 || (mode&512)!=0 || (mode&24)!=24 || win_tty_api.input_page()!=65001 || win_tty_api.output_page()!=65001 { #panic("raw record console mode") }
   // The isolated console still has a real mouse/window. Suppress unsolicited
@@ -189,11 +190,11 @@ fn main() {
   if tty_read_host(&bytes[0],64,100)!=-2 { #panic("wake-only read") }
   record.kind=4
   _=write_input(input,&record,1,&written)
-  if tty_read_host(&bytes[0],64,100)!=-2 || sync.exchange_u32(&tty_resize_pending,0)!=1 { #panic("resize-only read") }
+  if tty_read_host(&bytes[0],64,100)!=-2 || atomic.exchange_u32(&tty_resize_pending,0, atomic.SeqCst)!=1 { #panic("resize-only read") }
   _=flush_input(input)
   owner:=mem.arena_alloc(8192)
   worker:=thread.spawn_with_size(owner,1048576,read_worker,nil) catch { #panic("pending reader thread") }
-  for sync.load_u32(&read_started)==0 { sleep(1) }
+  for atomic.load_u32(&read_started, atomic.SeqCst)==0 { sleep(1) }
   deadline:=win_tty_api.ticks()+1000
   for {
     win_io_sync.lock(&win_tty_lock)

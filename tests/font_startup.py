@@ -19,6 +19,7 @@ pub fn open(path:*const u8,points:f32)rawptr {opens+=1
 ''')
     (root/'main.dyn').write_text('''use "heap/c"
 use "heap/mem"
+use "core/slice"
 use buffer "./buffer"
 use ttf "./ttf"
 struct Fonts {original_font_path:[4096]u8,original_font_length:usize}
@@ -29,8 +30,8 @@ fn main(){
  app:=App{}
  path:[32]u8
  name:[]const u8="same.ttf"
- _=mem.copy(path[..name.len],name)
- _=mem.copy(app.fonts.original_font_path[..name.len],name)
+ _=slice.copy(path[..name.len],name)
+ _=slice.copy(app.fonts.original_font_path[..name.len],name)
  app.fonts.original_font_length=name.len
  typography:=Typography{original_font:#cast(rawptr,1),points:16.0,scale:2.0}
  if config_open_font(&app,&typography,&path[0],32.0,true)!=typography.original_font || ttf.opens!=0 {#panic("startup font opened twice")}

@@ -191,7 +191,7 @@ with tempfile.TemporaryDirectory(prefix='dna-worksets-') as temporary:
     (directory/'platform').mkdir(); (directory/'platform/platform.dyn').write_text(SYNTHETIC_PLATFORM)
     shutil.copytree(args.source_root/'owned_arena',directory/'owned_arena')
     (directory/'settings').mkdir(); (directory/'settings/settings.dyn').write_text('pub fn trim(value:[]const u8) []const u8 {return value}')
-    source = BASE + '\nuse "./platform"\nuse "./settings"\n'
+    source = BASE + '\nuse "./platform"\nuse "./settings"\nuse "std/os/linux/sys"\n'
     source += functions(args.source_root/'disk.dyn', ['disk_dirty_slot', 'disk_register', 'disk_process', 'disk_tick'])
     source += '\n' + functions(args.source_root/'syntax.dyn', ['syntax_track', 'syntax_untrack', 'slot_syntax_release', 'syntax_trim', 'syntax_slot_tick', 'syntax_copy', 'syntax_window_needed', 'syntax_window_tick', 'syntax_visible', 'syntax_tick', 'syntax_waiting', 'filetype_dirty_slot', 'configured_filetype_slot', 'configured_filetypes'])
     source += '\nconst SyntaxMargin: usize = 524288\nconst SyntaxWindowBit: u64 = 9223372036854775808\nconst SyntaxWindowLimit: usize = 8388608\n'
@@ -208,7 +208,7 @@ fn probe_number(value:usize) {
     if current==0 {break}
     at-=1
   }
-  _=#syscall(1,1,&bytes[at],32-at)
+  _=sys.syscall3(sys.Write,1,&bytes[at],32-at)
 }
 fn main() {
   owner:=arena_owner.create(8388608)

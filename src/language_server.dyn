@@ -5,9 +5,11 @@ use "std/thread"
 // Preflight the complete encoding and source ranges before touching caller
 // bytes. The second streaming pass writes directly, without an arena/mapping.
 use "core/unicode/utf8"
+use "core/slice"
+use "core/sync/atomic"
 
 struct LspJsonOutput { bytes: []u8, used: usize, writing: bool }
-fn lsp_json_overlap(out: []u8, source: str) bool {
+fn lsp_json_overlap(out: []u8, source: []const u8) bool {
   if out.len == 0 || source.len == 0 { return false }
   destination := #cast(usize, &out[0])
   input := #cast(usize, &source[0])
@@ -18,7 +20,7 @@ fn lsp_json_overlap(out: []u8, source: str) bool {
 // constants rather than the original source slice. Protect tree metadata too.
 fn lsp_json_sources(out: []u8, value: *const json.Value, depth: usize) bool {
   if value == nil || depth > 256 { return false }
-  if value.kind == json.Kind.Missing { return false }
+  if value.kind == .Missing { return false }
   if lsp_json_overlap(out, #slice((#cast(*const u8, value)), #sizeof(json.Value))) || lsp_json_overlap(out, value.text) || lsp_json_overlap(out, value.key) {
     return false
   }
@@ -30,13 +32,13 @@ fn lsp_json_sources(out: []u8, value: *const json.Value, depth: usize) bool {
   }
   return true
 }
-fn lsp_json_write(data: rawptr, source: str) usize!io.IoErr {
+fn lsp_json_write(data: rawptr, source: []const u8) usize!io.IoErr {
   output := #cast(*LspJsonOutput, data)
   if source.len > output.bytes.len - output.used || (!output.writing && lsp_json_overlap(output.bytes, source)) {
     fail .Capacity
   }
   if output.writing {
-    _ = mem.move(output.bytes[output.used..], source)
+    _ = slice.move(output.bytes[output.used..], source)
   }
   output.used += source.len
   return source.len
@@ -58,8 +60,8 @@ fn lsp_json_encode(out: []u8, value: *const json.Value) []u8 {
 // Bytes escaped as JSON string content: the escaped size, and the escaped
 // bytes written to out unless it is nil. Allocates nothing, so encoder
 // threads can run it.
-fn lsp_escape(out: *u8, bytes: str) usize {
-  hex: str = "0123456789abcdef"
+fn lsp_escape(out: *u8, bytes: []const u8) usize {
+  hex: []const u8 = "0123456789abcdef"
   used: usize = 0
   at: usize = 0
   count := bytes.len
@@ -79,8 +81,8 @@ fn lsp_escape(out: *u8, bytes: str) usize {
       quote := word ^ 0x2222222222222222
       slash := word ^ 0x5c5c5c5c5c5c5c5c
       // The subtractions borrow across bytes on purpose (SWAR); they wrap.
-      special := (math.wrapping_sub(word, 0x2020202020202020) & ~word) |
-        (math.wrapping_sub(quote, 0x0101010101010101) & ~quote) | (math.wrapping_sub(slash, 0x0101010101010101) & ~slash)
+      special := (#wrapping(word - 0x2020202020202020) & ~word) |
+        (#wrapping(quote - 0x0101010101010101) & ~quote) | (#wrapping(slash - 0x0101010101010101) & ~slash)
       if (special & 0x8080808080808080) != 0 { break }
       plain += 8
     }
@@ -135,7 +137,7 @@ fn lsp_escape(out: *u8, bytes: str) usize {
 // Documents at least this large are escaped by several threads.
 const LspParallelEscape: usize = 16777216
 const LspEscapeStack: usize = 65536
-struct LspEscapeJob { snapshot: *const buffer.TextSnapshot, low, high: usize, out: *u8, size: usize, done: *sync.AtomicU32 }
+struct LspEscapeJob { snapshot: *const buffer.TextSnapshot, low, high: usize, out: *u8, size: usize, done: *atomic.AtomicU32 }
 fn lsp_escape_job(job: *LspEscapeJob) isize {
   size: usize = 0
   at := job.low
@@ -153,7 +155,7 @@ fn lsp_escape_job(job: *LspEscapeJob) isize {
   }
   job.size = size
   if job.done != nil {
-    _ = sync.fetch_add_u32(job.done, 1)
+    _ = atomic.fetch_add_u32(job.done, 1, atomic.SeqCst)
   }
   return 0
 }
@@ -171,7 +173,7 @@ fn lsp_escape_run(jobs: []LspEscapeJob) {
   _ = lsp_escape_job(&jobs[0])
   for index in 1..jobs.len {
     if started[index] {
-      _ = thread.join(threads[index]) catch {
+      thread.join(threads[index]) catch {
         #panic("cannot join language-server encoder")
       }
     } else {
@@ -226,8 +228,8 @@ fn lsp_json_document(out: []u8, doc: *const buffer.Document, low: usize, high: u
   used += 1
   return out[..used]
 }
-fn lsp_json_string(out: []u8, source: str) []u8 {
-  value := json.Value{ kind: json.Kind.String, text: source }
+fn lsp_json_string(out: []u8, source: []const u8) []u8 {
+  value := json.Value{ kind: .String, text: source }
   return lsp_json_encode(out, &value)
 }
 
@@ -274,14 +276,14 @@ struct LspEncode {
   started: [16]bool,
   workers: usize,
   phase: u8,
-  done: sync.AtomicU32,
+  done: atomic.AtomicU32,
   // The reservation; used bytes precede the body.
   message: []u8,
   used: usize,
   opening: bool,
 }
 fn lsp_encode_launch(encode: *LspEncode) {
-  sync.store_u32(&encode.done, 0)
+  atomic.store_u32(&encode.done, 0, atomic.SeqCst)
   for index in 0..encode.workers {
     encode.threads[index] = thread.spawn_with_size(encode.arena, LspEscapeStack, lsp_escape_job, &encode.jobs[index]) catch nil
     encode.started[index] = encode.threads[index] != nil
@@ -293,7 +295,7 @@ fn lsp_encode_launch(encode: *LspEncode) {
 fn lsp_encode_join(encode: *LspEncode) {
   for index in 0..encode.workers {
     if encode.started[index] {
-      _ = thread.join(encode.threads[index]) catch {
+      thread.join(encode.threads[index]) catch {
         #panic("cannot join language-server encoder")
       }
       encode.started[index] = false
@@ -335,7 +337,7 @@ fn lsp_encode_start(server: *LanguageServer, message: []u8, used: usize, doc: *c
 fn lsp_encode_tick(app: *App, index: usize) bool {
   server := &app.lsp.servers[index]
   encode := server.encode
-  if encode == nil || sync.load_u32(&encode.done) < #cast(u32, encode.workers) { return true }
+  if encode == nil || atomic.load_u32(&encode.done, atomic.SeqCst) < #cast(u32, encode.workers) { return true }
   lsp_encode_join(encode)
   if encode.phase == 1 {
     total: usize = 0
@@ -435,8 +437,8 @@ struct LspResults {
 }
 struct LspEditFile {
   path: [4096]u8,
-  before: str,
-  after: str,
+  before: []const u8,
+  after: []const u8,
   length: usize,
   slot: usize,
   identity: u64,
@@ -510,11 +512,11 @@ struct Diagnostic {
 }
 struct Diagnostics { items: [128]Diagnostic, count: usize, revision: u64 }
 
-fn lsp_note(app: *App, text: str) {
+fn lsp_note(app: *App, text: []const u8) {
   app.lsp.log_length = copy_text(app.lsp.log[..], text)
 }
 // The recorded failure for a language, or an empty slice.
-fn lsp_failure_of(app: *const App, language: str) str {
+fn lsp_failure_of(app: *const App, language: []const u8) []const u8 {
   for index in 0..8 {
     failure := &app.lsp.failures[index]
     if failure.length > 0 && buffer.equal(failure.language[..failure.length], language) {
@@ -523,7 +525,7 @@ fn lsp_failure_of(app: *const App, language: str) str {
   }
   return ""
 }
-fn lsp_failure_clear(app: *App, language: str) {
+fn lsp_failure_clear(app: *App, language: []const u8) {
   for index in 0..8 {
     failure := &app.lsp.failures[index]
     if failure.length > 0 && buffer.equal(failure.language[..failure.length], language) {
@@ -531,7 +533,7 @@ fn lsp_failure_clear(app: *App, language: str) {
     }
   }
 }
-fn lsp_failure_record(app: *App, language: str, reason: str) {
+fn lsp_failure_record(app: *App, language: []const u8, reason: []const u8) {
   if language.len == 0 || language.len > 64 { return }
   lsp_failure_clear(app, language)
   chosen: usize = 0
@@ -544,9 +546,9 @@ fn lsp_failure_record(app: *App, language: str, reason: str) {
 }
 // One line explaining a server's stderr: the last line that mentions an
 // error, else the first nonblank line.
-fn lsp_failure_summary(log: str) str {
-  first: str = ""
-  chosen: str = ""
+fn lsp_failure_summary(log: []const u8) []const u8 {
+  first: []const u8 = ""
+  chosen: []const u8 = ""
   at: usize = 0
   for at < log.len {
     end := at
@@ -576,7 +578,7 @@ fn lsp_failure_summary(log: str) str {
   return first
 }
 // A server failed: remember why for its language and report it in one line.
-fn lsp_server_failure(app: *App, index: usize, reason: str) {
+fn lsp_server_failure(app: *App, index: usize, reason: []const u8) {
   server := &app.lsp.servers[index]
   lsp_failure_record(app, server.language[..server.length], reason)
   command := server.command[..c.string_length(&server.command[0], 4096)]
@@ -666,7 +668,7 @@ fn lsp_results_release(app: *App) {
       allocation_record(app, "lsp_results", app.lsp.results.tracked_capacity, app.lsp.results.tracked_born, true)
     }
   }
-  mem.clear(&app.lsp.results)
+  #init(&app.lsp.results)
 }
 fn lsp_edits_release(app: *App) {
   lsp_edit_reply(app, false)
@@ -674,7 +676,7 @@ fn lsp_edits_release(app: *App) {
     arena_owner.release(app.lsp.edits.arena)
     app.lsp.edits.arena = nil
   }
-  mem.clear(&app.lsp.edits)
+  #init(&app.lsp.edits)
 }
 // Grow before borrowing individual records. Shadow owners move with their
 // records; releasing the old metadata never releases those copied owners.
@@ -773,7 +775,7 @@ fn lsp_release(app: *App) {
   lsp_results_release(app)
   lsp_edits_release(app)
 }
-fn lsp_send(app: *App, index: usize, message: str) bool {
+fn lsp_send(app: *App, index: usize, message: []const u8) bool {
   if message.len == 0 || rpc_send(app.lsp.servers[index].process, &message[0], message.len) == 0 {
     lsp_note(app, "Language server queue full or disconnected. Use :lsp-restart.")
     lsp_stop(app, index)
@@ -781,7 +783,7 @@ fn lsp_send(app: *App, index: usize, message: str) bool {
   }
   return true
 }
-fn lsp_header(out: []u8, used: *usize, method: str, id: usize) {
+fn lsp_header(out: []u8, used: *usize, method: []const u8, id: usize) {
   add_text(out, used, "{\"jsonrpc\":\"2.0\",")
   if id > 0 {
     add_text(out, used, "\"id\":")
@@ -792,7 +794,7 @@ fn lsp_header(out: []u8, used: *usize, method: str, id: usize) {
   add_text(out, used, method)
   add_text(out, used, "\",\"params\":")
 }
-fn lsp_start(app: *App, language: str, command: str) {
+fn lsp_start(app: *App, language: []const u8, command: []const u8) {
   if language.len == 0 || language.len > 64 || command.len == 0 || command.len >= 4096 {
     notice(app, "Use :lsp-start <filetype> <server command>, e.g. :lsp-start dyn dyn lsp")
     return
@@ -814,7 +816,7 @@ fn lsp_start(app: *App, language: str, command: str) {
   lsp_stop(app, index)
   lsp_failure_clear(app, language)
   server := &app.lsp.servers[index]
-  mem.clear(server)
+  #init(server)
   server.length = copy_text(server.language[..], language)
   _ = copy_text(server.command[..], command)
   server.root_length = copy_text(server.root[..], app.workspace.project[..app.workspace.project_length])
@@ -852,7 +854,7 @@ fn lsp_for(app: *App) usize {
   }
   return 8
 }
-fn lsp_document_uri(scratch: *mem.Arena, out: []u8, used: *usize, path: str) {
+fn lsp_document_uri(scratch: *mem.Arena, out: []u8, used: *usize, path: []const u8) {
   mark := mem.arena_mark(scratch)
   defer mem.arena_rewind(scratch, mark)
   uri := mem.push_bytes(scratch, 12288)
@@ -1119,7 +1121,7 @@ fn lsp_position(out: []u8, used: *usize, position: lsp.Position) {
   add_number(out, used, position.character)
   add_text(out, used, "}")
 }
-fn lsp_request(app: *App, kind: LspRequest, argument: str) {
+fn lsp_request(app: *App, kind: LspRequest, argument: []const u8) {
   if kind != .Completion {
     app.lsp.results.active = false
   }
@@ -1152,7 +1154,7 @@ fn lsp_request(app: *App, kind: LspRequest, argument: str) {
   if !app.view.insert {
     position = buffer.head(doc)
   }
-  method: str = "textDocument/completion"
+  method: []const u8 = "textDocument/completion"
   case kind {
     .Hover => { method = "textDocument/hover" }
     .Definition => { method = "textDocument/definition" }
@@ -1334,7 +1336,7 @@ fn lsp_markup(out: []u8, used: *usize, value: *const json.Value) {
     }
   }
 }
-fn lsp_handle(app: *App, index: usize, source: str, arena: *mem.Arena) bool {
+fn lsp_handle(app: *App, index: usize, source: []const u8, arena: *mem.Arena) bool {
   root := json.parse(arena, source) catch {
     lsp_note(app, "Malformed JSON from language server; stopped.")
     lsp_stop(app, index)
@@ -1382,7 +1384,7 @@ fn lsp_handle(app: *App, index: usize, source: str, arena: *mem.Arena) bool {
       case method {
         "workspace/configuration" => {
           add_text(response[..], &used, ",\"result\":[")
-          count := json.array_length(json.object_get(params, "items"))
+          count := json.count(json.object_get(params, "items"))
           if count > 128 {
             count = 128
           }
@@ -1466,7 +1468,7 @@ fn lsp_handle(app: *App, index: usize, source: str, arena: *mem.Arena) bool {
   }
   slot := app.documents.slots[app.lsp.slot]
   continued := completion_request_compatible(app) && completion_response_matches(app, result)
-  stale: str = ""
+  stale: []const u8 = ""
   if slot.document == nil || slot.identity != app.lsp.identity {
     stale = "buffer replaced or closed"
   } else if app.documents.active != app.lsp.slot {
@@ -1698,14 +1700,14 @@ fn lsp_symbols_filter(app: *App) {
   }
   app.prompt_state.selected = 0
 }
-fn lsp_symbol_kind(kind: usize) str {
-  names: [26]str = ["file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter"]
+fn lsp_symbol_kind(kind: usize) []const u8 {
+  names: [26][]const u8 = ["file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter"]
   if kind < 1 || kind > 26 { return "symbol" }
   return names[kind - 1]
 }
 // A symbol's file and range: SymbolInformation and WorkspaceSymbol carry a
 // location; DocumentSymbol belongs to the requesting document.
-fn lsp_symbol_location(app: *App, item: *const json.Value, path: []u8, range: **const json.Value) str {
+fn lsp_symbol_location(app: *App, item: *const json.Value, path: []u8, range: **const json.Value) []const u8 {
   location := json.object_get(item, "location")
   if json.is_object(location) {
     range.* = json.object_get(location, "range")
@@ -1752,7 +1754,7 @@ fn lsp_symbol_label(app: *App, item: *const json.Value, output: []u8) usize {
 }
 // Typing in a symbol picker: filter locally, and ask the server again for
 // workspace symbols.
-fn lsp_symbol_query(app: *App, text: str, erase: bool) {
+fn lsp_symbol_query(app: *App, text: []const u8, erase: bool) {
   if erase {
     // Remove one UTF-8 character.
     for app.lsp.symbol_query_length > 0 {
@@ -1885,7 +1887,7 @@ fn lsp_config(app: *App) {
   }
 }
 // Commands that only send one request, by request kind.
-struct LspVerb { verb: str, kind: LspRequest }
+struct LspVerb { verb: []const u8, kind: LspRequest }
 // Not const: an enum field is not a compile-time constant.
 lsp_request_verbs: [9]LspVerb = [
   LspVerb{verb: "complete", kind: .Completion},
@@ -1898,7 +1900,7 @@ lsp_request_verbs: [9]LspVerb = [
   LspVerb{verb: "signature-help", kind: .SignatureHelp},
   LspVerb{verb: "lsp-format", kind: .Formatting},
 ]
-fn lsp_command(app: *App, verb: str, argument: str) bool {
+fn lsp_command(app: *App, verb: []const u8, argument: []const u8) bool {
   for index in 0..lsp_request_verbs.len {
     if buffer.equal(verb, lsp_request_verbs[index].verb) {
       lsp_request(app, lsp_request_verbs[index].kind, "")
@@ -2139,7 +2141,7 @@ fn lsp_auto_start(app: *App) {
   lsp_default_start(app, name)
 }
 
-fn lsp_failure(app: *App, text: str) {
+fn lsp_failure(app: *App, text: []const u8) {
   render_request(app, RenderLsp)
   app.lsp.failed = true
   lsp_note(app, text)

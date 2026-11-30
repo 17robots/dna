@@ -13,13 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 DYN = str(Path(os.environ.get('DYN', ROOT.parent/'dyn/compiler/build/dyn-release')).resolve())
 SOURCE = r'''
 use io "heap/io"
+use "core/slice"
 use byte_ops "core/bytes"
 pub struct Substring { flags:u32, offset:i32, length:i32, line:i32, cluster:i32, x:i32, y:i32, width:i32, height:i32 }
 fn check(ok:bool) { if !ok { #panic("native text contract") } }
 fn main() {
  path: [4096]u8
  name := "FONT_PATH"
- _ = mem.copy(path[..name.len],name)
+ _ = slice.copy(path[..name.len],name)
  font := ttf_open(&path[0],16.0)
  check(font!=nil)
  check(ttf_font_height(nil)==0)
@@ -262,7 +263,7 @@ fn native_build(arena:*mem.Arena,font:*NativeFont,text:[]const u8,wrap:i32)text_
         other.append('''if true {
  format_name:[4096]u8
  format_path:[]const u8="'''+str(path)+'''"
- _=mem.copy(format_name[..format_path.len],format_path)
+ _=slice.copy(format_name[..format_path.len],format_path)
  format_font:=ttf_open(&format_name[0],16.0)
  check(format_font!=nil && #cast(*NativeFont,format_font).freetype.face!=nil)
  sample:="abc"

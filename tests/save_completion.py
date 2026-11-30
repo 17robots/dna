@@ -115,7 +115,7 @@ pub fn save_abort(job:*SaveJob) {aborted+=1}
 pub fn release(arena:rawptr) {released+=1}
 ''',
     "thread": '''use io "heap/io"
-pub fn join(worker:rawptr) i32!io.IoErr {return 0}
+pub fn join(worker:rawptr) !io.IoErr {}
 ''',
 }
 with tempfile.TemporaryDirectory(prefix="dna-save-completion-") as temporary:

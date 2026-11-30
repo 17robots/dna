@@ -1,6 +1,7 @@
 use "std/thread"
 use "std/sync"
 use "core/slice"
+use "core/sync/atomic"
 
 // Searching a large document on a worker thread. The task searches a
 // snapshot of the text, so the document may change (or close) meanwhile; the
@@ -53,7 +54,7 @@ pub struct SearchTask {
   ranges: buffer.Selections,
   output: buffer.Selections,
   status: SearchStatus,
-  cancel, done: sync.AtomicU32,
+  cancel, done: atomic.AtomicU32,
   result: Match,
   worker: *thread.Thread,
   started: bool,
@@ -62,7 +63,7 @@ pub struct SearchTask {
 // first match at or after offset, else the first one; backwards finds the
 // last match starting before offset, else the last one. Returns nil when the
 // pattern does not compile or no thread starts; search synchronously then.
-pub fn task_start(text: str, document: *const buffer.Document, offset: usize, backwards: bool) *SearchTask {
+pub fn task_start(text: []const u8, document: *const buffer.Document, offset: usize, backwards: bool) *SearchTask {
   task := task_create(text, document)
   if task == nil { return nil }
   task.offset = offset
@@ -71,7 +72,7 @@ pub fn task_start(text: str, document: *const buffer.Document, offset: usize, ba
 }
 // Run a range mode (1 select, 2 split, 3 keep, 4 remove) over ranges on a
 // worker. Read task_status and task_output when done.
-pub fn task_start_ranges(text: str, document: *const buffer.Document, ranges: *const buffer.Selections, mode: u8) *SearchTask {
+pub fn task_start_ranges(text: []const u8, document: *const buffer.Document, ranges: *const buffer.Selections, mode: u8) *SearchTask {
   task := task_create(text, document)
   if task == nil { return nil }
   task.mode = mode
@@ -88,13 +89,13 @@ pub fn task_status(task: *const SearchTask) SearchStatus {
 pub fn task_output(task: *const SearchTask) *const buffer.Selections {
   return &task.output
 }
-fn task_create(text: str, document: *const buffer.Document) *SearchTask {
+fn task_create(text: []const u8, document: *const buffer.Document) *SearchTask {
   if text.len == 0 { return nil }
   if pattern_plain_literal(text) {
     arena := arena_owner.create(#sizeof(SearchTask) + LiteralTaskStack + 4096)
     task := &mem.push_array<SearchTask>(arena, 1)[0]
     task.arena = arena
-    _ = mem.copy(task.pattern.literal[..text.len], text)
+    _ = slice.copy(task.pattern.literal[..text.len], text)
     task.pattern.literal_len = text.len
     task.pattern.valid = true
     task.snapshot = buffer.snapshot_take(document)
@@ -142,13 +143,13 @@ fn task_launch(task: *SearchTask) *SearchTask {
 }
 pub fn task_wait(task: *SearchTask) {
   if task == nil || !task.started { return }
-  _ = thread.join(task.worker) catch {
+  thread.join(task.worker) catch {
     #panic("cannot join search worker")
   }
   task.started = false
 }
 pub fn task_done(task: *const SearchTask) bool {
-  return sync.load_u32(&task.done) != 0
+  return atomic.load_u32(&task.done, atomic.SeqCst) != 0
 }
 pub fn task_result(task: *const SearchTask) Match {
   return task.result
@@ -159,12 +160,12 @@ pub fn task_revision(task: *const SearchTask) u64 {
 // Cancel if still running, wait for the worker, and free everything.
 pub fn task_finish(task: *SearchTask) {
   if task == nil { return }
-  sync.store_u32(&task.cancel, 1)
+  atomic.store_u32(&task.cancel, 1, atomic.SeqCst)
   task_free(task)
 }
 fn task_free(task: *SearchTask) {
   if task.started {
-    _ = thread.join(task.worker) catch {
+    thread.join(task.worker) catch {
       #panic("cannot join search worker")
     }
     task.started = false
@@ -185,7 +186,7 @@ fn task_run(task: *SearchTask) isize {
   } else {
     task.status = task_ranges(task)
   }
-  sync.store_u32(&task.done, 1)
+  atomic.store_u32(&task.done, 1, atomic.SeqCst)
   return 0
 }
 fn task_search(task: *SearchTask) Match {
@@ -200,7 +201,7 @@ fn task_search(task: *SearchTask) Match {
   return task_last(task, task.offset, length + 1)
 }
 fn task_cancelled(task: *const SearchTask) bool {
-  return sync.load_u32(&task.cancel) != 0
+  return atomic.load_u32(&task.cancel, atomic.SeqCst) != 0
 }
 fn task_find_literal(task: *SearchTask, from: usize, limit: usize) Match {
   needle := task.pattern.literal[..task.pattern.literal_len]

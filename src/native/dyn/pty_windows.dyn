@@ -1,5 +1,6 @@
 #target(kernel: windows)
 use "heap/io"
+use "core/sync/atomic"
 
 // ConPTY owns its two blocking endpoints. The UI owns nonblocking CRT tokens.
 // A joined worker serializes resize and close while the UI drains output, so
@@ -8,7 +9,7 @@ struct WinPtyOwner {
   console, event, thread: rawptr,
   child: OwnedProcess,
   input, output: i32,
-  stop, done, size: win_proc_sync.AtomicU32,
+  stop, done, size: atomic.AtomicU32,
 }
 struct WinPtyAPI {
   create: fn(u32, rawptr, rawptr, u32, *rawptr) i32,
@@ -25,10 +26,10 @@ struct WinPtyAPI {
 }
 win_pty_api: WinPtyAPI
 win_pty_once: win_proc_sync.Once
-fn win_pty_symbol(library: rawptr, name: str) rawptr {
+fn win_pty_symbol(library: rawptr, name: []const u8) rawptr {
   return win_proc_loader.symbol(library, name) catch nil
 }
-fn win_pty_bundle_file(path: []u16, directory: usize, name: str) bool {
+fn win_pty_bundle_file(path: []u16, directory: usize, name: []const u8) bool {
   if directory + name.len >= path.len { return false }
   for index in 0..name.len {
     path[directory + index] = #cast(u16, name[index])
@@ -75,7 +76,7 @@ fn win_pty_configure() bool {
   win_pty_api.resize = #cast(fn(rawptr, u32) i32, win_pty_symbol(library, "ConptyResizePseudoConsole"))
   win_pty_api.close = #cast(fn(rawptr), win_pty_symbol(library, "ConptyClosePseudoConsole"))
   if win_pty_api.create == nil || win_pty_api.resize == nil || win_pty_api.close == nil {
-    win_proc_loader.close(&library) catch {}
+    win_proc_loader.close(&library)
     return false
   }
   win_pty_api.library = library
@@ -93,12 +94,12 @@ fn win_pty_worker(context: rawptr) i32 {
   owner := #cast(*WinPtyOwner, context)
   for {
     _ = win_proc_api.wait(owner.event, 4294967295)
-    if win_proc_sync.load_u32(&owner.stop) != 0 { break }
-    size := win_proc_sync.load_u32(&owner.size)
+    if atomic.load_u32(&owner.stop, atomic.SeqCst) != 0 { break }
+    size := atomic.load_u32(&owner.size, atomic.SeqCst)
     _ = win_pty_api.resize(owner.console, size)
   }
   win_pty_api.close(owner.console)
-  win_proc_sync.store_u32(&owner.done, 1)
+  atomic.store_u32(&owner.done, 1, atomic.SeqCst)
   return 0
 }
 fn win_pty_release(owner: *WinPtyOwner) {
@@ -109,10 +110,10 @@ fn win_pty_release(owner: *WinPtyOwner) {
     owner.input = -1
   }
   if owner.thread != nil {
-    win_proc_sync.store_u32(&owner.stop, 1)
+    atomic.store_u32(&owner.stop, 1, atomic.SeqCst)
     _ = win_pty_api.signal(owner.event)
     bytes: [8192]u8
-    for win_proc_sync.load_u32(&owner.done) == 0 {
+    for atomic.load_u32(&owner.done, atomic.SeqCst) == 0 {
       // No UI retains these bytes once terminal_stop has taken ownership.
       if owner.output >= 0 {
         _ = proc_read_raw(owner.output, &bytes[0], bytes.len)
@@ -137,7 +138,7 @@ fn win_pty_release(owner: *WinPtyOwner) {
   }
   rec_free(#cast(rawptr, owner))
 }
-fn win_pty_ascii(text: []u16, used: *usize, value: str) bool {
+fn win_pty_ascii(text: []u16, used: *usize, value: []const u8) bool {
   if value.len > text.len - used.* - 1 { return false }
   for byte in value {
     text[used.*] = #cast(u16, byte)
@@ -146,7 +147,7 @@ fn win_pty_ascii(text: []u16, used: *usize, value: str) bool {
   text[used.*] = 0
   return true
 }
-fn win_pty_name_is(executable: []const u16, expected: str) bool {
+fn win_pty_name_is(executable: []const u16, expected: []const u8) bool {
   first: usize = 0
   for index in 0..executable.len {
     if executable[index] == 92 || executable[index] == 47 {
@@ -347,11 +348,11 @@ fn terminal_exit_native(t: *Terminal) bool {
   }
   // ConPTY can deliver its final frame after the leader signals. Close on the
   // worker while the UI keeps draining, and publish exit only after EOF.
-  if win_proc_sync.exchange_u32(&owner.stop, 1) == 0 {
+  if atomic.exchange_u32(&owner.stop, 1, atomic.SeqCst) == 0 {
     _ = win_proc_api.terminate_job(owner.child.job, 1)
     _ = win_pty_api.signal(owner.event)
   }
-  return win_proc_sync.load_u32(&owner.done) != 0 && t.read_closed != 0
+  return atomic.load_u32(&owner.done, atomic.SeqCst) != 0 && t.read_closed != 0
 }
 fn terminal_needs_exit_poll(t: *Terminal) bool {
   return t.platform != nil && t.exited == 0
@@ -360,7 +361,7 @@ fn terminal_resize_host(t: *Terminal, columns: u16, rows: u16) {
   owner := #cast(*WinPtyOwner, t.platform)
   if owner == nil || columns == 0 || rows == 0 || columns > 32767 || rows > 32767 { return }
   packed_value := #cast(u32, columns) | (#cast(u32, rows) << 16)
-  win_proc_sync.store_u32(&owner.size, packed_value)
+  atomic.store_u32(&owner.size, packed_value, atomic.SeqCst)
   _ = win_pty_api.signal(owner.event)
 }
 fn terminal_stop(t: *Terminal) {

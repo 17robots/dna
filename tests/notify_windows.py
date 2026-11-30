@@ -17,28 +17,29 @@ from sdk_compat import environment
 FIXTURE = r'''
 #link("ucrt")
 use "std/sync"
+use "core/sync/atomic"
 use "std/time"
 extern fn rec_malloc "malloc"(size: usize) *u8
 extern fn rec_free "free"(value: rawptr)
 fn native_initialize() {}
 fn dna_tty_wake() {}
 struct PollDescriptor { fd: i32, events, returned: i16 }
-ready: sync.AtomicU32
-received: sync.AtomicU32
+ready: atomic.AtomicU32
+received: atomic.AtomicU32
 fn proc_poll(descriptors: *PollDescriptor, count: usize, timeout: i32) i32 {
   if count != 1 || timeout != 0 { #panic("notification probe must not block") }
-  if sync.load_u32(&ready) != 0 {
+  if atomic.load_u32(&ready, atomic.SeqCst) != 0 {
     descriptors.returned = descriptors.events
     return 1
   }
   return 0
 }
 fn callback(context: rawptr) { _ = context
-  sync.store_u32(&received, sync.load_u32(&received) + 1)
+  atomic.store_u32(&received, atomic.load_u32(&received, atomic.SeqCst) + 1, atomic.SeqCst)
 }
 fn wait_received(expected: u32) {
   for attempt in 0..500 {
-    if sync.load_u32(&received) >= expected { return }
+    if atomic.load_u32(&received, atomic.SeqCst) >= expected { return }
     _ = time.sleep(1000000)
   }
   #panic("readiness delivery timed out")
@@ -46,21 +47,21 @@ fn wait_received(expected: u32) {
 fn main() {
   dna_native_gui_attach(callback, nil)
   for cycle in 0..10 {
-    sync.store_u32(&received, 0)
-    sync.store_u32(&ready, 1)
+    atomic.store_u32(&received, 0, atomic.SeqCst)
+    atomic.store_u32(&ready, 1, atomic.SeqCst)
     if dna_notify_start() != 1 || dna_notify_start() != 0 { #panic("notification start ownership") }
     dna_watch(7, 0)
     wait_received(1)
     _ = time.sleep(40000000)
-    if sync.load_u32(&received) != 1 { #panic("registration must be one-shot") }
+    if atomic.load_u32(&received, atomic.SeqCst) != 1 { #panic("registration must be one-shot") }
     dna_watch(7, 0)
     wait_received(2)
     dna_unwatch(7)
     _ = time.sleep(40000000)
-    if sync.load_u32(&received) != 2 { #panic("unwatch must retire registration") }
+    if atomic.load_u32(&received, atomic.SeqCst) != 2 { #panic("unwatch must retire registration") }
     dna_notify_stop()
     dna_notify()
-    if sync.load_u32(&received) != 2 { #panic("stop must disable callbacks") }
+    if atomic.load_u32(&received, atomic.SeqCst) != 2 { #panic("stop must disable callbacks") }
     dna_notify_stop()
   }
   dna_native_gui_attach(nil, nil)
