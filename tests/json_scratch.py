@@ -65,7 +65,7 @@ fn check_value(input: []const u8, expected: []const u8) {
 fn aliased(input: []const u8) {
   output: [128]u8
   for index in 0..output.len { output[index] = 165 }
-  _ = mem.move(output[4..], input)
+  _ = slice.move(output[4..], input)
   saved := output
   if lsp_json_string(output[..64], output[4..4 + input.len]).len != 0 { #panic("alias accepted") }
   if !same(output[..], saved[..]) { #panic("alias modified backing") }

@@ -54,6 +54,7 @@ pub fn wait(window:*Window,milliseconds:i32) {}
 ''')
     (stage / 'main.dyn').write_text('''use io "heap/io"
 use "heap/mem"
+use "core/slice"
 use time "./clock"
 use window_api "./window"
 use "vendor/window/events"

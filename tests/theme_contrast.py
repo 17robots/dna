@@ -9,7 +9,7 @@ ROOT=Path(__file__).resolve().parents[1]
 DYN=os.environ.get('DYN',str(ROOT.parent/'dyn/compiler/build/dyn-release'))
 s=(ROOT/'src/theme.dyn').read_text()
 start=s.index('fn default_theme(');end=s.index('\nfn paint(',start)
-probe=s[:s.index('extern fn theme_mode')]+'''light:bool
+probe='use "std/os/linux/sys"\n'+s[:s.index('extern fn theme_mode')]+'''light:bool
 fn theme_mode()i32 {if light {return 1}\n return 0}
 '''+s[start:end]+'''
 fn main(){
@@ -21,7 +21,7 @@ fn main(){
   for i in 0..6 {bytes[i*3]=colors[i].red
    bytes[i*3+1]=colors[i].green
    bytes[i*3+2]=colors[i].blue}
-  _=#syscall(1,1,&bytes[0],18)
+  _=sys.syscall3(sys.Write,1,&bytes[0],18)
  }
 }
 '''
