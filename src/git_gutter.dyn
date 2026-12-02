@@ -43,10 +43,10 @@ fn git_release(slot: *Slot) {
     job_close(diff.job)
   }
   if diff.arena != nil {
-    mem.arena_release(diff.arena)
+    arena_owner.release(diff.arena)
   }
   slot.git = nil
-  mem.arena_release(diff.owner)
+  arena_owner.release(diff.owner)
 }
 fn git_waiting(app: *const App) bool {
   for slot in app.documents.slots {
@@ -71,14 +71,15 @@ fn git_compute(diff: *GitDiff, doc: *const buffer.Document) {
   diff.hunk_count = 0
   diff.revision = doc.revision
   if doc.length > GitMaxBytes { return }
-  // The diff needs the text as one run. Copy it into recyclable sub-arenas
-  // inside diff.owner so typing pauses reuse blocks without OS churn.
-  text := mem.sub_arena(diff.owner, 0)
-  defer mem.arena_release(text)
+  // The diff needs the text as one run. Copy it into scratch released back to
+  // the OS here so large files (up to GitMaxBytes) do not stay resident between
+  // diffs.
+  text := arena_owner.create(doc.length + 64)
+  defer arena_owner.release(text)
   current := mem.push_bytes(text, doc.length)
   buffer.copy_range(doc, 0, doc.length, current)
-  work := mem.sub_arena(diff.owner, 0)
-  defer mem.arena_release(work)
+  work := arena_owner.create(text_diff.scratch_bytes(diff.base, current, GitMaxEdits) + 65536)
+  defer arena_owner.release(work)
   // Past GitMaxEdits the result is one change over the whole differing block.
   result := text_diff.lines(work, work, diff.base, current, GitMaxEdits)
   for hunk in result.hunks {
@@ -129,7 +130,7 @@ fn git_tick(app: *App) bool {
     path := files.name(&slot.file)
     if path.len == 0 { continue }
     if slot.git == nil {
-      owner := mem.arena_alloc(0)
+      owner := arena_owner.create(#sizeof(GitDiff) + 4096)
       slot.git = mem.push<GitDiff>(owner)
       slot.git.owner = owner
     }
@@ -142,9 +143,9 @@ fn git_tick(app: *App) bool {
         diff.state = .Unavailable
       } else {
         if diff.arena != nil {
-          mem.arena_release(diff.arena)
+          arena_owner.release(diff.arena)
         }
-        diff.arena = mem.sub_arena(diff.owner, 0)
+        diff.arena = arena_owner.create(length + 65536)
         bytes := mem.push_bytes(diff.arena, length + 1)
         _ = job_output(diff.job, &bytes[0], length + 1)
         diff.base = bytes[..length]
