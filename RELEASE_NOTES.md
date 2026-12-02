@@ -1,26 +1,29 @@
-# DNA 0.1.0-preview.24
+# DNA 0.1.0-preview.25
 
 Experimental Linux x86-64 preview built with the published Dyn
-**0.1.0-preview.53** compiler, SDK and runtime. It moves DNA from Dyn
-preview 50 to preview 53, the release that froze Dyn's language and standard
-library. Editing behaviour is unchanged. The package still needs only glibc 2.38
-(Ubuntu 24.04, Debian 13, Fedora 40 and current Arch).
+**0.1.0-preview.58** compiler, SDK and runtime. It moves DNA from Dyn
+preview 53 to preview 58, updates standard library imports for the `core/`
+and `std/` moves, and adopts recyclable `mem.sub_arena` storage for native
+font caches. Editing behaviour is unchanged. The package still needs only
+glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and current Arch).
 
-## Dyn preview 53
+## Dyn preview 58
 
-- **System calls:** the direct system calls in DNA's platform code use Dyn's
-  `sys.syscallN` library functions and named call numbers instead of the
-  removed `#syscall` builtin.
-- **Atomics and clearing:** atomics use `core/sync/atomic`, and `mem.clear`
-  became `#init`. `dyn fix` applied the remaining pre-freeze renames.
-- **Native archive:** SDK symbols are localized by import-path name, which
-  replaced the old `dyn_m` module prefix.
-- **Generated code:** Dyn source generated or embedded by tests and scripts
-  follows the same rules.
-- **Faster release build:** small error-returning calls and one-line helpers
-  now inline, and system calls run in place.
+- **Standard library moves:** migrated DNA sources, installer, examples and
+  tests from `heap/io`, `heap/fmt` and `heap/bufio` to `core/io`, `std/console`,
+  `core/fmt` and `core/bufio`.
+- **Recyclable sub-arenas in native text (`src/text/native.dyn`):**
+  `NativeFont` now uses `mem.sub_arena(font.owner, 0)` for glyph, measurement,
+  selection and shaping scratch storage so resets recycle blocks inside the
+  font owner instead of churning OS mappings while still releasing everything
+  on `ttf_close`.
+- **Prompt OS reclaim for large buffers:** document storage, oversized text
+  layouts and git gutter diff scratch remain on direct OS-backed arenas so
+  closing large files and finishing diffs return memory to the OS immediately.
 
 ## Verification
 
-- `just smoke`: 139 checks pass with the published preview 53 SDK.
-- CI: Linux, macOS and Windows build on preview 53.
+- `just check-targets`: all 12 desktop targets pass on Dyn preview 58.
+- `just smoke` & `just smoke-direct`: pass with the published preview 58 SDK.
+- CI: Linux, macOS, Windows and the Ubuntu 24.04 glibc 2.38 package verified
+  across Ubuntu 24.04, Debian 13 and Fedora 40.
