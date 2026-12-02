@@ -20,7 +20,7 @@ use sync "std/sync"
 use "std/thread"
 use "core/sync/atomic"
 use "heap/mem"
-use "heap/io"
+use "std/console"
 extern fn string_length "strlen"(text:*const u8) usize
 extern fn rec_alloc "calloc"(count:usize,size:usize) rawptr
 extern fn rec_free "free"(value:rawptr)
@@ -79,11 +79,11 @@ fn fixture_read_exact(expected:[]const u8, chunk_limit:i32) {
   valid:=used==expected.len
   for at in 0..used { if bytes[at]!=expected[at] { valid=false } }
   if !valid {
-    io.eprintln("console exact read: expected {} bytes, received {}, last {}, pending length {}, offset {}, repeat {}",expected.len,used,last,win_tty_length,win_tty_offset,win_tty_repeat)
-    for at in 0..used { io.eprintln("console byte {} = {}",at,bytes[at]) }
+    console.eprintln("console exact read: expected {} bytes, received {}, last {}, pending length {}, offset {}, repeat {}",expected.len,used,last,win_tty_length,win_tty_offset,win_tty_repeat)
+    for at in 0..used { console.eprintln("console byte {} = {}",at,bytes[at]) }
     for at in 0..#cast(usize,record_count) {
       key:=#cast(*WinTtyKey,&records[at].data[0])
-      io.eprintln("queued record kind {}: down {}, repeat {}, key {}, scan {}, character {}, control {}",records[at].kind,key.down,key.repeat,key.key,key.scan,key.character,key.control)
+      console.eprintln("queued record kind {}: down {}, repeat {}, key {}, scan {}, character {}, control {}",records[at].kind,key.down,key.repeat,key.key,key.scan,key.character,key.control)
     }
     #panic("console exact input bytes")
   }

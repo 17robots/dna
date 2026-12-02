@@ -25,7 +25,7 @@ source = (ROOT / 'src/language_server.dyn').read_text()
 helpers = source[source.index('// Preflight the complete encoding'):source.index('extern fn rpc_open')]
 fixture = '''use "heap/encoding/json"
 use "heap/mem"
-use "heap/io"
+use "core/io"
 use "std/thread"
 use "std/sync"
 use "core/parse"

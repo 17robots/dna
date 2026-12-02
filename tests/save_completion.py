@@ -25,7 +25,7 @@ def function(source, name):
 
 
 source = (ROOT / "src/file_actions.dyn").read_text()
-fixture = '''use io "heap/io"
+fixture = '''use io "core/io"
 use buffer "./buffer"
 use files "./files"
 use arena_owner "./owner"
@@ -114,7 +114,7 @@ pub fn save_abort(job:*SaveJob) {aborted+=1}
     "owner": '''pub released:usize=0
 pub fn release(arena:rawptr) {released+=1}
 ''',
-    "thread": '''use io "heap/io"
+    "thread": '''use io "core/io"
 pub fn join(worker:rawptr) !io.IoErr {}
 ''',
 }

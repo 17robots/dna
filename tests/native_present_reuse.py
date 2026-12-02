@@ -147,7 +147,7 @@ surface.stride=64
 }
 '''
 source=SOURCE.read_text()
-header='use gl "vendor/opengl"\nuse "heap/ui"\nuse "heap/ui/software"\nuse "heap/io"\n'
+header='use gl "vendor/opengl"\nuse "heap/ui"\nuse "heap/ui/software"\nuse "core/io"\n'
 header+=re.search(r'pub struct Presenter \{[^\n]+',source).group()+'\n'
 header+='\n'.join(function(source,name) for name in ('healthy','healthy_result','quad','draw','close'))+'\n'
 with tempfile.TemporaryDirectory(prefix='dna-present-reuse-') as temporary:

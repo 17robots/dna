@@ -21,7 +21,7 @@ ROOT=Path(__file__).resolve().parents[1]
 FIXTURE=r'''use window_api "vendor/window/wayland"
 use "vendor/window/events"
 use "heap/ui/software"
-use io "heap/io"
+use io "core/io"
 use "heap/mem"
 use presenter "./presenter"
 #link("c")

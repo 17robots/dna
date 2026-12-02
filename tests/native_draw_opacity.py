@@ -12,7 +12,7 @@ from native_software_source import function as software_function
 def function(name):
     return software_function(SOURCE,name)
 
-HEADER='''use io "heap/io"
+HEADER='''use io "core/io"
 use "heap/ui"
 use "heap/ui/software"
 struct PixelRect {x,y,width,height:i32}
