@@ -20,14 +20,15 @@
 ; function
 (fn name: (identifier) @function)
 (extern_fn name: (identifier) @function)
-[ "#alignof" "#assert" "#bitcast" "#cast" "#ceil" "#floor" "#fma" "#init" "#load" "#max" "#min" "#offsetof" "#panic" "#reverse" "#round" "#sizeof" "#slice" "#sqrt" "#step" "#syscall" "#take" "#trunc" "#typeof" "#wrapping" ] @function.builtin
+(export_fn name: (identifier) @function)
+[ "#alignof" "#asm" "#assert" "#bitcast" "#cast" "#ceil" "#floor" "#fma" "#init" "#load" "#max" "#min" "#offsetof" "#panic" "#reverse" "#round" "#sizeof" "#slice" "#sqrt" "#take" "#trunc" "#typeof" "#volatile_load" "#volatile_store" "#wrapping" ] @function.builtin
 (call (primary (identifier) @function))
 (call (primary (field_access (identifier) @function)))
 (call (primary (generic_instantiation (identifier) @function)))
 (call (primary (generic_instantiation (field_access (identifier) @function))))
 
 ; keyword
-[ "const" "defer" "distinct" "enum" "errdefer" "extern" "fn" "nocopy" "packed" "pub" "struct" "type" "use" ] @keyword
+[ "align" "const" "defer" "distinct" "enum" "errdefer" "export" "extern" "fn" "nocopy" "packed" "pub" "struct" "thread_local" "type" "union" "use" ] @keyword
 
 [ "case" "catch" "else" "if" ] @keyword.control.conditional
 [ "#link" "#target" ] @keyword.directive
@@ -41,11 +42,12 @@
 (for_ label: (identifier) @label)
 
 (primitive) @type.builtin
+(vector_type) @type.builtin
 (type_parameter (identifier) @type)
 
 ; operator
 [
-  "=" "+=" "-=" "*=" "/=" "%=" "&=" "|=" ">>=" "<<=" "^="
+  "=" ":=" "+=" "-=" "*=" "/=" "%=" "&=" "|=" ">>=" "<<=" "^="
   "+" "-" "*" "/" "%"
   "==" "!=" "<" ">" "<=" ">="
   "&&" "||"
@@ -54,6 +56,7 @@
   "<<" ">>"
   ".." "..=" "=>" ".*"
 ] @operator
+(fallible_type "!" @operator)
 (variadic) @operator
 
 ; punctuation
