@@ -25,55 +25,48 @@ reliability or compatibility with every Linux distribution.
   recovery snapshot. It does not replace explicit saves or backups.
 - Opening a nonexistent file from the command line reports an error. File
   symlinks are rejected by the file loader; directory symlinks are supported.
-- Plugin permission checks are not an operating-system sandbox.
+- On Linux kernels with Landlock (5.13+; TCP blocking on 6.7+), plugin processes
+  are confined with `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE = 0`, and read-only
+  filesystem access limited to their installation directory and system runtime
+  paths. macOS Seatbelt and Windows AppContainer plugin sandboxes are not yet
+  implemented.
 
 ## macOS and Windows release status
 
-DNA does not yet have a native macOS or Windows release. The pinned Dyn SDK
-provides macOS ARM64 and Windows x86-64 compilers, but compiler availability
-alone does not make DNA portable. The current blockers are in this repository:
+Linux x86-64 remains the only published release archive today, though the native
+platform boundary for macOS and Windows is now implemented and exercised in CI:
 
-- `src/native/dyn/notify.dyn` uses Linux epoll and eventfd; `disk.dyn` uses
-  inotify. Other platforms need readiness and file-change implementations.
-- `tty.dyn`, `process.dyn`, and `sync.dyn` assume Linux/glibc structures,
-  constants, signals, and process behavior. `tests/native_abi.py` explicitly
-  checks those Linux layouts. Each port needs its own ABI checks and terminal,
-  subprocess, thread, and shutdown tests.
-- `recovery.dyn` binds glibc's `__errno_location`. Recovery and save paths need
-  platform-specific error handling and filesystem validation.
-- `scripts/deps.py` and `scripts/package.py` produce ELF shared libraries,
-  GNU linker scripts, and Linux runtime paths. macOS needs Mach-O dependency
-  packaging; Windows needs PE/DLL packaging and a portable build wrapper
-  and platform-specific linker validation.
-- `installer/main.dyn` still calls Linux syscall 79 directly for the working
-  directory. Editor working-directory operations now use `src/host` adapters.
-- The language installer uses POSIX shell commands, symlinks, executable mode
-  bits, and `parser.so`. Config paths, managed executables, parser loading,
-  install/update/uninstall, and bundled tools need platform-specific validation.
+- **Native boundary implemented:** platform-specific implementations exist for
+  event readiness (`notify_{macos,windows}.dyn`), file watching
+  (`disk_{macos,windows}.dyn`), terminals and ConPTY/PTY
+  (`tty_{macos,windows}.dyn`, `pty_{unix,windows}.dyn`), process ownership
+  (`process_{macos,windows}.dyn`), synchronization (`sync_{macos,windows}.dyn`),
+  recovery I/O (`rec_io_{macos,windows}.dyn`), memory mappings
+  (`mapping_macos.dyn` and bulk-memory host adapters), installer working
+  directory (`installer/cwd_*.dyn`), and language/plugin installation
+  (`install_{macos,windows}.dyn`, `loader_windows.dyn`). `just check-targets`
+  type-checks all 12 Linux/macOS/Windows x64 and ARM64 target variants.
+- **Native CI qualification (`.github/workflows/native-ports.yml`):**
+  - **macOS ARM64 (`macos-15`):** builds and exercises the full native Cocoa
+    editor (`tests/native_macos.py`), desktop adapters, and APFS/clone/host
+    suites.
+  - **Windows x86-64 (`windows-2022`):** qualifies native Windows I/O, process,
+    readiness, ConPTY, console, directory notifications, recovery, module
+    loading, and installer/grammar/LSP workflows, and builds and exercises the
+    full native Win32 editor (`tests/native_windows.py`).
+  - **Windows ARM64 (`windows-11-arm`):** runs the native ARM64 qualification
+    programs (`tests/windows_arm64.py`); the full editor build on Windows ARM64
+    still awaits an ARM64 MSYS2 dependency toolchain.
 
-The first porting layer is implemented in `src/host`: UTF-8 working-directory
-operations, process IDs, stderr output, and an optional Linux residency hint.
-`.github/workflows/native-ports.yml` builds and executes this production code
-in debug and release on Linux, macOS ARM64, and Windows x64, including paths
-with spaces and non-ASCII characters. This workflow validates host adapters;
-it does **not** build or qualify a complete editor release.
+What remains before publishing official macOS and Windows release archives:
 
-Two editor prerequisites remain beyond native-service adapters:
-
-- The preview.28 SDK provides portable filesystem operations, but DNA's complete
-  filesystem, save/recovery and installer paths still require native validation
-  on macOS and Windows.
-- Document storage reserves multiple GiB of sparse address space and currently
-  uses Linux mappings. Other platforms need explicit commitment and reclamation
-  at document and scratch-buffer write boundaries, with matching resource tests.
-
-The first published macOS and Windows builds must include **both GUI and TUI**.
-Host-adapter tests or a GUI-only build do not satisfy that release requirement.
-
-Port the native boundary first, then build on native CI runners and test GUI,
-TUI, editing, save/recovery, language management, and relocation of the extracted
-archive. Publish platform assets only after those checks pass. Adding a CI
-matrix alone would produce failing builds, not usable releases.
+- **Relocatable release packaging:** `scripts/deps.py` and `scripts/package.py`
+  currently produce Linux ELF archives. Publishing macOS and Windows releases
+  requires relocatable Mach-O (`.dylib` / `@rpath`) and PE/DLL bundles, plus
+  relocation tests of the extracted archives in clean environments.
+- **Full GUI + TUI release qualification:** published macOS and Windows builds
+  must qualify both GUI and TUI frontends (editing, save/recovery, language
+  management, and shutdown) on clean runners before release assets are published.
 
 ## Launch
 

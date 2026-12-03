@@ -14,7 +14,10 @@ pub const NamedMarkBase: usize = 1024
 // Documents of this size use mapping, background operations and windowed syntax.
 pub const LargeFile: usize = 16777216
 
-pub struct RowAnchors { count: usize, offsets: [256]usize }
+pub const HistoryCapacity: usize = 256
+pub const RowAnchorLimit: usize = 1024
+pub const AmbiguousRowId: usize = RowAnchorLimit + 1
+pub struct RowAnchors { count: usize, offsets: [RowAnchorLimit]usize }
 pub struct Snapshot {
   line_positions: bool,
   prefix: usize,
@@ -61,7 +64,7 @@ pub struct Document {
   view_count: usize,
   secondary: SelectionSet,
   length, cursor, anchor, saved_length, history_count, history_at, line_count, goal_column, goal_cursor, goal_anchor: usize,
-  history: [64]Snapshot,
+  history: [HistoryCapacity]Snapshot,
   saved_epoch, checkpoint_revision, revision, goal_revision: u64,
   marks: [MarkCount]usize,
   // Bit k set: Vim mark 'a' + k holds a position in marks[NamedMarkBase + k].
@@ -254,7 +257,7 @@ fn same_rows(a: *const RowAnchors, b: *const RowAnchors) bool {
 }
 // Optional stable row identities, kept outside editable/clipboard text and in history.
 pub fn track_rows(document: *Document, count: usize) {
-  if count > 256 { return }
+  if count > RowAnchorLimit { return }
 
   checkpoint(document)
   document.rows.count = count
@@ -269,14 +272,14 @@ pub fn track_rows(document: *Document, count: usize) {
   snapshot(document, document.history_at)
   notify_changed(document)
 }
-// 257 means an ambiguous join of two existing rows. Callers must not apply it.
+// AmbiguousRowId means an ambiguous join of two existing rows. Callers must not apply it.
 pub fn row_id(document: *const Document, offset: usize) usize {
   beginning := line_start(document, offset)
   found: usize = 0
 
   for index in 0..document.rows.count {
     if document.rows.offsets[index] == beginning {
-      if found != 0 { return 257 }
+      if found != 0 { return AmbiguousRowId }
       found = index + 1
     }
   }
@@ -439,12 +442,12 @@ pub fn checkpoint(document: *Document) {
     document.history[discarded].root = nil
   }
   document.history_count = document.history_at + 1
-  if document.history_count == 64 {
+  if document.history_count == HistoryCapacity {
     rope_release(document.history[0].root)
     for shifted in 1..document.history_count {
       document.history[shifted - 1] = document.history[shifted]
     }
-    document.history[63].root = nil
+    document.history[HistoryCapacity - 1].root = nil
     document.history_count -= 1
   }
   document.history_at = document.history_count
@@ -554,7 +557,14 @@ fn remember_vertical(document: *Document, column: usize) {
   document.goal_anchor = document.anchor
   document.goal_revision = document.revision
 }
+fn visual_advance(document: *const Document, offset: usize, column: usize, tab_width: usize) usize {
+  if tab_width > 1 && byte_at(document, offset) == 9 { return tab_width - (column % tab_width) }
+  return 1
+}
 pub fn vertical(document: *Document, down: bool, extend: bool) {
+  vertical_visual(document, down, extend, 1)
+}
+pub fn vertical_visual(document: *Document, down: bool, extend: bool, tab_width: usize) {
   beginning := line_start(document, document.cursor)
   // A boundary motion has no destination and must not scan a giant line.
   if (!down && beginning == 0) || (down && line_end(document, document.cursor) == document.length) {
@@ -566,8 +576,8 @@ pub fn vertical(document: *Document, down: bool, extend: bool) {
     column = document.goal_column
   } else {
     for scan < document.cursor {
+      column += visual_advance(document, scan, column, tab_width)
       scan = next(document, scan)
-      column += 1
     }
   }
   remember_vertical(document, column)
@@ -582,8 +592,10 @@ pub fn vertical(document: *Document, down: bool, extend: bool) {
   }
   moved: usize = 0
   for moved < column && destination < document.length && byte_at(document, destination) != 10 {
+    step := visual_advance(document, destination, moved, tab_width)
+    if moved + step > column && (moved + step - column) >= (column - moved) { break }
     destination = next(document, destination)
-    moved += 1
+    moved += step
   }
   move_to(document, destination, extend)
   remember_vertical(document, column)

@@ -85,6 +85,25 @@ fn composition_update(app: *App, event: *const platform.EditingEvent) {
   app.composition.start = event.start
   app.composition.selected = event.length
 }
+fn composition_utf8_clamp(bytes: []const u8, offset: i32) usize {
+  if offset <= 0 { return 0 }
+  pos := #cast(usize, offset)
+  if pos >= bytes.len { return bytes.len }
+  for pos > 0 && (bytes[pos] & 192) == 128 {
+    pos -= 1
+  }
+  return pos
+}
+
+fn composition_measure(typography: *Typography, bytes: []const u8, length: usize) f32 {
+  if length == 0 { return 0.0 }
+  if !ttf.set(typography.chrome, &bytes[0], length) { return 0.0 }
+  measured_width: i32 = 0
+  measured_height: i32 = 0
+  if !ttf.size(typography.chrome, &measured_width, &measured_height) { return 0.0 }
+  return #cast(f32, measured_width)
+}
+
 fn composition_draw(renderer: rawptr, window: rawptr, app: *App, typography: *Typography, width: i32, height: i32) {
   if !wants_text_input(app) {
     app.composition.length = 0
@@ -111,7 +130,8 @@ fn composition_draw(renderer: rawptr, window: rawptr, app: *App, typography: *Ty
   }
   logical_width: i32 = 0
   logical_height: i32 = 0
-  if platform.window_size(window, &logical_width, &logical_height) && width > 0 && height > 0 {
+  has_logical := platform.window_size(window, &logical_width, &logical_height) && width > 0 && height > 0
+  if has_logical {
     sx := #cast(f32, logical_width) / #cast(f32, width)
     sy := #cast(f32, logical_height) / #cast(f32, height)
     area := platform.PixelRect{ x: #cast(i32, (x * sx)), y: #cast(i32, (y * sy)), width: #cast(i32, (typography.cell * sx)), height: #cast(i32, (typography.line * sy)) }
@@ -120,14 +140,80 @@ fn composition_draw(renderer: rawptr, window: rawptr, app: *App, typography: *Ty
   surrounding_publish(window, app)
   composition := &app.composition
   if composition.length == 0 { return }
+  preedit := composition.bytes[..composition.length]
   if !ttf.set(typography.chrome, &composition.bytes[0], composition.length) { return }
   text_width: i32 = 0
   text_height: i32 = 0
   if !ttf.size(typography.chrome, &text_width, &text_height) { return }
-  box := platform.Rect{ x: x, y: y, width: #cast(f32, text_width) + typography.cell, height: typography.line }
+
+  pad := typography.cell * 0.5
+  box_width := #cast(f32, text_width) + typography.cell
+  draw_x := x
+  if draw_x + box_width > #cast(f32, width) {
+    draw_x = #cast(f32, width) - box_width
+  }
+  if draw_x < 0.0 {
+    draw_x = 0.0
+  }
+  text_x := draw_x + pad
+
+  // Measure active conversion clause or caret offset before drawing full preedit.
+  has_clause := composition.start >= 0
+  prefix_x: f32 = 0.0
+  end_x: f32 = 0.0
+  if has_clause {
+    clause_start := composition_utf8_clamp(preedit, composition.start)
+    clause_end := clause_start
+    if composition.selected > 0 {
+      clause_end = composition_utf8_clamp(preedit, composition.start + composition.selected)
+    }
+    prefix_x = composition_measure(typography, preedit, clause_start)
+    end_x = prefix_x
+    if clause_end > clause_start {
+      end_x = composition_measure(typography, preedit, clause_end)
+    }
+    if !ttf.set(typography.chrome, &composition.bytes[0], composition.length) { return }
+    if has_logical {
+      sx := #cast(f32, logical_width) / #cast(f32, width)
+      sy := #cast(f32, logical_height) / #cast(f32, height)
+      clause_w := typography.cell
+      if end_x > prefix_x {
+        clause_w = end_x - prefix_x
+      }
+      area := platform.PixelRect{ x: #cast(i32, ((text_x + prefix_x) * sx)), y: #cast(i32, (y * sy)), width: #cast(i32, (clause_w * sx)), height: #cast(i32, (typography.line * sy)) }
+      _ = platform.text_area(window, &area, 0)
+    }
+  }
+
+  box := platform.Rect{ x: draw_x, y: y, width: box_width, height: typography.line }
   ui_box(renderer, box, typography.scale)
-  if !tint(typography.chrome, theme().text) || !ttf.draw(typography.chrome, x, y) { return }
-  underline := platform.Rect{ x: x, y: y + typography.line - typography.scale * 2.0, width: #cast(f32, text_width), height: typography.scale }
-  _ = paint(renderer, theme().text)
+
+  // Highlight the active conversion clause behind the preedit text.
+  if has_clause && end_x > prefix_x {
+    highlight := platform.Rect{ x: text_x + prefix_x, y: y, width: end_x - prefix_x, height: typography.line }
+    _ = paint(renderer, theme().selection)
+    _ = platform.fill(renderer, &highlight)
+  }
+
+  if !tint(typography.chrome, theme().text) || !ttf.draw(typography.chrome, text_x, y) { return }
+
+  // Baseline underline for the full composition string.
+  underline := platform.Rect{ x: text_x, y: y + typography.line - typography.scale * 2.0, width: #cast(f32, text_width), height: typography.scale }
+  _ = paint(renderer, theme().muted)
   _ = platform.fill(renderer, &underline)
+
+  // Emphasize the active conversion clause or draw the composition caret bar.
+  if has_clause && end_x > prefix_x {
+    accent := platform.Rect{ x: text_x + prefix_x, y: y + typography.line - typography.scale * 2.5, width: end_x - prefix_x, height: typography.scale * 2.0 }
+    _ = paint(renderer, theme().cursor)
+    _ = platform.fill(renderer, &accent)
+  } else if has_clause {
+    caret_width := app.config.cursor_thickness * typography.scale
+    if caret_width < typography.scale {
+      caret_width = typography.scale
+    }
+    caret := platform.Rect{ x: text_x + prefix_x, y: y + typography.scale, width: caret_width, height: typography.line - typography.scale * 3.0 }
+    _ = paint(renderer, theme().cursor)
+    _ = platform.fill(renderer, &caret)
+  }
 }

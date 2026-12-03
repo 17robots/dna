@@ -92,3 +92,56 @@ with tempfile.TemporaryDirectory() as directory:
     assert lib.dna_plugin_rollback(os.fsencode(installed),b'fixture')
     assert (installed/'fixture/run').read_text().endswith('exit 2\n')
 print('PASS atomic plugin rollback and roll-forward')
+
+lib.dna_plugin_sandbox_available.argtypes = []
+lib.dna_plugin_sandbox_available.restype = c.c_int
+abi = lib.dna_plugin_sandbox_available()
+if abi >= 1:
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        plug_dir = base / 'plug'
+        plug_dir.mkdir()
+        (plug_dir / 'allowed.txt').write_text('inside-ok')
+        secret_dir = base / 'secret'
+        secret_dir.mkdir()
+        secret_file = secret_dir / 'token.txt'
+        secret_file.write_text('top-secret')
+        probe = plug_dir / 'probe'
+        probe.write_text(
+            '#!/bin/sh\n'
+            'if cat allowed.txt >/dev/null 2>&1; then\n'
+            '  echo \'{"own":"ok"}\'\n'
+            'else\n'
+            '  echo \'{"own":"denied"}\'\n'
+            'fi\n'
+            f'if cat "{secret_file}" >/dev/null 2>&1; then\n'
+            '  echo \'{"secret":"leaked"}\'\n'
+            'else\n'
+            '  echo \'{"secret":"blocked"}\'\n'
+            'fi\n'
+            'if python3 -c "import socket; s=socket.socket(); s.bind((\'127.0.0.1\', 0))" >/dev/null 2>&1; then\n'
+            '  echo \'{"net":"allowed"}\'\n'
+            'else\n'
+            '  echo \'{"net":"blocked"}\'\n'
+            'fi\n'
+        )
+        probe.chmod(0o700)
+        p = lib.dna_plugin_open(os.fsencode(probe), os.fsencode(plug_dir))
+        assert p
+        try:
+            got = []
+            deadline = time.monotonic() + 3
+            storage = c.create_string_buffer(4096)
+            while time.monotonic() < deadline and len(got) < 3:
+                n = lib.dna_plugin_read(p, storage, len(storage))
+                if n < 0:
+                    break
+                if n > 0:
+                    got.append(json.loads(storage.raw[:n]))
+                else:
+                    time.sleep(0.005)
+            expected = [{'own': 'ok'}, {'secret': 'blocked'}, {'net': 'blocked' if abi >= 4 else 'allowed'}]
+            assert got == expected, got
+        finally:
+            lib.dna_rpc_close(p)
+    print(f'PASS Linux Landlock ABI v{abi} plugin sandbox (own dir allowed, outside secret & TCP blocked)')

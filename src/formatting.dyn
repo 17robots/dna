@@ -5,6 +5,7 @@ struct Formatting {
   identity: u64,
   revision: u64,
   save: bool,
+  default_command: bool,
   source_length: usize,
   slot: usize,
   path_length: usize,
@@ -29,22 +30,58 @@ fn format_release(app: *App) {
   }
   buffer.snapshot_release(&app.formatting.snapshot)
 }
+fn format_command(app: *App, file: *const FileConfig, filetype: []const u8, output: []u8) []const u8 {
+  if file.has_language && file.language.formatter_length > 0 {
+    n := copy_text(output, file.language.formatter[..file.language.formatter_length])
+    return output[..n]
+  }
+  if buffer.equal(filetype, "dyn") {
+    env_storage: [1024]u8
+    override := host.environment("DNA_DYN_FMT", env_storage[..]) catch env_storage[..0]
+    if override.len > 0 {
+      n := copy_text(output, override)
+      return output[..n]
+    }
+    n := copy_text(output, dyn_format_command(app))
+    return output[..n]
+  }
+  if buffer.equal(filetype, "dcf") {
+    n := copy_text(output, "dcf fmt -")
+    return output[..n]
+  }
+  return output[..0]
+}
 fn format_start(app: *App, save: bool, path: []const u8) {
   if app.formatting.process != nil {
     notice(app, "A formatter is already running. Use :format-cancel to stop it.")
     return
   }
   slot := app.documents.slots[app.documents.active]
+  if slot.terminal.handle != nil {
+    status_error(app, "Terminal buffers cannot be formatted.")
+    return
+  }
   file := file_config(app, slot)
   destination := FileConfig{}
   if save {
     file = save_file_config(app, path, &destination)
   }
-  configured := &file.language
-  if slot.terminal.handle != nil || !file.has_language || configured.formatter_length == 0 {
+  has_explicit_formatter := file.has_language && file.language.formatter_length > 0
+  filetype: []const u8 = file.filetype[..file.filetype_length]
+  if filetype.len == 0 {
+    filetype = filetype_name(slot)
+  }
+  command_buf: [1025]u8
+  command := format_command(app, file, filetype, command_buf[..1024])
+  if command.len == 0 {
+    if !save && lsp_for(app) < 8 {
+      lsp_request(app, .Formatting, "")
+      return
+    }
     status_error(app, "Set formatter in this language's configuration first.")
     return
   }
+  command_buf[command.len] = 0
   resolved_storage: [4096]u8
   resolved: []const u8 = ""
   if save {
@@ -79,7 +116,7 @@ fn format_start(app: *App, save: bool, path: []const u8) {
     #slice(chunks, count)[index] = JobChunk{ bytes: &run[0], length: run.len }
     at += run.len
   }
-  process := job_open_chunks(&configured.formatter[0], &directory[0], chunks, count, snapshot.length, #cast(u32, app.config.lsp_timeout_ms))
+  process := job_open_chunks(&command_buf[0], &directory[0], chunks, count, snapshot.length, #cast(u32, app.config.lsp_timeout_ms))
   arena_owner.release(listing)
   if process == nil {
     buffer.snapshot_release(&snapshot)
@@ -94,6 +131,7 @@ fn format_start(app: *App, save: bool, path: []const u8) {
   state.identity = slot.identity
   state.revision = slot.document.revision
   state.save = save
+  state.default_command = !has_explicit_formatter
   state.path_length = copy_text(state.path[..], resolved)
   state.source_length = copy_text(state.source[..], files.name(&slot.file))
   app.prompt_state.panel = .None
@@ -105,6 +143,10 @@ fn format_tick(app: *App) bool {
   if status == 1 { return false }
   defer format_release(app)
   if status != 2 {
+    if state.default_command && !state.save && lsp_for(app) < 8 {
+      lsp_request(app, .Formatting, "")
+      return true
+    }
     error: [4096]u8
     error_length := job_error(state.process, &error[0], 4096)
     if error_length > 0 {

@@ -1,0 +1,701 @@
+// DCF 0.4 configuration support: normalizes DCF syntax (blocks, dotted keys,
+// bare words, // comments, lists, and duration literals) into the line-oriented
+// form parsed by settings.parse_layer and settings.project_section_next.
+//
+// Two-pass emission puts top-level keys before any [section] header so root
+// keys written after a block remain top-level, while preserving file order
+// within top-level keys and within sections (including [project."PATH"]).
+
+pub struct DcfResult {
+  ok: bool,
+  length: usize,
+  error_line: usize,
+}
+
+pub fn is_dcf_path(path: []const u8) bool {
+  return path.len >= 4 && buffer.equal(path[path.len - 4..], ".dcf")
+}
+
+struct DcfWriter {
+  output: []u8,
+  used: usize,
+  overflow: bool,
+}
+
+fn dcf_put(w: *DcfWriter, byte: u8) {
+  if w.used >= w.output.len {
+    w.overflow = true
+    return
+  }
+  w.output[w.used] = byte
+  w.used += 1
+}
+
+fn dcf_put_slice(w: *DcfWriter, text: []const u8) {
+  for byte in text {
+    dcf_put(w, byte)
+  }
+}
+
+fn dcf_put_u64(w: *DcfWriter, value: u64) {
+  digits: [24]u8
+  count: usize = 0
+  n := value
+  if n == 0 {
+    dcf_put(w, '0')
+    return
+  }
+  for n > 0 {
+    digits[count] = #cast(u8, ('0' + (n % 10)))
+    n /= 10
+    count += 1
+  }
+  for count > 0 {
+    count -= 1
+    dcf_put(w, digits[count])
+  }
+}
+
+struct DcfParser {
+  source: []const u8,
+  at: usize,
+  line: usize,
+  error_line: usize,
+  emit_root: bool,
+  writer: *DcfWriter,
+  depth: usize,
+  segments: [8][256]u8,
+  seg_lens: [8]usize,
+  last_header: [512]u8,
+  last_header_len: usize,
+}
+
+fn dcf_fail(p: *DcfParser) bool {
+  if p.error_line == 0 {
+    p.error_line = p.line
+  }
+  return false
+}
+
+fn dcf_is_alpha(b: u8) bool {
+  return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn dcf_is_digit(b: u8) bool {
+  return b >= '0' && b <= '9'
+}
+
+fn dcf_is_key_start(b: u8) bool {
+  return dcf_is_alpha(b) || b == '_'
+}
+
+fn dcf_is_key_cont(b: u8) bool {
+  return dcf_is_alpha(b) || dcf_is_digit(b) || b == '_'
+}
+
+fn dcf_is_word_start(b: u8) bool {
+  return dcf_is_alpha(b) || b == '_' || b == '/' || b == '.'
+}
+
+fn dcf_is_word_cont(b: u8) bool {
+  return dcf_is_alpha(b) || dcf_is_digit(b) || b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == '@' || b == '+'
+}
+
+fn dcf_is_delim(p: *const DcfParser, idx: usize) bool {
+  if idx >= p.source.len { return true }
+  b := p.source[idx]
+  return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ']' || b == '}'
+}
+
+fn dcf_skip_hspace(p: *DcfParser) {
+  for p.at < p.source.len && (p.source[p.at] == ' ' || p.source[p.at] == '\t' || p.source[p.at] == '\r') {
+    p.at += 1
+  }
+}
+
+fn dcf_skip_comment(p: *DcfParser) bool {
+  if p.at + 1 < p.source.len && p.source[p.at] == '/' && p.source[p.at + 1] == '/' {
+    p.at += 2
+    for p.at < p.source.len && p.source[p.at] != '\n' {
+      p.at += 1
+    }
+    return true
+  }
+  return false
+}
+
+fn dcf_skip_ws_and_comments(p: *DcfParser) {
+  for p.at < p.source.len {
+    b := p.source[p.at]
+    if b == ' ' || b == '\t' || b == '\r' {
+      p.at += 1
+      continue
+    }
+    if b == '\n' {
+      p.at += 1
+      p.line += 1
+      continue
+    }
+    if dcf_skip_comment(p) { continue }
+    break
+  }
+}
+
+fn dcf_hex_digit(b: u8) i32 {
+  if b >= '0' && b <= '9' { return #cast(i32, b - '0') }
+  if b >= 'a' && b <= 'f' { return #cast(i32, 10 + (b - 'a')) }
+  if b >= 'A' && b <= 'F' { return #cast(i32, 10 + (b - 'A')) }
+  return -1
+}
+
+fn dcf_append_utf8(out: []u8, len: *usize, cp: u32) bool {
+  if cp < 0x80 {
+    if len.* + 1 > out.len { return false }
+    out[len.*] = #cast(u8, cp)
+    len.* += 1
+    return true
+  }
+  if cp < 0x800 {
+    if len.* + 2 > out.len { return false }
+    out[len.*] = #cast(u8, 0xC0 | (cp >> 6))
+    out[len.* + 1] = #cast(u8, 0x80 | (cp & 0x3F))
+    len.* += 2
+    return true
+  }
+  if cp < 0x10000 {
+    if len.* + 3 > out.len { return false }
+    out[len.*] = #cast(u8, 0xE0 | (cp >> 12))
+    out[len.* + 1] = #cast(u8, 0x80 | ((cp >> 6) & 0x3F))
+    out[len.* + 2] = #cast(u8, 0x80 | (cp & 0x3F))
+    len.* += 3
+    return true
+  }
+  if len.* + 4 > out.len { return false }
+  out[len.*] = #cast(u8, 0xF0 | (cp >> 18))
+  out[len.* + 1] = #cast(u8, 0x80 | ((cp >> 12) & 0x3F))
+  out[len.* + 2] = #cast(u8, 0x80 | ((cp >> 6) & 0x3F))
+  out[len.* + 3] = #cast(u8, 0x80 | (cp & 0x3F))
+  len.* += 4
+  return true
+}
+
+// Parse a DCF quoted string ("...") into out, returning decoded length.
+fn dcf_read_quoted(p: *DcfParser, out: []u8, out_len: *usize) bool {
+  if p.at >= p.source.len || p.source[p.at] != '"' { return dcf_fail(p) }
+  p.at += 1
+  len: usize = 0
+  for p.at < p.source.len {
+    b := p.source[p.at]
+    if b == '"' {
+      p.at += 1
+      out_len.* = len
+      return true
+    }
+    if b == '\n' || b == '\r' || b == 0 || (b < 32 && b != '\t') { return dcf_fail(p) }
+    if b == '\\' {
+      p.at += 1
+      if p.at >= p.source.len { return dcf_fail(p) }
+      esc := p.source[p.at]
+      p.at += 1
+      if esc == '"' || esc == '\\' {
+        if len >= out.len { return dcf_fail(p) }
+        out[len] = esc
+        len += 1
+      } else if esc == 't' {
+        if len >= out.len { return dcf_fail(p) }
+        out[len] = '\t'
+        len += 1
+      } else if esc == 'n' || esc == 'r' {
+        // Line-oriented config values cannot contain raw newlines.
+        return dcf_fail(p)
+      } else if esc == 'u' {
+        if p.at >= p.source.len || p.source[p.at] != '{' { return dcf_fail(p) }
+        p.at += 1
+        cp: u32 = 0
+        digits: usize = 0
+        for p.at < p.source.len && p.source[p.at] != '}' {
+          d := dcf_hex_digit(p.source[p.at])
+          if d < 0 || digits >= 6 { return dcf_fail(p) }
+          cp = (cp << 4) | #cast(u32, d)
+          digits += 1
+          p.at += 1
+        }
+        if digits == 0 || p.at >= p.source.len || p.source[p.at] != '}' { return dcf_fail(p) }
+        p.at += 1
+        if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0 || cp == 10 || cp == 13 {
+          return dcf_fail(p)
+        }
+        if !dcf_append_utf8(out, &len, cp) { return dcf_fail(p) }
+      } else {
+        return dcf_fail(p)
+      }
+      continue
+    }
+    if len >= out.len { return dcf_fail(p) }
+    out[len] = b
+    len += 1
+    p.at += 1
+  }
+  return dcf_fail(p)
+}
+
+// Parse a DCF raw string (`...`) into out, returning raw byte length.
+fn dcf_read_raw(p: *DcfParser, out: []u8, out_len: *usize) bool {
+  if p.at >= p.source.len || p.source[p.at] != '`' { return dcf_fail(p) }
+  p.at += 1
+  len: usize = 0
+  for p.at < p.source.len {
+    b := p.source[p.at]
+    if b == '`' {
+      p.at += 1
+      out_len.* = len
+      return true
+    }
+    if b == '\n' || b == '\r' || b == 0 { return dcf_fail(p) }
+    if len >= out.len { return dcf_fail(p) }
+    out[len] = b
+    len += 1
+    p.at += 1
+  }
+  return dcf_fail(p)
+}
+
+// Parse a dotted key path, pushing each segment onto p.segments.
+fn dcf_read_key_path(p: *DcfParser) bool {
+  for {
+    if p.depth >= 8 || p.at >= p.source.len { return dcf_fail(p) }
+    slot := p.depth
+    seg_len: usize = 0
+    if p.source[p.at] == '"' {
+      if !dcf_read_quoted(p, p.segments[slot][..], &seg_len) || seg_len == 0 { return dcf_fail(p) }
+    } else if dcf_is_key_start(p.source[p.at]) {
+      for p.at < p.source.len && dcf_is_key_cont(p.source[p.at]) {
+        if seg_len >= 255 { return dcf_fail(p) }
+        p.segments[slot][seg_len] = p.source[p.at]
+        seg_len += 1
+        p.at += 1
+      }
+    } else {
+      return dcf_fail(p)
+    }
+    p.seg_lens[slot] = seg_len
+    p.depth += 1
+    if p.at < p.source.len && p.source[p.at] == '.' {
+      p.at += 1
+      continue
+    }
+    return true
+  }
+}
+
+// Parse a bare word into out[..out_len.*]. Returns true on valid bare word.
+fn dcf_read_word(p: *DcfParser, out: []u8, out_len: *usize) bool {
+  if p.at >= p.source.len || !dcf_is_word_start(p.source[p.at]) { return dcf_fail(p) }
+  if p.source[p.at] == '.' && p.at + 1 < p.source.len && dcf_is_digit(p.source[p.at + 1]) {
+    return dcf_fail(p)
+  }
+  len: usize = 0
+  for p.at < p.source.len && dcf_is_word_cont(p.source[p.at]) {
+    if p.source[p.at] == '/' && p.at + 1 < p.source.len && p.source[p.at + 1] == '/' {
+      return dcf_fail(p)
+    }
+    if len >= out.len { return dcf_fail(p) }
+    out[len] = p.source[p.at]
+    len += 1
+    p.at += 1
+  }
+  if len == 0 || !dcf_is_delim(p, p.at) { return dcf_fail(p) }
+  out_len.* = len
+  return true
+}
+
+// Parse a DCF number or duration literal, writing TOML-compatible number into out.
+fn dcf_read_number_or_duration(p: *DcfParser, out: []u8, out_len: *usize) bool {
+  len: usize = 0
+  negative := false
+  if p.at < p.source.len && p.source[p.at] == '-' {
+    negative = true
+    if len >= out.len { return dcf_fail(p) }
+    out[len] = '-'
+    len += 1
+    p.at += 1
+  }
+  if p.at >= p.source.len || !dcf_is_digit(p.source[p.at]) { return dcf_fail(p) }
+  first_digit := p.source[p.at]
+  int_val: u64 = 0
+  int_overflow := false
+  int_digits: usize = 0
+  prev_underscore := false
+  for p.at < p.source.len {
+    b := p.source[p.at]
+    if dcf_is_digit(b) {
+      if int_digits == 1 && first_digit == '0' { return dcf_fail(p) }
+      if len >= out.len { return dcf_fail(p) }
+      out[len] = b
+      len += 1
+      d := #cast(u64, b - '0')
+      if int_val > (18446744073709551615 - d) / 10 {
+        int_overflow = true
+      } else {
+        int_val = int_val * 10 + d
+      }
+      int_digits += 1
+      prev_underscore = false
+      p.at += 1
+    } else if b == '_' {
+      if prev_underscore || int_digits == 0 { return dcf_fail(p) }
+      prev_underscore = true
+      p.at += 1
+    } else {
+      break
+    }
+  }
+  if prev_underscore || int_digits == 0 { return dcf_fail(p) }
+
+  has_dot := false
+  if p.at < p.source.len && p.source[p.at] == '.' {
+    has_dot = true
+    if len >= out.len { return dcf_fail(p) }
+    out[len] = '.'
+    len += 1
+    p.at += 1
+    frac_digits: usize = 0
+    prev_underscore = false
+    for p.at < p.source.len {
+      b := p.source[p.at]
+      if dcf_is_digit(b) {
+        if len >= out.len { return dcf_fail(p) }
+        out[len] = b
+        len += 1
+        frac_digits += 1
+        prev_underscore = false
+        p.at += 1
+      } else if b == '_' {
+        if prev_underscore || frac_digits == 0 { return dcf_fail(p) }
+        prev_underscore = true
+        p.at += 1
+      } else {
+        break
+      }
+    }
+    if prev_underscore || frac_digits == 0 { return dcf_fail(p) }
+  }
+
+  // Optional DCF duration suffix on a nonnegative integer (converted to milliseconds).
+  if !negative && !has_dot && p.at < p.source.len && dcf_is_alpha(p.source[p.at]) {
+    suffix_start := p.at
+    for p.at < p.source.len && dcf_is_alpha(p.source[p.at]) {
+      p.at += 1
+    }
+    if !dcf_is_delim(p, p.at) || int_overflow { return dcf_fail(p) }
+    suffix := p.source[suffix_start..p.at]
+    ms: u64 = 0
+    if buffer.equal(suffix, "ms") {
+      ms = int_val
+    } else if buffer.equal(suffix, "s") {
+      if int_val > 18446744073709551 { return dcf_fail(p) }
+      ms = int_val * 1000
+    } else if buffer.equal(suffix, "m") {
+      if int_val > 307445734561825 { return dcf_fail(p) }
+      ms = int_val * 60000
+    } else if buffer.equal(suffix, "h") {
+      if int_val > 5124095576030 { return dcf_fail(p) }
+      ms = int_val * 3600000
+    } else if buffer.equal(suffix, "d") {
+      if int_val > 213503982334 { return dcf_fail(p) }
+      ms = int_val * 86400000
+    } else if buffer.equal(suffix, "us") {
+      if int_val % 1000 != 0 { return dcf_fail(p) }
+      ms = int_val / 1000
+    } else if buffer.equal(suffix, "ns") {
+      if int_val % 1000000 != 0 { return dcf_fail(p) }
+      ms = int_val / 1000000
+    } else {
+      return dcf_fail(p)
+    }
+    w := DcfWriter{ output: out }
+    dcf_put_u64(&w, ms)
+    if w.overflow { return dcf_fail(p) }
+    out_len.* = w.used
+    return true
+  }
+
+  if !dcf_is_delim(p, p.at) { return dcf_fail(p) }
+  out_len.* = len
+  return true
+}
+
+// Parse a DCF string list (`[a, b, ...]`) into TOML string list (`["a", "b"]`).
+fn dcf_read_list(p: *DcfParser, out: []u8, out_len: *usize) bool {
+  if p.at >= p.source.len || p.source[p.at] != '[' { return dcf_fail(p) }
+  p.at += 1
+  w := DcfWriter{ output: out }
+  dcf_put(&w, '[')
+  count: usize = 0
+  for {
+    dcf_skip_ws_and_comments(p)
+    if p.at >= p.source.len { return dcf_fail(p) }
+    if p.source[p.at] == ']' {
+      p.at += 1
+      break
+    }
+    if p.source[p.at] == ',' { return dcf_fail(p) }
+    if count > 0 {
+      dcf_put_slice(&w, ", ")
+    }
+    item: [256]u8
+    item_len: usize = 0
+    if p.source[p.at] == '"' {
+      if !dcf_read_quoted(p, item[..], &item_len) { return false }
+    } else if p.source[p.at] == '`' {
+      if !dcf_read_raw(p, item[..], &item_len) { return false }
+    } else if dcf_is_word_start(p.source[p.at]) {
+      if !dcf_read_word(p, item[..], &item_len) { return false }
+    } else {
+      return dcf_fail(p)
+    }
+    dcf_put(&w, '"')
+    dcf_put_slice(&w, item[..item_len])
+    dcf_put(&w, '"')
+    count += 1
+
+    // Separator before next list item or closing ']'.
+    dcf_skip_hspace(p)
+    _ = dcf_skip_comment(p)
+    saw_sep := false
+    if p.at < p.source.len && p.source[p.at] == ',' {
+      p.at += 1
+      saw_sep = true
+    } else if p.at < p.source.len && p.source[p.at] == '\n' {
+      p.at += 1
+      p.line += 1
+      saw_sep = true
+    }
+    dcf_skip_ws_and_comments(p)
+    if p.at < p.source.len && p.source[p.at] == ']' { continue }
+    if !saw_sep { return dcf_fail(p) }
+  }
+  dcf_put(&w, ']')
+  if w.overflow { return dcf_fail(p) }
+  out_len.* = w.used
+  return true
+}
+
+// Parse any scalar/list DCF value into a TOML-compatible value slice.
+fn dcf_read_value(p: *DcfParser, out: []u8, out_len: *usize) bool {
+  if p.at >= p.source.len { return dcf_fail(p) }
+  b := p.source[p.at]
+  if b == '"' {
+    raw: [4096]u8
+    raw_len: usize = 0
+    if !dcf_read_quoted(p, raw[..], &raw_len) { return false }
+    if raw_len + 2 > out.len { return dcf_fail(p) }
+    out[0] = '"'
+    for i in 0..raw_len {
+      out[i + 1] = raw[i]
+    }
+    out[raw_len + 1] = '"'
+    out_len.* = raw_len + 2
+    return true
+  }
+  if b == '`' {
+    raw: [4096]u8
+    raw_len: usize = 0
+    if !dcf_read_raw(p, raw[..], &raw_len) { return false }
+    if raw_len + 2 > out.len { return dcf_fail(p) }
+    out[0] = '"'
+    for i in 0..raw_len {
+      out[i + 1] = raw[i]
+    }
+    out[raw_len + 1] = '"'
+    out_len.* = raw_len + 2
+    return true
+  }
+  if b == '[' { return dcf_read_list(p, out, out_len) }
+  if dcf_is_digit(b) || b == '-' { return dcf_read_number_or_duration(p, out, out_len) }
+  if dcf_is_word_start(b) {
+    word: [4096]u8
+    word_len: usize = 0
+    if !dcf_read_word(p, word[..], &word_len) { return false }
+    slice := word[..word_len]
+    if buffer.equal(slice, "true") || buffer.equal(slice, "false") {
+      if word_len > out.len { return dcf_fail(p) }
+      for i in 0..word_len {
+        out[i] = word[i]
+      }
+      out_len.* = word_len
+      return true
+    }
+    if word_len + 2 > out.len { return dcf_fail(p) }
+    out[0] = '"'
+    for i in 0..word_len {
+      out[i + 1] = word[i]
+    }
+    out[word_len + 1] = '"'
+    out_len.* = word_len + 2
+    return true
+  }
+  return dcf_fail(p)
+}
+
+fn dcf_build_header(p: *const DcfParser, section_depth: usize, out: []u8) usize {
+  w := DcfWriter{ output: out }
+  for i in 0..section_depth {
+    if i > 0 {
+      dcf_put(&w, '.')
+    }
+    seg := p.segments[i][..p.seg_lens[i]]
+    if i == 1 && buffer.equal(p.segments[0][..p.seg_lens[0]], "project") {
+      dcf_put(&w, '"')
+      dcf_put_slice(&w, seg)
+      dcf_put(&w, '"')
+    } else {
+      dcf_put_slice(&w, seg)
+    }
+  }
+  if w.overflow { return 0 }
+  return w.used
+}
+
+fn dcf_emit_header(p: *DcfParser, section_depth: usize) bool {
+  header: [512]u8
+  hlen := dcf_build_header(p, section_depth, header[..])
+  if hlen == 0 { return dcf_fail(p) }
+  if hlen == p.last_header_len && buffer.equal(p.last_header[..p.last_header_len], header[..hlen]) {
+    return true
+  }
+  for i in 0..hlen {
+    p.last_header[i] = header[i]
+  }
+  p.last_header_len = hlen
+  dcf_put(p.writer, '[')
+  dcf_put_slice(p.writer, header[..hlen])
+  dcf_put(p.writer, ']')
+  dcf_put(p.writer, '\n')
+  if p.writer.overflow { return dcf_fail(p) }
+  return true
+}
+
+fn dcf_is_container_root(name: []const u8) bool {
+  return buffer.equal(name, "keys") || buffer.equal(name, "languages") || buffer.equal(name, "place") || buffer.equal(name, "project")
+}
+
+fn dcf_parse_body(p: *DcfParser, closing_brace: bool, emitted_any: *bool) bool {
+  for {
+    dcf_skip_ws_and_comments(p)
+    if closing_brace {
+      if p.at >= p.source.len { return dcf_fail(p) }
+      if p.source[p.at] == '}' {
+        p.at += 1
+        return true
+      }
+    } else {
+      if p.at >= p.source.len { return true }
+      if p.source[p.at] == '}' { return dcf_fail(p) }
+    }
+    if p.source[p.at] == ',' { return dcf_fail(p) }
+
+    saved_depth := p.depth
+    if !dcf_read_key_path(p) { return false }
+    dcf_skip_hspace(p)
+    if p.at >= p.source.len { return dcf_fail(p) }
+
+    is_block := false
+    if p.source[p.at] == '{' {
+      is_block = true
+      p.at += 1
+    } else if p.source[p.at] == '=' {
+      p.at += 1
+      dcf_skip_hspace(p)
+      if p.at < p.source.len && p.source[p.at] == '{' {
+        is_block = true
+        p.at += 1
+      }
+    } else {
+      return dcf_fail(p)
+    }
+
+    if is_block {
+      child_any := false
+      if !dcf_parse_body(p, true, &child_any) { return false }
+      if child_any {
+        emitted_any.* = true
+      } else if !p.emit_root && p.depth > 0 {
+        // Emit header for empty leaf blocks so unknown sections are still rejected.
+        if !(p.depth == 1 && dcf_is_container_root(p.segments[0][..p.seg_lens[0]])) {
+          if !dcf_emit_header(p, p.depth) { return false }
+        }
+      }
+    } else {
+      val_buf: [4096]u8
+      val_len: usize = 0
+      if !dcf_read_value(p, val_buf[..], &val_len) { return false }
+      section_depth := p.depth - 1
+      leaf := p.segments[section_depth][..p.seg_lens[section_depth]]
+      emitted_any.* = true
+      if (p.emit_root && section_depth == 0) || (!p.emit_root && section_depth > 0) {
+        if section_depth > 0 {
+          if !dcf_emit_header(p, section_depth) { return false }
+        }
+        in_keys := section_depth > 0 && buffer.equal(p.segments[0][..p.seg_lens[0]], "keys")
+        if in_keys {
+          dcf_put(p.writer, '"')
+          dcf_put_slice(p.writer, leaf)
+          dcf_put(p.writer, '"')
+        } else {
+          dcf_put_slice(p.writer, leaf)
+        }
+        dcf_put_slice(p.writer, " = ")
+        dcf_put_slice(p.writer, val_buf[..val_len])
+        dcf_put(p.writer, '\n')
+        if p.writer.overflow { return dcf_fail(p) }
+      }
+    }
+    p.depth = saved_depth
+
+    // Require separator (comma, newline, or end of block/document) before next member.
+    dcf_skip_hspace(p)
+    _ = dcf_skip_comment(p)
+    saw_sep := false
+    if p.at < p.source.len && p.source[p.at] == ',' {
+      p.at += 1
+      saw_sep = true
+      dcf_skip_hspace(p)
+      _ = dcf_skip_comment(p)
+      if p.at < p.source.len && p.source[p.at] == '\n' {
+        p.at += 1
+        p.line += 1
+      }
+    } else if p.at < p.source.len && p.source[p.at] == '\n' {
+      p.at += 1
+      p.line += 1
+      saw_sep = true
+    }
+    if !saw_sep {
+      dcf_skip_hspace(p)
+      if closing_brace {
+        if p.at < p.source.len && p.source[p.at] == '}' { continue }
+      } else {
+        if p.at >= p.source.len { continue }
+      }
+      return dcf_fail(p)
+    }
+  }
+}
+
+pub fn normalize_dcf(source: []const u8, output: []u8) DcfResult {
+  writer := DcfWriter{ output: output }
+  // Pass 1: validate entire DCF document and emit top-level keys first.
+  pass1 := DcfParser{ source: source, line: 1, emit_root: true, writer: &writer }
+  any1 := false
+  if !dcf_parse_body(&pass1, false, &any1) {
+    return DcfResult{ ok: false, error_line: pass1.error_line }
+  }
+  // Pass 2: emit all sectioned keys and blocks in file order.
+  pass2 := DcfParser{ source: source, line: 1, emit_root: false, writer: &writer }
+  any2 := false
+  if !dcf_parse_body(&pass2, false, &any2) {
+    return DcfResult{ ok: false, error_line: pass2.error_line }
+  }
+  return DcfResult{ ok: true, length: writer.used, error_line: 0 }
+}

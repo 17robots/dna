@@ -2,10 +2,19 @@
 
 ## Settings and fonts
 
-Copy [config.example.toml](../config.example.toml) to `~/.config/dna/config.toml`.
-`XDG_CONFIG_HOME` and `DNA_CONFIG` override this location. Config is loaded at
-startup; `:config-reload` applies edits without restarting. `:config` opens an
-existing config file. DNA does not create or overwrite your personal config.
+Copy [config.example.dcf](../config.example.dcf) to `~/.config/dna/config.dcf`
+(or run `dna --init-config` to scaffold a starter file without overwriting),
+validated by [config.schema.dcf](../config.schema.dcf) via `dcf check` and `dcf lsp`,
+or copy [config.example.toml](../config.example.toml) to `~/.config/dna/config.toml`.
+Custom theme files also support both `.dcf` (see [theme.schema.dcf](../theme.schema.dcf))
+and `.toml`. When both exist, `config.dcf` takes priority (and in projects, `dna.dcf`
+takes priority over `dna.toml`). `XDG_CONFIG_HOME` and `DNA_CONFIG` override the global
+location. Config is loaded at startup; `:config-check` validates config files without
+mutating active settings, `:config-reload` applies edits without restarting, and
+`:config` opens an existing config file. DNA does not overwrite your personal config.
+`:format` (and `=` in Helix mode) formats via the active LSP server when available,
+and falls back to `dyn fmt -` for Dyn and `dcf fmt -` for DCF when no custom formatter
+is configured.
 
 ### Modules and build profiles
 

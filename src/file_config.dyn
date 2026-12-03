@@ -94,11 +94,15 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
   if app.configuration.global_source_ready {
     global_text = app.configuration.global_source[..app.configuration.global_source_length]
   } else if app.configuration.path_length > 0 {
-    gmeta := files.metadata(app.configuration.path[..app.configuration.path_length]) catch fs.Metadata{}
+    gpath := app.configuration.path[..app.configuration.path_length]
+    gmeta := files.metadata(gpath) catch fs.Metadata{}
     if gmeta.mode != 0 {
       empty: []u8
-      read := fs.read_all(app.scratch, app.configuration.path[..app.configuration.path_length], 16384) catch empty
-      global_text = read
+      read := fs.read_all(app.scratch, gpath, 16384) catch empty
+      prepared_global := config_prepare_source(app, gpath, read)
+      if prepared_global.ok {
+        global_text = prepared_global.text
+      }
     }
   }
   if !settings.parse_layer(global_text, global, &global_layer) {
@@ -128,10 +132,10 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
 
   file_config_editorconfig(app, config, absolute, &global_layer)
 
-  // The dna.toml nearest the file, which need not be the project's.
+  // The dna.dcf or dna.toml nearest the file, which need not be the project's.
   directory := file_config_directory(absolute)
   project: [4096]u8
-  project_path := file_config_find_upward(directory, "dna.toml", project[..])
+  project_path := file_config_find_project_upward(directory, project[..])
   if project_path.len > 0 && !buffer.equal(project_path, app.configuration.path[..app.configuration.path_length]) {
     empty_proj: []u8
     read := fs.read_all(app.scratch, project_path, 16384) catch empty_proj
@@ -142,7 +146,8 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
       layer := settings.Layer{ project: true, trusted: trust_check(app, project_path, read) }
       layer.locks = global_layer.locks
       layer.lock_count = global_layer.lock_count
-      if settings.parse_layer(read, layered, &layer) {
+      prepared_proj := config_prepare_source(app, project_path, read)
+      if prepared_proj.ok && settings.parse_layer(prepared_proj.text, layered, &layer) {
         file_config_layer(config, layered, filetype, .Project)
         config.project_length = copy_text(config.project[..], project_path)
       }
@@ -303,14 +308,17 @@ fn file_config_directory(absolute: []const u8) []const u8 {
   }
   return absolute[..end]
 }
-fn file_config_find_upward(directory: []const u8, name: []const u8, output: []u8) []const u8 {
+fn file_config_find_project_upward(directory: []const u8, output: []u8) []const u8 {
+  names: [2][]const u8 = ["dna.dcf", "dna.toml"]
   length := directory.len
   for {
-    used := copy_text(output[..4000], directory[..length])
-    add_text(output, &used, "/")
-    add_text(output, &used, name)
-    info := files.metadata(output[..used]) catch fs.Metadata{}
-    if (info.mode & 61440) == 32768 { return output[..used] }
+    for name in names {
+      used := copy_text(output[..4000], directory[..length])
+      add_text(output, &used, "/")
+      add_text(output, &used, name)
+      info := files.metadata(output[..used]) catch fs.Metadata{}
+      if (info.mode & 61440) == 32768 { return output[..used] }
+    }
     if length == 0 { return output[..0] }
     length -= 1
     for length > 0 && directory[length] != '/' {
@@ -319,11 +327,14 @@ fn file_config_find_upward(directory: []const u8, name: []const u8, output: []u8
   }
   return output[..0]
 }
-fn file_config_source_name(source: ConfigSource) []const u8 {
+fn file_config_source_name(config: *const FileConfig, source: ConfigSource) []const u8 {
   case source {
     .Global => { return "global" }
     .EditorConfig => { return ".editorconfig" }
-    .Project => { return "dna.toml" }
+    .Project => {
+      if settings.is_dcf_path(config.project[..config.project_length]) { return "dna.dcf" }
+      return "dna.toml"
+    }
     .Section => { return "[project] section" }
     .Session => { return ":set" }
   }
@@ -335,7 +346,11 @@ fn file_config_report(app: *App, report: []u8, used: *usize) {
   config := file_config(app, slot)
   add_text(report, used, "\nThis file: ")
   add_text(report, used, config.path[..config.path_length])
-  add_text(report, used, "\n  dna.toml: ")
+  if settings.is_dcf_path(config.project[..config.project_length]) {
+    add_text(report, used, "\n  dna.dcf: ")
+  } else {
+    add_text(report, used, "\n  dna.toml: ")
+  }
   if config.project_length == 0 {
     add_text(report, used, "none")
   } else {
@@ -347,7 +362,7 @@ fn file_config_report(app: *App, report: []u8, used: *usize) {
   add_number(report, used, indent_width(app))
   if config.indent_explicit {
     add_text(report, used, " (")
-    add_text(report, used, file_config_source_name(config.sources[0]))
+    add_text(report, used, file_config_source_name(config, config.sources[0]))
     add_text(report, used, ")")
   } else {
     add_text(report, used, " (guessed or global)")
@@ -379,7 +394,7 @@ fn file_config_report(app: *App, report: []u8, used: *usize) {
       }
     }
     add_text(report, used, " (")
-    add_text(report, used, file_config_source_name(config.sources[index + 1]))
+    add_text(report, used, file_config_source_name(config, config.sources[index + 1]))
     add_text(report, used, ")")
   }
 }

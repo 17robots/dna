@@ -27,8 +27,8 @@ struct ConfigurationState {
   place_overrides_length: usize,
   // Bumped by every reload; per-file settings resolve again after it.
   file_generation: u64,
-  // Last accepted global source; invalid disk edits must not change file rules.
-  global_source: [16384]u8,
+  // Last accepted global source (normalized when loaded from .dcf); invalid disk edits must not change file rules.
+  global_source: [32768]u8,
   global_source_length: usize,
   global_source_ready: bool,
 }
@@ -75,7 +75,93 @@ fn config_location(app: *App) {
     app.configuration.path_length = copy_text(app.configuration.path[..], home)
     add_text(app.configuration.path[..], &app.configuration.path_length, "/.config")
   }
+  base_length := app.configuration.path_length
+  add_text(app.configuration.path[..], &app.configuration.path_length, "/dna/config.dcf")
+  dcf_meta := files.metadata(app.configuration.path[..app.configuration.path_length]) catch fs.Metadata{}
+  if (dcf_meta.mode & 61440) == 32768 { return }
+  app.configuration.path_length = base_length
   add_text(app.configuration.path[..], &app.configuration.path_length, "/dna/config.toml")
+}
+
+struct PreparedConfig {
+  ok: bool,
+  text: []const u8,
+  error_line: usize,
+}
+
+fn config_prepare_source(app: *App, path: []const u8, raw: []const u8) PreparedConfig {
+  if raw.len == 0 || !settings.is_dcf_path(path) { return PreparedConfig{ ok: true, text: raw } }
+  normalized := mem.push_bytes(app.scratch, 32768)
+  if normalized.len < 32768 { return PreparedConfig{ ok: false, error_line: 1 } }
+  res := settings.normalize_dcf(raw, normalized)
+  if !res.ok { return PreparedConfig{ ok: false, error_line: res.error_line } }
+  return PreparedConfig{ ok: true, text: normalized[..res.length] }
+}
+fn config_check(app: *App) {
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  parsed := settings.Settings{}
+  settings.defaults(&parsed)
+  global_layer := settings.Layer{}
+  if app.configuration.path_length > 0 {
+    path := app.configuration.path[..app.configuration.path_length]
+    meta := files.metadata(path) catch fs.Metadata{}
+    if meta.mode != 0 {
+      read := fs.read_all(app.scratch, path, 16384) catch {
+        notice(app, "Config check failed: cannot read global config (max 16 KiB).")
+        return
+      }
+      prepared := config_prepare_source(app, path, read)
+      if !prepared.ok {
+        msg: [256]u8
+        used: usize = 0
+        add_text(msg[..], &used, "Invalid global config at line ")
+        add_number(msg[..], &used, prepared.error_line)
+        add_text(msg[..], &used, ".")
+        notice(app, msg[..used])
+        return
+      }
+      if !settings.parse_layer(prepared.text, &parsed, &global_layer) {
+        msg: [256]u8
+        used: usize = 0
+        add_text(msg[..], &used, "Invalid global config at line ")
+        add_number(msg[..], &used, parsed.error_line)
+        add_text(msg[..], &used, ".")
+        notice(app, msg[..used])
+        return
+      }
+    }
+  }
+  if app.project_config.path_length > 0 {
+    ppath := app.project_config.path[..app.project_config.path_length]
+    pread := fs.read_all(app.scratch, ppath, 16384) catch {
+      notice(app, "Config check failed: cannot read project config (max 16 KiB).")
+      return
+    }
+    pprepared := config_prepare_source(app, ppath, pread)
+    if !pprepared.ok {
+      msg: [256]u8
+      used: usize = 0
+      add_text(msg[..], &used, "Invalid project config at line ")
+      add_number(msg[..], &used, pprepared.error_line)
+      add_text(msg[..], &used, ".")
+      notice(app, msg[..used])
+      return
+    }
+    player := settings.Layer{ project: true, trusted: true }
+    player.locks = global_layer.locks
+    player.lock_count = global_layer.lock_count
+    if !settings.parse_layer(pprepared.text, &parsed, &player) {
+      msg: [256]u8
+      used: usize = 0
+      add_text(msg[..], &used, "Invalid project config at line ")
+      add_number(msg[..], &used, parsed.error_line)
+      add_text(msg[..], &used, ".")
+      notice(app, msg[..used])
+      return
+    }
+  }
+  notice(app, "Configuration OK.")
 }
 fn config_open_font(app: *const App, typography: *const Typography, path: *const u8, points: f32, startup: bool) rawptr {
   length := c.string_length(path, 4096)
@@ -121,29 +207,44 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
       return
     }
   }
+  prepared := config_prepare_source(app, path, read)
+  if !prepared.ok {
+    message: [256]u8
+    used: usize = 0
+    add_text(message[..], &used, "Invalid config at line ")
+    add_number(message[..], &used, prepared.error_line)
+    add_text(message[..], &used, ". Settings unchanged; check config.example.dcf.")
+    notice(app, message[..used])
+    return
+  }
+  source := prepared.text
   parsed := settings.Settings{}
   settings.defaults(&parsed)
   global_layer := settings.Layer{}
-  if !settings.parse_layer(read, &parsed, &global_layer) {
+  if !settings.parse_layer(source, &parsed, &global_layer) {
     message: [256]u8
     used: usize = 0
     add_text(message[..], &used, "Invalid config at line ")
     add_number(message[..], &used, parsed.error_line)
-    add_text(message[..], &used, ". Settings unchanged; check config.example.toml.")
+    if settings.is_dcf_path(path) {
+      add_text(message[..], &used, ". Settings unchanged; check config.example.dcf.")
+    } else {
+      add_text(message[..], &used, ". Settings unchanged; check config.example.toml.")
+    }
     notice(app, message[..used])
     return
   }
   project_config_find(app)
   if !project_config_apply(app, &parsed, &global_layer) {
-    // An invalid dna.toml leaves the global settings alone.
+    // An invalid dna.dcf/dna.toml leaves the global settings alone.
     settings.defaults(&parsed)
     retry_layer := settings.Layer{}
-    _ = settings.parse_layer(read, &parsed, &retry_layer)
+    _ = settings.parse_layer(source, &parsed, &retry_layer)
   }
   if app.project_config.path_length > 0 {
     app.project_config.stamp_ready = file_stamp(&app.project_config.path[0], &app.project_config.stamp[0]) != 0
   }
-  project_sections_apply(app, &parsed, &global_layer, read)
+  project_sections_apply(app, &parsed, &global_layer, source)
   // :set values for this session apply last; locks still hold.
   if app.configuration.overrides_length > 0 || app.configuration.module_overrides_length > 0 || app.configuration.place_overrides_length > 0 {
     overrides := mem.push_bytes(app.scratch, 8192)
@@ -278,7 +379,7 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     parsed.document_padding = 0.0
   }
   // Copy settings, then rebind borrowed strings to App-owned storage.
-  app.configuration.global_source_length = copy_text(app.configuration.global_source[..], read)
+  app.configuration.global_source_length = copy_text(app.configuration.global_source[..], source)
   app.configuration.global_source_ready = true
   app.config = parsed
   modules_validate(app)
@@ -709,13 +810,20 @@ fn config_watch(app: *App, typography: *Typography) bool {
       }
     }
   } else if project.root_length > 0 {
-    // A dna.toml created in the project directory after startup.
+    // A dna.dcf or dna.toml created in the project directory after startup.
     created: [4200]u8
     created_length := copy_text(created[..], project.root[..project.root_length])
-    add_text(created[..], &created_length, "/dna.toml")
+    base_len := created_length
+    add_text(created[..], &created_length, "/dna.dcf")
     created_stamp: [6]u64
     if file_stamp(&created[0], &created_stamp[0]) != 0 {
       changed = true
+    } else {
+      created_length = base_len
+      add_text(created[..], &created_length, "/dna.toml")
+      if file_stamp(&created[0], &created_stamp[0]) != 0 {
+        changed = true
+      }
     }
   }
   for index in 0..6 {

@@ -1,9 +1,13 @@
 # Plugin sandbox design
 
-Status: proposal, not implemented. Today a plugin is a separate process that
-runs with the user's full filesystem and network access; DNA's permissions
-(`document.read`, `document.write`, `buffer.create`) only govern the editor
-API. This document describes how to confine the process itself.
+Status: baseline Linux confinement implemented (`src/native/dyn/process_linux.dyn`);
+manifest `sandbox` opt-in grants, seccomp backstop, macOS Seatbelt, and Windows
+AppContainer remain planned. On Linux kernels with Landlock (5.13+; TCP blocking
+on ABI v4 / 6.7+), every plugin spawned via `dna_plugin_open` runs with
+`PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE = 0`, read-only access to its own directory
+and system runtime paths, no filesystem writes (other than `/dev/null`), and no
+TCP network access (ABI v4+). This document describes the full cross-platform
+sandbox design.
 
 ## Goals
 

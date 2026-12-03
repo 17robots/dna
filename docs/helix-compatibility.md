@@ -246,7 +246,7 @@ start, so they can respond only with a message.
 
 | Keys | Why |
 | --- | --- |
-| `=` | Not implemented: Helix formats the selection through the language server's range formatting. Use `:format` for the configured formatter. |
+| `=` | Formats the buffer through the active language server (`textDocument/formatting`), falling back to the configured external formatter (`:format`). |
 | `<C-c>` | Intentional difference: Ctrl-C copies in DNA. Use `:comment` or `Space c` to toggle comments. |
 | `i <C-s>` | Works, with nothing to see: it closes the current undo step. |
 | `*`, `<A-*>` | Work, with nothing to see: they set the search pattern for `n` / `N` (the `* n` row responds). |
