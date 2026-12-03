@@ -34,7 +34,9 @@ with tempfile.TemporaryDirectory(prefix='dna-entrance-event-',dir=ROOT/'build') 
 '''+s[end:]
  s+='\nentrance_event_callback:fn()\npub fn entrance_event_setup(callback:fn()){entrance_event_callback=callback}\n'
  gui.write_text(s)
- env=dict(os.environ,DYN_EDITOR_SMOKE='1',DNA_DEFAULT_SERVERS='0',DNA_RECOVERY='0',DNA_CONFIG=str(work/'missing.toml'),XDG_CONFIG_HOME=str(work/'config'),XDG_STATE_HOME=str(work/'state'))
+ # The probe owns the clock and presents nothing: motion follows its clock,
+ # not window-system frame signals (DNA_FRAME_SIGNAL=0).
+ env=dict(os.environ,DYN_EDITOR_SMOKE='1',DNA_FRAME_SIGNAL='0',DNA_DEFAULT_SERVERS='0',DNA_RECOVERY='0',DNA_CONFIG=str(work/'missing.toml'),XDG_CONFIG_HOME=str(work/'config'),XDG_STATE_HOME=str(work/'state'))
  for mode in os.environ.get('DNA_SMOKE_MODES','debug release').split():
   binary=work/'editor'
   subprocess.run([sys.executable,str(ROOT/'scripts/build_native.py'),'--source',str(stage),'--mode',mode,'--output',str(binary)],check=True,stdout=subprocess.DEVNULL)

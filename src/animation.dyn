@@ -11,9 +11,12 @@ struct Animation {
   directory: AnimatedView,
   popup: motion.Tween,
   epoch: u64,
+  epoch_ns: i64,
   clock_ready: bool,
   frame: u64,
   frame_ns: i64,
+  // When the previous frame of any kind started (monotonic ns).
+  drawn_ns: i64,
   view_revision: u64,
   reset: bool,
   active: bool,
@@ -57,6 +60,7 @@ fn animation_time(previous, wall, refresh: f32, answering: bool) f32 {
 fn animation_begin(app: *App, typography: *Typography, width: i32, height: i32) {
   state := &app.view.animation
   ticks := platform.ticks()
+  clock := time.monotonic()
   state.geometry_elapsed = 8.0
   if state.geometry_active && ticks >= state.frame {
     state.geometry_elapsed = #cast(f32, ticks - state.frame)
@@ -69,8 +73,44 @@ fn animation_begin(app: *App, typography: *Typography, width: i32, height: i32) 
   // idle tweens and springs ignore their old timestamps.
   if !state.clock_ready || ticks < state.epoch || (!state.active && ticks - state.epoch > 60000) {
     state.epoch = ticks
+    state.epoch_ns = clock
     state.clock_ready = true
     state.now = -1000000.0
+  }
+  wall := #cast(f32, ticks - state.epoch)
+  lead: f32 = 0.0
+  timing := platform.FrameTiming{}
+  // A frame that takes a refresh of its own advances motion by a refresh.
+  // Others replace the frame waiting for that refresh and keep its time.
+  slot := !answering_input(app)
+  if app.view.frame_signal {
+    // Any frame drawn once the signal arrived takes the next refresh, input
+    // or not; frames drawn before it replace the pending one. A window
+    // system that stopped signaling still advances after a while.
+    // Presentation feedback gives the refresh period and how far ahead this
+    // frame will be shown, on the refresh grid, so motion steps match the
+    // screen; signal intervals give the period otherwise.
+    timing = platform.frame_timing()
+    replaced := app.view.frame_replaced_ns != 0 && clock >= app.view.frame_replaced_ns
+    slot = platform.frame_due(&timing) || replaced || clock - state.frame_ns >= #cast(i64, FrameSignalPatience) * 1000000
+    if slot {
+      app.view.frame_replaced_ns = 0
+    } else if app.view.frame_replaced_ns == 0 {
+      app.view.frame_replaced_ns = replaced_signal_ns(&timing, signal_period_ns(&app.view, &timing), state.drawn_ns)
+    }
+    frame_learn(&app.view, &timing)
+    if timing.refresh_ns <= 0 && timing.signal_ns != 0 {
+      refresh_observe(&app.view, timing.signal_ns)
+    }
+    // Switch to the presented grid while nothing moves, never mid-motion.
+    if !state.active && app.view.frame_delay_ns != 0 {
+      app.view.frame_lead_ready = true
+    }
+    if app.view.frame_lead_ready {
+      lead = frame_lead_ms(&app.view, &timing, clock)
+    }
+    // Whole milliseconds would jitter against the refresh grid.
+    wall = #cast(f32, clock - state.epoch_ns) / 1000000.0
   }
   // The measured refresh when presents have shown it; native backends do
   // not report the display mode, so refresh_ms may be a 60 Hz guess.
@@ -78,11 +118,17 @@ fn animation_begin(app: *App, typography: *Typography, width: i32, height: i32) 
   if app.view.vblank_period > 2.0 {
     refresh = app.view.vblank_period
   }
-  state.now = animation_time(state.now, #cast(f32, ticks - state.epoch), refresh, answering_input(app))
+  if timing.refresh_ns > 0 {
+    refresh = #cast(f32, timing.refresh_ns) / 1000000.0
+  }
+  state.now = animation_time(state.now, wall + lead, refresh, !slot)
   state.frame = ticks
-  // Input frames do not take an animation frame's refresh.
-  if !answering_input(app) {
-    state.frame_ns = time.monotonic()
+  state.drawn_ns = clock
+  if slot {
+    state.frame_ns = clock
+    if app.view.frame_signal {
+      frame_start(&app.view, &timing, clock)
+    }
   }
   state.active = false
   state.resized = state.width != width || state.height != height

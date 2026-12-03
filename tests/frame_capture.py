@@ -447,9 +447,8 @@ def stage_sources(stage, source=None):
   }
   window_api.swap''')
     text = patched(text, 'fn gui_poll(event: *Event) bool {\n', 'fn gui_poll(event: *Event) bool {\n  if capture_step(event) { return true }\n')
-    text = patched(text, 'fn gui_wait_timeout(event: *Event, milliseconds: i32) bool {\n  if gui_poll(event) { return true }\n  window_api.wait(&native_gui.window, milliseconds)',
-                   '''fn gui_wait_timeout(event: *Event, milliseconds: i32) bool {
-  if gui_poll(event) { return true }
+    text = patched(text, '  if after.signaled != before.signaled { return false }\n  window_api.wait(&native_gui.window, milliseconds)',
+                   '''  if after.signaled != before.signaled { return false }
   limit := milliseconds
   due := capture_due_in()
   if due >= 0 && (limit < 0 || due < #cast(i64, limit)) {

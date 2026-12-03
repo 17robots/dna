@@ -234,6 +234,10 @@ fn animation_interval(app: *const App) u64 {
 // waits briefly or not at all. Without a measured phase, use the interval.
 fn animation_wait_ms(app: *const App, now: u64) i32 {
   view := &app.view
+  if view.frame_signal {
+    timing := platform.frame_timing()
+    return signal_wait_ms(&timing, view.animation.frame, now, app.config.frame_interval_ms, replaced_wait_ms(view.frame_replaced_ns, time.monotonic()))
+  }
   // Input frames present without vsync; the next animation frame turns it
   // back on, so the measured phase still applies after them.
   if view.vsync_supported {
@@ -265,12 +269,96 @@ fn refresh_phase_wait(vblank_ns: i64, period_ms: f32, frame_ns, clock: i64) i32 
   if remaining <= 500000 { return 0 }
   return #cast(i32, (remaining + 999999) / 1000000)
 }
+// Patience for a window system that stops signaling, as compositors do for
+// hidden windows: motion still advances a few times a second and finishes.
+const FrameSignalPatience: u64 = 250
+// Milliseconds until the next animation frame with a frame signal: 0 once the
+// window system asked for it, or once a replaced frame's signal was due
+// (replaced: milliseconds until then, -1 for none), and the configured floor
+// since the previous frame has passed. A signal's arrival wakes the wait, so
+// nothing polls meanwhile.
+fn signal_wait_ms(timing: *const platform.FrameTiming, previous: u64, now: u64, floor: f32, replaced: i32) i32 {
+  rest := deadline_wait(now, previous + #cast(u64, floor), 2147483647)
+  if platform.frame_due(timing) { return rest }
+  patience := deadline_wait(now, previous + FrameSignalPatience, 2147483647)
+  if replaced < 0 || replaced >= patience { return patience }
+  if replaced > rest { return replaced }
+  return rest
+}
+// Whole milliseconds from clock until a replaced frame's signal was due:
+// -1 without one, 0 once it is.
+fn replaced_wait_ms(replaced_ns, clock: i64) i32 {
+  if replaced_ns == 0 { return -1 }
+  if replaced_ns <= clock { return 0 }
+  return #cast(i32, (replaced_ns - clock + 999999) / 1000000)
+}
+// The compositor's refresh period: from presentation feedback, else measured
+// from signal intervals; zero when neither is known.
+fn signal_period_ns(view: *const Views, timing: *const platform.FrameTiming) i64 {
+  if timing.refresh_ns > 0 { return timing.refresh_ns }
+  if view.vblank_period > 2.0 { return #cast(i64, view.vblank_period * 1000000.0) }
+  return 0
+}
+// When the signal requested by a frame drawn at drawn would have come: the
+// first compositor repaint after it on the grid of the latest signal, plus an
+// eighth of a refresh so a signal that comes on time still leads. Without
+// this, a frame drawn just before that signal (a held key's repeat) pushes
+// the next animation frame a whole refresh later, and the screen repeats a
+// frame. Zero without a signal or a known period.
+fn replaced_signal_ns(timing: *const platform.FrameTiming, period, drawn: i64) i64 {
+  since := drawn - timing.signal_ns
+  if timing.signal_ns == 0 || period <= 0 || since < 0 { return 0 }
+  return timing.signal_ns + (since / period + 1) * period + period / 8
+}
+// The compositor repaint a frame drawn at clock follows: the latest frame
+// signal, or after a pause the repaint that signal's refresh grid puts last
+// before clock. It keeps one phase against the display however late in its
+// refresh the frame starts. Zero without a signal or a known refresh.
+fn frame_anchor(timing: *const platform.FrameTiming, clock: i64) i64 {
+  period := timing.refresh_ns
+  since := clock - timing.signal_ns
+  if timing.signal_ns == 0 || period <= 0 || since < 0 { return 0 }
+  return timing.signal_ns + since / period * period
+}
+// A frame that takes a refresh starts: remember the repaint it follows under
+// the id its present takes.
+fn frame_start(view: *Views, timing: *const platform.FrameTiming, clock: i64) {
+  id := timing.frame + 1
+  view.frame_ids[id % 8] = id
+  view.frame_starts[id % 8] = frame_anchor(timing, clock)
+}
+// The latest shown frame that took its own refresh gives the delay from a
+// frame's anchor to the screen. Frames that replaced another are not learned.
+fn frame_learn(view: *Views, timing: *const platform.FrameTiming) {
+  id := timing.presented
+  if id == 0 || id == view.frame_learned { return }
+  view.frame_learned = id
+  if view.frame_ids[id % 8] != id || view.frame_starts[id % 8] == 0 { return }
+  delay := timing.shown_ns - view.frame_starts[id % 8]
+  if delay > 0 && delay < 250000000 {
+    view.frame_delay_ns = delay
+  }
+}
+// Milliseconds from clock until a frame started now reaches the screen, on
+// the refresh grid of presentation feedback; 0 when that is unknown.
+fn frame_lead_ms(view: *const Views, timing: *const platform.FrameTiming, clock: i64) f32 {
+  anchor := frame_anchor(timing, clock)
+  if view.frame_delay_ns == 0 || anchor == 0 { return 0.0 }
+  shown := platform.frame_refresh_near(timing, anchor + view.frame_delay_ns)
+  if shown == 0 { return 0.0 }
+  return #cast(f32, shown - clock) / 1000000.0
+}
 // A present that waited under vsync returned at a display refresh: record
 // that phase, and the refresh period from successive waits (a wait may span
 // several refreshes; native backends do not report the display mode).
 fn present_observe(app: *App, started, finished: i64) {
   view := &app.view
   if !view.vsync || finished - started < 1000000 { return }
+  refresh_observe(view, finished)
+}
+// A display refresh seen at finished: keep its phase, and refine the refresh
+// period from the time since the previous one.
+fn refresh_observe(view: *Views, finished: i64) {
   if view.vblank_ns != 0 && finished > view.vblank_ns {
     estimate := view.vblank_period
     if estimate <= 0.0 {
