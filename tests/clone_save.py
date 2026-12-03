@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='dna-clone-save-') as directory:
     files_path = stage/'files/files.dyn'
     source = files_path.read_text()
     for old, new in (('job.same && dna_fs.WholeFileClones', 'job.same'),
-                     ('Mapper{map: dna_fs.map_file, unmap: dna_fs.unmap_file}', 'Mapper{map: test_map, unmap: test_unmap}'),
+                     ('Mapper{ map: dna_fs.map_file, unmap: dna_fs.unmap_file }', 'Mapper{ map: test_map, unmap: test_unmap }'),
                      ('fs.clone_file(&origin, temporary, scratch)', 'test_clone(&origin, temporary, scratch)'),
                      ('fs.write(file, source.bytes)', 'test_write(file, source.bytes)'),
                      ('fs.seek(file, #cast(isize, next), 0)', 'test_seek(file, #cast(isize, next), 0)'),
