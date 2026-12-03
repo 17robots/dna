@@ -118,6 +118,8 @@ CASES={
  scroll_y:f32=0.0
  cursor_width:f32=8.0
  focused:=true
+ caret_screen_x:=origin+caret_x-app.view.scroll_x
+ caret_screen_y:=margin+caret_y-app.view.scroll_y
 '''+primary+'''}
 fn main() {
  app:=App{}
@@ -258,9 +260,18 @@ CASES['scroll_continuation']='''fn main() {
  animated_scroll(&app,&visual,160.0,200.0,500.0,false)
  if visual.x.value<=first_x || visual.x.value>=160.0 || !visual.x.active {#panic("unchanged horizontal target truncates scroll on second frame")}
  if visual.y.value<=first_y || visual.y.value>=200.0 || !visual.y.active {#panic("unchanged vertical target truncates scroll on second frame")}
+ // A held key retargets by a line per repeat: the glide continues from
+ // where it is, with its velocity, instead of jumping a line per key.
+ before_x:=visual.x.value
+ before_y:=visual.y.value
  app.view.animation.now=16.0
  animated_scroll(&app,&visual,170.0,220.0,500.0,false)
- if visual.x.value!=170.0 || visual.y.value!=220.0 || visual.x.active || visual.y.active {#panic("small navigation steps must still snap immediately")}
+ if visual.x.value<=before_x || visual.x.value>=170.0 || visual.y.value<=before_y || visual.y.value>=220.0 || !visual.y.active {#panic("small scroll steps must glide continuously")}
+ for frame in 0..40 {
+  app.view.animation.now=16.0+#cast(f32,frame+1)*16.0
+  animated_scroll(&app,&visual,170.0,220.0,500.0,false)
+ }
+ if visual.x.value!=170.0 || visual.y.value!=220.0 || visual.y.active {#panic("small scroll steps must settle exactly")}
  // A distant jump starts near its destination, then preserves that short glide.
  app.view.animation.now=24.0
  animated_scroll(&app,&visual,170.0,2000.0,500.0,false)
