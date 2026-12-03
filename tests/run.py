@@ -85,6 +85,7 @@ CHECKS = [
     'tests/tui_storage.py',
     'tests/line_layout_reuse.py',
     'tests/motion_policy.py',
+    'tests/motion_smoothness.py',
     'tests/surface_entrance_policy.py',
     'tests/popup_surface_policy.py',
     'tests/popup_surface_motion.py',
