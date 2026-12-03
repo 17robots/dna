@@ -117,6 +117,7 @@ fn syntax_snapshot_collect() {}
 fn syntax_stream(handle:rawptr,request:*const SyntaxStream) i32 { probe_updates+=1 return 0 }
 fn syntax_stream_needed(handle:rawptr,revision:u64) i32 { return 0 }
 struct SyntaxChange { revision:u64, low, old_high, high, old_length, row, column:u32 }
+struct SyntaxKeep { low, old_high, high, old_length, line_low, line_high:u32 }
 struct DiskWatch { identity,epoch:u64, path:[4096]u8,length:usize, dirty,ready:bool,next:*Slot }
 struct DiskState { worker:rawptr,retry:bool,first,last:*Slot, initialized:bool }
 struct SyntaxState { first,filetype_first,filetype_last:*Slot }
@@ -169,6 +170,10 @@ fn syntax_update_begin(handle:rawptr,length:u32,revision:u64) *u8 {probe_updates
 fn syntax_update_commit(handle:rawptr,length:u32,revision:u64,hint:*const SyntaxChange) {}
 fn syntax_update_changed(handle:rawptr,text:*const u8,length:u32,revision:u64,hint:*const SyntaxChange) {probe_updates+=1}
 fn syntax_colors(handle:rawptr,colors:*u8,length:u32,revision:u64) i32 {
+ if probe_colors_ready {return 1}
+ return 0
+}
+fn syntax_colors_kept(handle:rawptr,colors:*u8,length:u32,revision:u64,keep:*const SyntaxKeep) i32 {
  if probe_colors_ready {return 1}
  return 0
 }

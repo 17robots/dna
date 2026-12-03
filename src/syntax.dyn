@@ -50,6 +50,10 @@ fn syntax_snapshot_collect() {
   }
 }
 extern fn syntax_colors "dna_syntax_colors"(syntax: rawptr, output: *u8, length: u32, revision: u64) i32
+// The shown colors' revision maps onto the new one through this edit;
+// [line_low, line_high) are the whole lines it touched.
+struct SyntaxKeep { low, old_high, high, old_length, line_low, line_high: u32 }
+extern fn syntax_colors_kept "dna_syntax_colors_kept"(syntax: rawptr, output: *u8, length: u32, revision: u64, keep: *const SyntaxKeep) i32
 extern fn syntax_close "dna_syntax_close"(syntax: rawptr)
 extern fn syntax_retire "dna_syntax_retire"(syntax: rawptr) i32
 extern fn syntax_collect "dna_syntax_collect"(wait: i32)
@@ -213,12 +217,25 @@ fn syntax_slot_tick(app: *App, slot: *Slot) bool {
   if doc.length >= buffer.LargeFile { return syntax_window_tick(slot) }
   if slot.syntax_revision == doc.revision { return false }
   change := buffer.changes_since(doc, slot.syntax_revision)
-  if change.found && change.old_length < buffer.LargeFile {
-    row := buffer.row_at(doc, change.low)
+  mapped := change.found && change.old_length < buffer.LargeFile
+  row: usize = 0
+  if mapped {
+    row = buffer.row_at(doc, change.low)
     hint := SyntaxChange{ revision: slot.syntax_revision, low: #cast(u32, change.low), old_high: #cast(u32, change.old_high), high: #cast(u32, change.high), old_length: #cast(u32, change.old_length), row: #cast(u32, row), column: #cast(u32, (change.low - buffer.row_start(doc, row))) }
     syntax_copy(slot.syntax, doc, &hint)
   } else {
     syntax_copy(slot.syntax, doc, nil)
+  }
+  // slot.colors still shows the old revision. Unfinished code on the edited
+  // lines must not recolor the others, so the worker keeps their colors while
+  // the new tree has a syntax error between the edit and the lines it changed.
+  if mapped && slot.syntax_revision != 0 && change.old_length < slot.colors.len && change.low <= change.high && change.high <= doc.length {
+    keep := SyntaxKeep{ low: #cast(u32, change.low), old_high: #cast(u32, change.old_high), high: #cast(u32, change.high), old_length: #cast(u32, change.old_length), line_low: #cast(u32, buffer.row_start(doc, row)), line_high: #cast(u32, buffer.line_end(doc, change.high)) }
+    if syntax_colors_kept(slot.syntax, &slot.colors[0], #cast(u32, doc.length), doc.revision, &keep) != 0 {
+      slot.syntax_revision = doc.revision
+      return true
+    }
+    return false
   }
   if syntax_colors(slot.syntax, &slot.colors[0], #cast(u32, doc.length), doc.revision) != 0 {
     slot.syntax_revision = doc.revision
