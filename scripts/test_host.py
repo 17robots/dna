@@ -24,13 +24,14 @@ if not compiler:
     raise SystemExit('Install the pinned Dyn SDK first.')
 stage = ROOT / ('build/test-' + suite)
 stage.mkdir(parents=True, exist_ok=True)
-modules = () if suite in ('threads', 'bulk_memory') else ('owned_arena', 'cstring', 'host', 'filesystem')
-if suite == 'clone':
-    modules += ('files', 'buffer')
-for module in modules:
-    shutil.copytree(ROOT / 'src' / module, stage / module, dirs_exist_ok=True)
-fixture = ROOT / 'tests/clone_save/native.dyn' if suite == 'clone' else ROOT / 'tests' / suite / 'main.dyn'
-(stage / 'main.dyn').write_text(fixture.read_text().replace('../../src/', './'))
+direct = suite in ('host', 'filesystem')
+build_source = ROOT / 'tests' / suite if direct else stage
+if not direct:
+    modules = () if suite in ('threads', 'bulk_memory') else ('owned_arena', 'cstring', 'host', 'filesystem', 'files', 'buffer')
+    for module in modules:
+        shutil.copytree(ROOT / 'src' / module, stage / module, dirs_exist_ok=True)
+    fixture = ROOT / 'tests/clone_save/native.dyn' if suite == 'clone' else ROOT / 'tests' / suite / 'main.dyn'
+    (stage / 'main.dyn').write_text(fixture.read_text().replace('../../src/', './'))
 if suite == 'threads':
     native = ROOT / 'src/native/dyn'
     (stage / 'sync.dyn').write_text((native / 'sync.dyn').read_text().split("// Dyn's current executable entry point")[0])
@@ -94,7 +95,7 @@ elif os.name == 'nt':
     environment['DYN_LIBRARY_PATH'] = str(libraries)
 for mode in ('debug', 'release'):
     binary = stage / (suite + '-' + mode + ('.exe' if os.name == 'nt' else ''))
-    subprocess.run([sys.executable, str(ROOT / "scripts/compile.py"), str(compiler), 'build', str(stage), '--' + mode, '--no-cache', '--jobs', '1', '--output', str(binary), *links], env=environment, check=True, timeout=120)
+    subprocess.run([sys.executable, str(ROOT / "scripts/compile.py"), str(compiler), 'build', str(build_source), '--' + mode, '--no-cache', '--jobs', '1', '--output', str(binary), *links], env=environment, check=True, timeout=120)
     with tempfile.TemporaryDirectory(prefix='dna-host-') as temporary:
         directory = Path(temporary) / 'spaces café 日本語'
         directory.mkdir()

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Stage production modules under Dyn's entry root; never maintain test copies."""
+"""Run DNA's Dyn unit test suites directly against production modules via dyn.dcf."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,16 +12,11 @@ import private_display  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 DYN = os.environ.get("DYN", "dyn")
 for suite in ("objects", "buffer", "files", "layout", "motion", "pattern", "settings", "workspace", "lsp", "servers"):
-    stage = ROOT / "build" / f"test-{suite}"
-    stage.mkdir(parents=True, exist_ok=True)
-    for module in ("owned_arena", "cstring", "host", "filesystem", "buffer", "files", "layout", "motion", "pattern", "settings", "workspace", "lsp", "servers"):
-        shutil.rmtree(stage / module, ignore_errors=True)  # no stale files from earlier runs
-        shutil.copytree(ROOT / "src" / module, stage / module)
-    source = (ROOT / "tests" / suite / "main.dyn").read_text()
-    (stage / "main.dyn").write_text(source.replace('../../src/', './'))
+    out_dir = ROOT / "build" / f"test-{suite}"
+    out_dir.mkdir(parents=True, exist_ok=True)
     for mode in ("debug", "release"):
-        binary = stage / f"test-{mode}"
-        subprocess.run(["python3", str(ROOT / "scripts/compile.py"), DYN, "build", str(stage), f"--{mode}", "--no-cache", "--output", str(binary)], check=True)
+        binary = out_dir / f"test-{mode}"
+        subprocess.run(["python3", str(ROOT / "scripts/compile.py"), DYN, "build", str(ROOT / "tests" / suite), f"--{mode}", "--no-cache", "--output", str(binary)], check=True)
         with tempfile.TemporaryDirectory(prefix="dna-tests-") as temporary:
             fixtures = Path(temporary)
             (fixtures / "link.txt").symlink_to("sample.txt")
