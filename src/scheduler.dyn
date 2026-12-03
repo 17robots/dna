@@ -1,3 +1,4 @@
+use "std/time"
 // Wake for the next real deadline. Worker notifications handle readiness;
 // fallback polling is used only when notification setup failed.
 fn deadline_wait(now: u64, deadline: u64, current: i32) i32 {
@@ -58,7 +59,10 @@ fn editor_wait_ms(app: *App, notifications: bool) i32 {
     delay = 16
   }
   if app.view.animation.active {
-    delay = deadline_wait(now, app.view.animation.frame + animation_interval(app), delay)
+    animation := animation_wait_ms(app, now)
+    if animation < delay {
+      delay = animation
+    }
   }
   if macro_active(app) { return 0 }
   if app.binding_state.count > 0 {
@@ -202,8 +206,14 @@ fn background_input_slice(app: *App, typography: *Typography, phase: *usize, eve
 // display refresh interval. frame_interval_ms stays a lower bound.
 fn animation_interval(app: *const App) u64 {
   interval := app.config.frame_interval_ms
-  if !app.view.vsync && app.view.refresh_ms > interval {
-    interval = app.view.refresh_ms
+  // With vsync and no measured phase, start a little early: a present that
+  // finds the refresh still pending waits and measures it.
+  paced := app.view.refresh_ms
+  if app.view.vsync {
+    paced -= 2.0
+  }
+  if paced > interval {
+    interval = paced
   }
   // A fractional refresh interval must not wake before its deadline.
   rounded := #cast(u64, interval)
@@ -211,6 +221,73 @@ fn animation_interval(app: *const App) u64 {
     rounded += 1
   }
   return rounded
+}
+// Milliseconds until the next animation frame should start; 0 when due.
+// With vsync, a frame started right after the previous present returns waits
+// inside the next present for a whole refresh, and input queues behind it.
+// Once presents have shown the refresh phase, start each animation frame
+// shortly before a refresh instead, at most one per refresh, so the present
+// waits briefly or not at all. Without a measured phase, use the interval.
+fn animation_wait_ms(app: *const App, now: u64) i32 {
+  view := &app.view
+  // Input frames present without vsync; the next animation frame turns it
+  // back on, so the measured phase still applies after them.
+  if view.vsync_supported {
+    wait := refresh_phase_wait(view.vblank_ns, view.vblank_period, view.animation.frame_ns, time.monotonic())
+    if wait >= 0 { return wait }
+  }
+  return deadline_wait(now, view.animation.frame + animation_interval(app), 2147483647)
+}
+// The wait before a frame that starts three milliseconds ahead of a refresh,
+// given the last observed refresh, its period in milliseconds and when the
+// previous animation frame started; -1 without a recent phase. A late wake
+// is due at once rather than pushed to a later refresh.
+fn refresh_phase_wait(vblank_ns: i64, period_ms: f32, frame_ns, clock: i64) i32 {
+  if vblank_ns == 0 || period_ms <= 2.0 { return -1 }
+  since := clock - vblank_ns
+  // Steady frames rarely wait, so the phase is kept for a while; the slightly
+  // short period makes drift end in a wait that measures it again.
+  if since < 0 || since >= 2000000000 { return -1 }
+  period := #cast(i64, (period_ms - 0.05) * 1000000.0)
+  lead: i64 = 3000000
+  // The refresh that ended the last wait is already taken, and the previous
+  // frame keeps its own refresh.
+  earliest := frame_ns + period / 2
+  refreshes: i64 = 1
+  if earliest + lead > vblank_ns + period {
+    refreshes = (earliest + lead - vblank_ns + period - 1) / period
+  }
+  remaining := vblank_ns + refreshes * period - lead - clock
+  if remaining <= 500000 { return 0 }
+  return #cast(i32, (remaining + 999999) / 1000000)
+}
+// A present that waited under vsync returned at a display refresh: record
+// that phase, and the refresh period from successive waits (a wait may span
+// several refreshes; native backends do not report the display mode).
+fn present_observe(app: *App, started, finished: i64) {
+  view := &app.view
+  if !view.vsync || finished - started < 1000000 { return }
+  if view.vblank_ns != 0 && finished > view.vblank_ns {
+    estimate := view.vblank_period
+    if estimate <= 0.0 {
+      estimate = view.refresh_ms
+    }
+    delta := #cast(f32, finished - view.vblank_ns) / 1000000.0
+    count := #cast(f32, #cast(i32, delta / estimate + 0.5))
+    if count < 1.0 {
+      count = 1.0
+    }
+    sample := delta / count
+    // Long gaps only confirm the estimate they were divided by.
+    if count <= 4.0 && sample >= 3.0 && sample <= 50.0 {
+      if view.vblank_period <= 0.0 {
+        view.vblank_period = sample
+      } else {
+        view.vblank_period += (sample - view.vblank_period) * 0.2
+      }
+    }
+  }
+  view.vblank_ns = finished
 }
 fn display_refresh(app: *App, window: rawptr) {
   // Native backends may not expose a monitor mode. Keep timer-only animation
