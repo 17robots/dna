@@ -56,7 +56,7 @@ animation=(ROOT/'src/animation.dyn').read_text()
 ui=(ROOT/'src/ui.dyn').read_text()
 picker=(ROOT/'src/picker_view.dyn').read_text()
 view=(ROOT/'src/view.dyn').read_text()
-helpers=''.join(function(animation,name) for name in ('animated_value','animated_follow','distance','cursor_step_snaps','animated_scroll'))
+helpers=''.join(function(animation,name) for name in ('animation_time','animated_value','animated_follow','distance','cursor_step_snaps','animated_scroll'))
 if 'fn editing_scroll_visible(' in animation:helpers+=function(animation,'editing_scroll_visible')
 # Popup paint/hit geometry is covered by popup_surface_motion.py.
 primary_start=view.index('  cursor_target_x :=')
@@ -286,6 +286,22 @@ CASES['cursor_continuation']='''fn main() {
  if cursor_step_snaps(&x,&y,200.0,100.0,8.0,20.0) {#panic("unchanged cursor target cancels its trail on second frame")}
  if !cursor_step_snaps(&x,&y,208.0,100.0,8.0,20.0) {#panic("typing steps must remain immediate")}
  if !cursor_step_snaps(&x,&y,0.0,120.0,8.0,20.0) {#panic("newline steps must remain immediate")}
+}
+'''
+CASES['clock']='''fn main() {
+ // Animation frames advance one refresh each, even when drawn early.
+ now:=animation_time(-1000000.0,100.0,16.0,true)
+ if now!=100.0 {#panic("first input frame starts at the wall clock")}
+ now=animation_time(now,104.0,16.0,false)
+ if now!=116.0 {#panic("early animation frame must advance one refresh")}
+ now=animation_time(now,116.0,16.0,false)
+ if now!=132.0 {#panic("animation frames advance by even refreshes")}
+ // An input frame replaces the frame waiting for its refresh: same time.
+ if animation_time(now,121.0,16.0,true)!=132.0 {#panic("input frame advanced motion within its refresh")}
+ // Never more than a refresh ahead of the wall clock, never behind it.
+ if animation_time(132.0,100.0,16.0,false)!=116.0 {#panic("clock ran more than a refresh ahead")}
+ if animation_time(132.0,300.0,16.0,false)!=300.0 {#panic("stalled frame must catch up with the wall clock")}
+ if animation_time(132.0,300.0,16.0,true)!=300.0 {#panic("input after a pause must start from the wall clock")}
 }
 '''
 CASES['existing_contracts']=patched((ROOT/'tests/motion/main.dyn').read_text(), 'use motion "../../src/motion"', '')

@@ -11,6 +11,7 @@ struct Animation {
   directory: AnimatedView,
   popup: motion.Tween,
   epoch: u64,
+  clock_ready: bool,
   frame: u64,
   frame_ns: i64,
   view_revision: u64,
@@ -32,6 +33,27 @@ struct Animation {
   explorer_closing: bool,
 }
 
+// Motion time for a frame. Like Neovide, each animation frame shows one
+// display refresh after the previous one, so a frame drawn early (right after
+// a present returns) still advances motion by an even step; it never falls
+// behind the wall clock or runs more than one refresh ahead of it. An input
+// frame presents at once and replaces the animation frame waiting for the
+// same refresh, so it keeps that frame's time; after a pause it starts from
+// the wall clock.
+fn animation_time(previous, wall, refresh: f32, answering: bool) f32 {
+  if answering {
+    if previous + refresh < wall || previous > wall + refresh { return wall }
+    return previous
+  }
+  paced := previous + refresh
+  if paced > wall + refresh {
+    paced = wall + refresh
+  }
+  if paced < wall {
+    paced = wall
+  }
+  return paced
+}
 fn animation_begin(app: *App, typography: *Typography, width: i32, height: i32) {
   state := &app.view.animation
   ticks := platform.ticks()
@@ -41,11 +63,22 @@ fn animation_begin(app: *App, typography: *Typography, width: i32, height: i32) 
   }
   state.geometry_active = false
   state.geometry_retargeted = false
-  if state.epoch == 0 {
+  // Relative f32 milliseconds lose precision as the editor stays open (1 ms
+  // steps after about 2 hours, 8 ms after a day), which turns even frames
+  // into uneven motion. Restart the epoch whenever nothing is in motion:
+  // idle tweens and springs ignore their old timestamps.
+  if !state.clock_ready || ticks < state.epoch || (!state.active && ticks - state.epoch > 60000) {
     state.epoch = ticks
+    state.clock_ready = true
+    state.now = -1000000.0
   }
-  // Relative milliseconds avoid losing precision with system uptime.
-  state.now = #cast(f32, (ticks - state.epoch))
+  // The measured refresh when presents have shown it; native backends do
+  // not report the display mode, so refresh_ms may be a 60 Hz guess.
+  refresh := app.view.refresh_ms
+  if app.view.vblank_period > 2.0 {
+    refresh = app.view.vblank_period
+  }
+  state.now = animation_time(state.now, #cast(f32, ticks - state.epoch), refresh, answering_input(app))
   state.frame = ticks
   // Input frames do not take an animation frame's refresh.
   if !answering_input(app) {
