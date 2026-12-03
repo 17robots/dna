@@ -36,6 +36,7 @@ ALONE = {
     'resource_cycles', 'native_memory', 'syntax_memory', 'lsp_storage', 'motion_policy',
     'presentation_policy', 'popup_surface_policy', 'surface_entrance_policy',
     'explorer_column_motion', 'disk', 'native_disk_dynamic', 'test_host threads --object-only',
+    'frame_flicker',
 }
 TEST = [
     'tests/sdk_requirements.py',
@@ -78,6 +79,7 @@ CHECKS = [
     'tests/native_syntax_settled_frames.py',
     'tests/native_syntax_idle.py',
     'tests/native_frame_sequence.py',
+    'tests/frame_flicker.py',
     'tests/ui_text_working_set.py',
     'tests/pane_storage.py',
     'tests/native_sync.py',
