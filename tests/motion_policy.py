@@ -39,7 +39,7 @@ trail_snapped:bool=false
 hovered:bool=false
 fn theme() Theme { return Theme{} }
 fn paint(renderer:rawptr,color:Rgb) bool { return true }
-fn draw_cursor_trail(renderer:rawptr,app:*App,trail:*CursorTrail,target:platform.Rect,snap:bool,color:Rgb) bool {trail_snapped=snap
+fn draw_cursor_trail(renderer:rawptr,app:*App,trail:*CursorTrail,target:platform.Rect,cell:f32,snap:bool,color:Rgb) bool {trail_snapped=snap
  return trail_active}
 fn ui_hovered(ui:*UiState,index:usize) bool { return hovered }
 fn key_menu_is(panel:Panel) bool { return false }
@@ -295,8 +295,11 @@ CASES['cursor_continuation']='''fn main() {
  motion.snap(&x,200.0)
  motion.snap(&y,100.0)
  if cursor_step_snaps(&x,&y,200.0,100.0,8.0,20.0) {#panic("unchanged cursor target cancels its trail on second frame")}
- if !cursor_step_snaps(&x,&y,208.0,100.0,8.0,20.0) {#panic("typing steps must remain immediate")}
- if !cursor_step_snaps(&x,&y,0.0,120.0,8.0,20.0) {#panic("newline steps must remain immediate")}
+ // Every caret step trails (the caret itself is drawn at its destination);
+ // only sub-cell drift, such as a sliding pane, follows directly.
+ if cursor_step_snaps(&x,&y,208.0,100.0,8.0,20.0) {#panic("typing steps must leave a trail")}
+ if cursor_step_snaps(&x,&y,200.0,120.0,8.0,20.0) {#panic("line steps must leave a trail")}
+ if !cursor_step_snaps(&x,&y,202.0,101.0,8.0,20.0) {#panic("sub-cell drift must follow directly")}
 }
 '''
 CASES['clock']='''fn main() {
