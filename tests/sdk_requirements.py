@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check development-UI SDK preflight for installed and source layouts."""
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -23,18 +24,30 @@ with tempfile.TemporaryDirectory(prefix='dna-sdk-requirements-') as directory:
     else:
         raise AssertionError('SDK without UI modules accepted')
     (work / 'installed/share/dyn/heap/ui/box').mkdir(parents=True)
+    try:
+        require_ui_sdk(installed, {})
+    except SystemExit as error:
+        assert 'vendor/window/pacing' in str(error)
+    else:
+        raise AssertionError('SDK without frame pacing accepted')
+    (work / 'installed/share/dyn/vendor/window/pacing').mkdir(parents=True)
     require_ui_sdk(installed, {})
     source = work / 'source/build/dyn-release'
     source.parent.mkdir(parents=True)
     source.touch()
     (work / 'source/heap/ui/box').mkdir(parents=True)
+    (work / 'source/vendor/window/pacing').mkdir(parents=True)
     require_ui_sdk(source, {})
     override = work / 'override/heap/ui/box'
     override.mkdir(parents=True)
+    (work / 'override/vendor/window/pacing').mkdir(parents=True)
     other = work / 'other/bin/dyn'
     require_ui_sdk(other, {'DYN_SDK': str(work / 'override')})
-print('PASS SDK preflight: missing UI diagnostic, installed/source layouts and DYN_SDK')
+print('PASS SDK preflight: missing UI and frame pacing diagnostics, installed/source layouts and DYN_SDK')
 
+# The layouts below are found from the compiler; a developer's DYN_SDK
+# override (a source SDK) would take precedence over them.
+os.environ.pop('DYN_SDK', None)
 with tempfile.TemporaryDirectory(prefix='dna-window-builder-') as directory:
     work = Path(directory)
     compiler = work / 'bin/dyn'

@@ -20,7 +20,9 @@ with tempfile.TemporaryDirectory(prefix='dna-status-file-motion-',dir=ROOT/'buil
     (stage/'startup_probe.dyn').write_text('''fn startup_probe(app:*App,typography:*Typography,renderer,window:rawptr,input_storage:[]u8){status_file_motion_smoke(app,typography,renderer,window,StatusFileMotionProbe{time:platform.status_file_probe_time})}
 fn finish_probe(app:*App){}
 ''')
-    env=dict(os.environ,DYN_EDITOR_SMOKE='1',DNA_DEFAULT_SERVERS='0',DNA_RECOVERY='0',DNA_CONFIG=str(work/'missing.toml'),XDG_CONFIG_HOME=str(work/'config'),XDG_STATE_HOME=str(work/'state'))
+    # The probe owns the clock and presents nothing: motion follows its clock,
+    # not window-system frame signals (DNA_FRAME_SIGNAL=0).
+    env=dict(os.environ,DYN_EDITOR_SMOKE='1',DNA_FRAME_SIGNAL='0',DNA_DEFAULT_SERVERS='0',DNA_RECOVERY='0',DNA_CONFIG=str(work/'missing.toml'),XDG_CONFIG_HOME=str(work/'config'),XDG_STATE_HOME=str(work/'state'))
     for mode in os.environ.get('DNA_SMOKE_MODES','debug release').split():
         binary=work/'editor'
         subprocess.run([sys.executable,str(ROOT/'scripts/build_native.py'),'--source',str(stage),'--mode',mode,'--output',str(binary)],check=True,stdout=subprocess.DEVNULL)

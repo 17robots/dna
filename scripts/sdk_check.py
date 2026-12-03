@@ -13,7 +13,13 @@ def require_ui_sdk(compiler, environment=None):
     roots.extend((compiler.parent.parent / 'compiler', compiler.parent.parent,
                   compiler.parent.parent / 'share/dyn'))
     if any((root / 'heap/ui/box').is_dir() for root in roots):
-        return
+        if any((root / 'vendor/window/pacing').is_dir() for root in roots):
+            return
+        raise SystemExit(
+            'Current DNA paces animation with vendor/window/pacing (frame signals), '
+            'which Dyn releases after preview.63 provide.\n'
+            'Select the pinned SDK with: mise install && mise exec -- just run\n'
+            'For a source SDK, set DYN and DYN_SDK to a matching checkout.')
     raise SystemExit(
         'Current DNA UI requires Dyn preview.49 or newer containing heap/ui/box. '
         'Earlier SDKs keep the UI modules under std/.\n'

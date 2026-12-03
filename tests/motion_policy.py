@@ -39,7 +39,7 @@ trail_snapped:bool=false
 hovered:bool=false
 fn theme() Theme { return Theme{} }
 fn paint(renderer:rawptr,color:Rgb) bool { return true }
-fn draw_cursor_trail(renderer:rawptr,app:*App,trail:*CursorTrail,target:platform.Rect,snap:bool,color:Rgb) bool {trail_snapped=snap
+fn draw_cursor_trail(renderer:rawptr,app:*App,trail:*CursorTrail,target:platform.Rect,cell:f32,snap:bool,color:Rgb) bool {trail_snapped=snap
  return trail_active}
 fn ui_hovered(ui:*UiState,index:usize) bool { return hovered }
 fn key_menu_is(panel:Panel) bool { return false }
@@ -56,7 +56,7 @@ animation=(ROOT/'src/animation.dyn').read_text()
 ui=(ROOT/'src/ui.dyn').read_text()
 picker=(ROOT/'src/picker_view.dyn').read_text()
 view=(ROOT/'src/view.dyn').read_text()
-helpers=''.join(function(animation,name) for name in ('animated_value','animated_follow','distance','cursor_step_snaps','animated_scroll'))
+helpers=''.join(function(animation,name) for name in ('animation_time','animated_value','animated_follow','distance','cursor_step_snaps','animated_scroll'))
 if 'fn editing_scroll_visible(' in animation:helpers+=function(animation,'editing_scroll_visible')
 # Popup paint/hit geometry is covered by popup_surface_motion.py.
 primary_start=view.index('  cursor_target_x :=')
@@ -118,6 +118,8 @@ CASES={
  scroll_y:f32=0.0
  cursor_width:f32=8.0
  focused:=true
+ caret_screen_x:=origin+caret_x-app.view.scroll_x
+ caret_screen_y:=margin+caret_y-app.view.scroll_y
 '''+primary+'''}
 fn main() {
  app:=App{}
@@ -258,9 +260,18 @@ CASES['scroll_continuation']='''fn main() {
  animated_scroll(&app,&visual,160.0,200.0,500.0,false)
  if visual.x.value<=first_x || visual.x.value>=160.0 || !visual.x.active {#panic("unchanged horizontal target truncates scroll on second frame")}
  if visual.y.value<=first_y || visual.y.value>=200.0 || !visual.y.active {#panic("unchanged vertical target truncates scroll on second frame")}
+ // A held key retargets by a line per repeat: the glide continues from
+ // where it is, with its velocity, instead of jumping a line per key.
+ before_x:=visual.x.value
+ before_y:=visual.y.value
  app.view.animation.now=16.0
  animated_scroll(&app,&visual,170.0,220.0,500.0,false)
- if visual.x.value!=170.0 || visual.y.value!=220.0 || visual.x.active || visual.y.active {#panic("small navigation steps must still snap immediately")}
+ if visual.x.value<=before_x || visual.x.value>=170.0 || visual.y.value<=before_y || visual.y.value>=220.0 || !visual.y.active {#panic("small scroll steps must glide continuously")}
+ for frame in 0..40 {
+  app.view.animation.now=16.0+#cast(f32,frame+1)*16.0
+  animated_scroll(&app,&visual,170.0,220.0,500.0,false)
+ }
+ if visual.x.value!=170.0 || visual.y.value!=220.0 || visual.y.active {#panic("small scroll steps must settle exactly")}
  // A distant jump starts near its destination, then preserves that short glide.
  app.view.animation.now=24.0
  animated_scroll(&app,&visual,170.0,2000.0,500.0,false)
@@ -284,8 +295,27 @@ CASES['cursor_continuation']='''fn main() {
  motion.snap(&x,200.0)
  motion.snap(&y,100.0)
  if cursor_step_snaps(&x,&y,200.0,100.0,8.0,20.0) {#panic("unchanged cursor target cancels its trail on second frame")}
- if !cursor_step_snaps(&x,&y,208.0,100.0,8.0,20.0) {#panic("typing steps must remain immediate")}
- if !cursor_step_snaps(&x,&y,0.0,120.0,8.0,20.0) {#panic("newline steps must remain immediate")}
+ // Every caret step trails (the caret itself is drawn at its destination);
+ // only sub-cell drift, such as a sliding pane, follows directly.
+ if cursor_step_snaps(&x,&y,208.0,100.0,8.0,20.0) {#panic("typing steps must leave a trail")}
+ if cursor_step_snaps(&x,&y,200.0,120.0,8.0,20.0) {#panic("line steps must leave a trail")}
+ if !cursor_step_snaps(&x,&y,202.0,101.0,8.0,20.0) {#panic("sub-cell drift must follow directly")}
+}
+'''
+CASES['clock']='''fn main() {
+ // Animation frames advance one refresh each, even when drawn early.
+ now:=animation_time(-1000000.0,100.0,16.0,true)
+ if now!=100.0 {#panic("first input frame starts at the wall clock")}
+ now=animation_time(now,104.0,16.0,false)
+ if now!=116.0 {#panic("early animation frame must advance one refresh")}
+ now=animation_time(now,116.0,16.0,false)
+ if now!=132.0 {#panic("animation frames advance by even refreshes")}
+ // An input frame replaces the frame waiting for its refresh: same time.
+ if animation_time(now,121.0,16.0,true)!=132.0 {#panic("input frame advanced motion within its refresh")}
+ // Never more than a refresh ahead of the wall clock, never behind it.
+ if animation_time(132.0,100.0,16.0,false)!=116.0 {#panic("clock ran more than a refresh ahead")}
+ if animation_time(132.0,300.0,16.0,false)!=300.0 {#panic("stalled frame must catch up with the wall clock")}
+ if animation_time(132.0,300.0,16.0,true)!=300.0 {#panic("input after a pause must start from the wall clock")}
 }
 '''
 CASES['existing_contracts']=patched((ROOT/'tests/motion/main.dyn').read_text(), 'use motion "../../src/motion"', '')

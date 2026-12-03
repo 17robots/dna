@@ -1,3 +1,4 @@
+use "std/time"
 // Wake for the next real deadline. Worker notifications handle readiness;
 // fallback polling is used only when notification setup failed.
 fn deadline_wait(now: u64, deadline: u64, current: i32) i32 {
@@ -21,6 +22,7 @@ fn editor_wait_ms(app: *App, notifications: bool) i32 {
     delay = deadline_wait(now, app.lsp.completion_due, delay)
   }
   delay = deadline_wait(now, app.pointer.hover_due, delay)
+  delay = deadline_wait(now, diagnostics_settle_due(app), delay)
   delay = deadline_wait(now, terminal_escape_due(app), delay)
   if app.lsp.pending != 0 {
     delay = deadline_wait(now, app.lsp.deadline, delay)
@@ -58,7 +60,10 @@ fn editor_wait_ms(app: *App, notifications: bool) i32 {
     delay = 16
   }
   if app.view.animation.active {
-    delay = deadline_wait(now, app.view.animation.frame + animation_interval(app), delay)
+    animation := animation_wait_ms(app, now)
+    if animation < delay {
+      delay = animation
+    }
   }
   if macro_active(app) { return 0 }
   if app.binding_state.count > 0 {
@@ -134,6 +139,9 @@ fn background_step(app: *App, typography: *Typography, phase: *usize) {
       operation_end(app, "disk", started)
     }
     6 => {
+      if diagnostics_edit_tick(app) {
+        render_request(app, RenderLsp)
+      }
       if lsp_tick(app) {
         render_request(app, RenderLsp)
       }
@@ -202,8 +210,14 @@ fn background_input_slice(app: *App, typography: *Typography, phase: *usize, eve
 // display refresh interval. frame_interval_ms stays a lower bound.
 fn animation_interval(app: *const App) u64 {
   interval := app.config.frame_interval_ms
-  if !app.view.vsync && app.view.refresh_ms > interval {
-    interval = app.view.refresh_ms
+  // With vsync and no measured phase, start a little early: a present that
+  // finds the refresh still pending waits and measures it.
+  paced := app.view.refresh_ms
+  if app.view.vsync {
+    paced -= 2.0
+  }
+  if paced > interval {
+    interval = paced
   }
   // A fractional refresh interval must not wake before its deadline.
   rounded := #cast(u64, interval)
@@ -211,6 +225,161 @@ fn animation_interval(app: *const App) u64 {
     rounded += 1
   }
   return rounded
+}
+// Milliseconds until the next animation frame should start; 0 when due.
+// With vsync, a frame started right after the previous present returns waits
+// inside the next present for a whole refresh, and input queues behind it.
+// Once presents have shown the refresh phase, start each animation frame
+// shortly before a refresh instead, at most one per refresh, so the present
+// waits briefly or not at all. Without a measured phase, use the interval.
+fn animation_wait_ms(app: *const App, now: u64) i32 {
+  view := &app.view
+  if view.frame_signal {
+    timing := platform.frame_timing()
+    return signal_wait_ms(&timing, view.animation.frame, now, app.config.frame_interval_ms, replaced_wait_ms(view.frame_replaced_ns, time.monotonic()))
+  }
+  // Input frames present without vsync; the next animation frame turns it
+  // back on, so the measured phase still applies after them.
+  if view.vsync_supported {
+    wait := refresh_phase_wait(view.vblank_ns, view.vblank_period, view.animation.frame_ns, time.monotonic())
+    if wait >= 0 { return wait }
+  }
+  return deadline_wait(now, view.animation.frame + animation_interval(app), 2147483647)
+}
+// The wait before a frame that starts three milliseconds ahead of a refresh,
+// given the last observed refresh, its period in milliseconds and when the
+// previous animation frame started; -1 without a recent phase. A late wake
+// is due at once rather than pushed to a later refresh.
+fn refresh_phase_wait(vblank_ns: i64, period_ms: f32, frame_ns, clock: i64) i32 {
+  if vblank_ns == 0 || period_ms <= 2.0 { return -1 }
+  since := clock - vblank_ns
+  // Steady frames rarely wait, so the phase is kept for a while; the slightly
+  // short period makes drift end in a wait that measures it again.
+  if since < 0 || since >= 2000000000 { return -1 }
+  period := #cast(i64, (period_ms - 0.05) * 1000000.0)
+  lead: i64 = 3000000
+  // The refresh that ended the last wait is already taken, and the previous
+  // frame keeps its own refresh.
+  earliest := frame_ns + period / 2
+  refreshes: i64 = 1
+  if earliest + lead > vblank_ns + period {
+    refreshes = (earliest + lead - vblank_ns + period - 1) / period
+  }
+  remaining := vblank_ns + refreshes * period - lead - clock
+  if remaining <= 500000 { return 0 }
+  return #cast(i32, (remaining + 999999) / 1000000)
+}
+// Patience for a window system that stops signaling, as compositors do for
+// hidden windows: motion still advances a few times a second and finishes.
+const FrameSignalPatience: u64 = 250
+// Milliseconds until the next animation frame with a frame signal: 0 once the
+// window system asked for it, or once a replaced frame's signal was due
+// (replaced: milliseconds until then, -1 for none), and the configured floor
+// since the previous frame has passed. A signal's arrival wakes the wait, so
+// nothing polls meanwhile.
+fn signal_wait_ms(timing: *const platform.FrameTiming, previous: u64, now: u64, floor: f32, replaced: i32) i32 {
+  rest := deadline_wait(now, previous + #cast(u64, floor), 2147483647)
+  if platform.frame_due(timing) { return rest }
+  patience := deadline_wait(now, previous + FrameSignalPatience, 2147483647)
+  if replaced < 0 || replaced >= patience { return patience }
+  if replaced > rest { return replaced }
+  return rest
+}
+// Whole milliseconds from clock until a replaced frame's signal was due:
+// -1 without one, 0 once it is.
+fn replaced_wait_ms(replaced_ns, clock: i64) i32 {
+  if replaced_ns == 0 { return -1 }
+  if replaced_ns <= clock { return 0 }
+  return #cast(i32, (replaced_ns - clock + 999999) / 1000000)
+}
+// The compositor's refresh period: from presentation feedback, else measured
+// from signal intervals; zero when neither is known.
+fn signal_period_ns(view: *const Views, timing: *const platform.FrameTiming) i64 {
+  if timing.refresh_ns > 0 { return timing.refresh_ns }
+  if view.vblank_period > 2.0 { return #cast(i64, view.vblank_period * 1000000.0) }
+  return 0
+}
+// When the signal requested by a frame drawn at drawn would have come: the
+// first compositor repaint after it on the grid of the latest signal, plus an
+// eighth of a refresh so a signal that comes on time still leads. Without
+// this, a frame drawn just before that signal (a held key's repeat) pushes
+// the next animation frame a whole refresh later, and the screen repeats a
+// frame. Zero without a signal or a known period.
+fn replaced_signal_ns(timing: *const platform.FrameTiming, period, drawn: i64) i64 {
+  since := drawn - timing.signal_ns
+  if timing.signal_ns == 0 || period <= 0 || since < 0 { return 0 }
+  return timing.signal_ns + (since / period + 1) * period + period / 8
+}
+// The compositor repaint a frame drawn at clock follows: the latest frame
+// signal, or after a pause the repaint that signal's refresh grid puts last
+// before clock. It keeps one phase against the display however late in its
+// refresh the frame starts. Zero without a signal or a known refresh.
+fn frame_anchor(timing: *const platform.FrameTiming, clock: i64) i64 {
+  period := timing.refresh_ns
+  since := clock - timing.signal_ns
+  if timing.signal_ns == 0 || period <= 0 || since < 0 { return 0 }
+  return timing.signal_ns + since / period * period
+}
+// A frame that takes a refresh starts: remember the repaint it follows under
+// the id its present takes.
+fn frame_start(view: *Views, timing: *const platform.FrameTiming, clock: i64) {
+  id := timing.frame + 1
+  view.frame_ids[id % 8] = id
+  view.frame_starts[id % 8] = frame_anchor(timing, clock)
+}
+// The latest shown frame that took its own refresh gives the delay from a
+// frame's anchor to the screen. Frames that replaced another are not learned.
+fn frame_learn(view: *Views, timing: *const platform.FrameTiming) {
+  id := timing.presented
+  if id == 0 || id == view.frame_learned { return }
+  view.frame_learned = id
+  if view.frame_ids[id % 8] != id || view.frame_starts[id % 8] == 0 { return }
+  delay := timing.shown_ns - view.frame_starts[id % 8]
+  if delay > 0 && delay < 250000000 {
+    view.frame_delay_ns = delay
+  }
+}
+// Milliseconds from clock until a frame started now reaches the screen, on
+// the refresh grid of presentation feedback; 0 when that is unknown.
+fn frame_lead_ms(view: *const Views, timing: *const platform.FrameTiming, clock: i64) f32 {
+  anchor := frame_anchor(timing, clock)
+  if view.frame_delay_ns == 0 || anchor == 0 { return 0.0 }
+  shown := platform.frame_refresh_near(timing, anchor + view.frame_delay_ns)
+  if shown == 0 { return 0.0 }
+  return #cast(f32, shown - clock) / 1000000.0
+}
+// A present that waited under vsync returned at a display refresh: record
+// that phase, and the refresh period from successive waits (a wait may span
+// several refreshes; native backends do not report the display mode).
+fn present_observe(app: *App, started, finished: i64) {
+  view := &app.view
+  if !view.vsync || finished - started < 1000000 { return }
+  refresh_observe(view, finished)
+}
+// A display refresh seen at finished: keep its phase, and refine the refresh
+// period from the time since the previous one.
+fn refresh_observe(view: *Views, finished: i64) {
+  if view.vblank_ns != 0 && finished > view.vblank_ns {
+    estimate := view.vblank_period
+    if estimate <= 0.0 {
+      estimate = view.refresh_ms
+    }
+    delta := #cast(f32, finished - view.vblank_ns) / 1000000.0
+    count := #cast(f32, #cast(i32, delta / estimate + 0.5))
+    if count < 1.0 {
+      count = 1.0
+    }
+    sample := delta / count
+    // Long gaps only confirm the estimate they were divided by.
+    if count <= 4.0 && sample >= 3.0 && sample <= 50.0 {
+      if view.vblank_period <= 0.0 {
+        view.vblank_period = sample
+      } else {
+        view.vblank_period += (sample - view.vblank_period) * 0.2
+      }
+    }
+  }
+  view.vblank_ns = finished
 }
 fn display_refresh(app: *App, window: rawptr) {
   // Native backends may not expose a monitor mode. Keep timer-only animation

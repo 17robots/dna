@@ -27,8 +27,17 @@ struct SyntaxWorker {
   // windows whose colors cover less.
   tree_length: u32,
   colors: []u8, cancel: atomic.AtomicU32, small_revisions: u32,
+  // Text of the published whole-document parse, owned by the worker thread.
+  // Valid while ready and finished match the requested revision: the worker
+  // only reuses the buffer after the UI commits a newer revision.
+  published_text: []const u8,
 }
 struct SyntaxInput { text: []u8, length: u32, revision: u64 }
+// Maps colors shown for an older revision onto the newest one: bytes before
+// low and from high on are unchanged (old_high in the old text), and
+// [line_low, line_high) covers the whole lines the edit touched.
+struct SyntaxKeep { low, old_high, high, old_length, line_low, line_high: u32 }
+struct SyntaxCursor { tree, id: rawptr, context: [3]u32 }
 struct SyntaxDeadline { worker: *SyntaxWorker, end: u64 }
 struct SyntaxLibraryInfo { filename: *const u8, base: rawptr, symbol: *const u8, address: rawptr }
 extern fn syntax_allocator "ts_set_allocator"(allocate: fn(usize) rawptr, zero: fn(usize, usize) rawptr, resize: fn(rawptr, usize) rawptr, release: fn(rawptr))
@@ -59,6 +68,16 @@ extern fn syntax_previous "ts_node_prev_named_sibling"(node: TsNode) TsNode
 extern fn syntax_next "ts_node_next_named_sibling"(node: TsNode) TsNode
 extern fn syntax_fill "memset"(output: *u8, byte: i32, length: usize) rawptr
 extern fn syntax_atoi "atoi"(text: *const u8) i32
+extern fn syntax_move "memmove"(output: *u8, input: *const u8, length: usize) rawptr
+extern fn syntax_has_error "ts_node_has_error"(node: TsNode) bool
+extern fn syntax_is_error "ts_node_is_error"(node: TsNode) bool
+extern fn syntax_is_missing "ts_node_is_missing"(node: TsNode) bool
+extern fn syntax_walk "ts_tree_cursor_new"(node: TsNode) SyntaxCursor
+extern fn syntax_walk_delete "ts_tree_cursor_delete"(cursor: *SyntaxCursor)
+extern fn syntax_walk_node "ts_tree_cursor_current_node"(cursor: *const SyntaxCursor) TsNode
+extern fn syntax_walk_child "ts_tree_cursor_goto_first_child"(cursor: *SyntaxCursor) bool
+extern fn syntax_walk_next "ts_tree_cursor_goto_next_sibling"(cursor: *SyntaxCursor) bool
+extern fn syntax_walk_parent "ts_tree_cursor_goto_parent"(cursor: *SyntaxCursor) bool
 syntax_memory_once: sync.Once = sync.Once{}
 syntax_retire_thread: rawptr = nil
 syntax_retiring: bool = false
@@ -410,6 +429,7 @@ fn syntax_worker(context: rawptr) i32 {
       } else {
         worker.small_revisions = 0
       }
+      worker.published_text = previous.text[..previous.length]
       worker.finished = input.revision
       worker.ready = true
       dna_notify()
@@ -695,6 +715,90 @@ pub fn dna_syntax_colors(worker: *SyntaxWorker, output: *u8, length: u32, revisi
   dna_mutex_unlock(worker.mutex)
   if ready { return 1 }
   return 0
+}
+// True when an ERROR or MISSING node overlaps [low, high]. Only subtrees
+// that contain errors are entered, so error-free files cost one node.
+fn syntax_error_between(tree: rawptr, low: u32, high: u32) bool {
+  root := syntax_root(tree)
+  if !syntax_has_error(root) { return false }
+  cursor := syntax_walk(root)
+  defer syntax_walk_delete(&cursor)
+  for {
+    node := syntax_walk_node(&cursor)
+    if syntax_has_error(node) && pred_end(node) >= low && pred_start(node) <= high {
+      if syntax_is_error(node) || syntax_is_missing(node) { return true }
+      if syntax_walk_child(&cursor) { continue }
+    }
+    for !syntax_walk_next(&cursor) {
+      if !syntax_walk_parent(&cursor) { return false }
+    }
+  }
+  return false
+}
+// Copies colors for revision into output, which holds the colors shown for
+// the older revision that keep describes. While unfinished code near the edit
+// leaves an ERROR or MISSING node between the edited lines and the lines whose
+// colors would change, only the edited lines take new colors: error recovery
+// must not recolor untouched lines, such as `counts.` turning the next line's
+// `if` into a field. 0: not ready; 1: all colors copied; 2: other lines kept.
+pub fn dna_syntax_colors_kept(worker: *SyntaxWorker, output: *u8, length: u32, revision: u64, keep: *const SyntaxKeep) i32 {
+  if !sync.try_lock(#cast(*NativeMutex, worker.mutex)) { return 0 }
+  ready := worker.ready && worker.finished == revision && length <= worker.length
+  if !ready {
+    dna_mutex_unlock(worker.mutex)
+    return 0
+  }
+  kept := false
+  valid := keep != nil && keep.line_low <= keep.low && keep.low <= keep.high && keep.high <= keep.line_high && keep.line_high <= length && keep.low <= keep.old_high && keep.old_high <= keep.old_length && keep.old_length - keep.old_high == length - keep.high
+  if valid && worker.published != nil && worker.tree_length == length && worker.published_text.len == length {
+    latest := #slice(&worker.colors[0], length)
+    shown := #slice(output, length)
+    if keep.old_length > length {
+      shown = #slice(output, keep.old_length)
+    }
+    // The whole lines from the first to the last changed color outside the
+    // edited lines, widened to include those lines.
+    low := keep.line_low
+    high := keep.line_high
+    changed := false
+    for at in 0..keep.line_low {
+      if shown[at] != latest[at] {
+        low = at
+        changed = true
+        break
+      }
+    }
+    at := length
+    for at > keep.line_high {
+      at -= 1
+      if shown[at - keep.high + keep.old_high] != latest[at] {
+        high = at + 1
+        changed = true
+        break
+      }
+    }
+    text := worker.published_text
+    for low > 0 && text[low - 1] != 10 {
+      low -= 1
+    }
+    for high < length && text[high] != 10 {
+      high += 1
+    }
+    kept = changed && syntax_error_between(worker.published, low, high)
+  }
+  if kept {
+    if keep.line_high < length {
+      _ = syntax_move(&#slice(output, length)[keep.line_high], &#slice(output, keep.old_length)[keep.line_high - keep.high + keep.old_high], length - keep.line_high)
+    }
+    if keep.line_low < keep.line_high {
+      _ = copy(&#slice(output, length)[keep.line_low], &worker.colors[keep.line_low], keep.line_high - keep.line_low)
+    }
+  } else {
+    _ = copy(output, &worker.colors[0], length)
+  }
+  dna_mutex_unlock(worker.mutex)
+  if kept { return 2 }
+  return 1
 }
 pub fn dna_syntax_close(worker: *SyntaxWorker) {
   if worker == nil { return }

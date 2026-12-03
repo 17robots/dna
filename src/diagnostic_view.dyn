@@ -9,31 +9,89 @@ fn diagnostic_offset(doc: *const buffer.Document, row: usize, column: usize) lsp
   }
   return result
 }
-fn diagnostic_item_valid(doc: *const buffer.Document, diagnostics: *const Diagnostics, item: *const Diagnostic) bool {
-  if diagnostics.revision == doc.revision { return true }
-  if diagnostics.revision == 0 { return false }
-  change := buffer.changes_since(doc, diagnostics.revision)
-  if !change.found || change.low > doc.length || change.high > doc.length { return false }
-  edit_row := buffer.row_at(doc, change.low)
-  if item.end_line < edit_row { return true }
-  if item.line > edit_row && change.old_high == change.low {
-    for byte in buffer.range(doc, change.low, change.high) {
-      if byte == 10 { return false }
+// Diagnostics on the lines being typed wait for this long a pause. Each
+// keystroke makes them stale (hidden: they may describe text that changed)
+// and the server's next publish shows them again, so showing every publish
+// blinks the underline, the problem count and the status message per key.
+const DiagnosticSettleMs: u64 = 500
+// Where a diagnostic shows in the current text, if it shows at all.
+struct DiagnosticRows { visible: bool, line, end_line: usize }
+fn diagnostic_rows(doc: *const buffer.Document, diagnostics: *const Diagnostics, item: *const Diagnostic, now: u64) DiagnosticRows {
+  if diagnostics.revision == doc.revision {
+    settling := diagnostics.edit_revision == doc.revision && diagnostics.edit_at != 0 && now < diagnostics.edit_at + DiagnosticSettleMs
+    if settling && item.line <= diagnostics.edit_last_row && item.end_line >= diagnostics.edit_first_row {
+      return DiagnosticRows{}
     }
-    return true
+    return DiagnosticRows{ visible: true, line: item.line, end_line: item.end_line }
   }
-  return false
+  if diagnostics.revision == 0 { return DiagnosticRows{} }
+  change := buffer.changes_since(doc, diagnostics.revision)
+  if !change.found || change.low > doc.length || change.high > doc.length { return DiagnosticRows{} }
+  // Text before the edit and after it is unchanged; only the rows after it
+  // move, by the number of lines the edit added or removed. A stale
+  // diagnostic touching the edited rows is hidden, never attached to
+  // different text.
+  edit_row := buffer.row_at(doc, change.low)
+  if item.end_line < edit_row {
+    return DiagnosticRows{ visible: true, line: item.line, end_line: item.end_line }
+  }
+  if diagnostics.line_count == 0 { return DiagnosticRows{} }
+  after := doc.line_count - buffer.row_at(doc, change.high)
+  if after > diagnostics.line_count { return DiagnosticRows{} }
+  old_end_row := diagnostics.line_count - after
+  if item.line <= old_end_row || item.end_line < item.line { return DiagnosticRows{} }
+  line := item.line + doc.line_count - diagnostics.line_count
+  return DiagnosticRows{ visible: true, line: line, end_line: line + item.end_line - item.line }
 }
-fn diagnostics_visible_count(doc: *const buffer.Document, diagnostics: *const Diagnostics) usize {
-  if diagnostics.count == 0 { return 0 }
-  if diagnostics.revision == doc.revision { return diagnostics.count }
+fn diagnostics_visible_count(doc: *const buffer.Document, diagnostics: *const Diagnostics, now: u64) usize {
   visible: usize = 0
   for index in 0..diagnostics.count {
-    if diagnostic_item_valid(doc, diagnostics, &diagnostics.items[index]) {
+    if diagnostic_rows(doc, diagnostics, &diagnostics.items[index], now).visible {
       visible += 1
     }
   }
   return visible
+}
+// Record each slot's latest edit and its rows. Runs before language-server
+// messages are applied, so a publish for an edit always finds it recorded.
+// True when a held diagnostic is due to show.
+fn diagnostics_edit_tick(app: *App) bool {
+  now := platform.ticks()
+  due := false
+  for slot in app.documents.slots {
+    doc := slot.document
+    if doc == nil { continue }
+    diagnostics := &slot.diagnostics
+    if diagnostics.edit_revision != doc.revision {
+      change := buffer.changes_since(doc, diagnostics.edit_revision)
+      if diagnostics.edit_revision != 0 && change.found && change.high <= doc.length {
+        diagnostics.edit_at = now
+        if diagnostics.edit_at == 0 {
+          diagnostics.edit_at = 1
+        }
+        diagnostics.edit_first_row = buffer.row_at(doc, change.low)
+        diagnostics.edit_last_row = buffer.row_at(doc, change.high)
+      } else {
+        diagnostics.edit_at = 0
+      }
+      diagnostics.edit_revision = doc.revision
+    } else if diagnostics.edit_at != 0 && now >= diagnostics.edit_at + DiagnosticSettleMs {
+      diagnostics.edit_at = 0
+      due = due || diagnostics.count > 0
+    }
+  }
+  return due
+}
+// The next moment a held diagnostic shows, or 0.
+fn diagnostics_settle_due(app: *const App) u64 {
+  due: u64 = 0
+  for slot in app.documents.slots {
+    at := slot.diagnostics.edit_at
+    if at != 0 && (due == 0 || at + DiagnosticSettleMs < due) {
+      due = at + DiagnosticSettleMs
+    }
+  }
+  return due
 }
 fn draw_diagnostics(renderer: rawptr, app: *App, typography: *Typography, viewport: TextViewport, x: f32, y: f32) usize {
   slot := app.documents.slots[app.documents.active]
@@ -48,16 +106,18 @@ fn draw_diagnostics(renderer: rawptr, app: *App, typography: *Typography, viewpo
   index: usize = 0
   first_row := buffer.row_at(doc, viewport.start)
   last_row := buffer.row_at(doc, viewport.end)
+  now := platform.ticks()
   for index < diagnostics.count {
     item := &diagnostics.items[index]
     index += 1
-    if !diagnostic_item_valid(doc, diagnostics, item) { continue }
-    if item.end_line < item.line || item.end_line < first_row || item.line > last_row { continue }
-    row := item.line
+    rows := diagnostic_rows(doc, diagnostics, item, now)
+    if !rows.visible { continue }
+    if rows.end_line < rows.line || rows.end_line < first_row || rows.line > last_row { continue }
+    row := rows.line
     if row < first_row {
       row = first_row
     }
-    stop := item.end_line
+    stop := rows.end_line
     if stop > last_row {
       stop = last_row
     }
@@ -66,18 +126,18 @@ fn draw_diagnostics(renderer: rawptr, app: *App, typography: *Typography, viewpo
       ending := buffer.line_end(doc, beginning)
       low := beginning
       high := ending
-      if row == item.line {
+      if row == rows.line {
         start := diagnostic_offset(doc, row, item.character)
         if !start.valid { break }
         low = start.value
       }
-      if row == item.end_line {
+      if row == rows.end_line {
         finish := diagnostic_offset(doc, row, item.end_character)
         if !finish.valid { break }
         high = finish.value
       }
       // LSP ranges are half-open; an end at the next line start adds no mark.
-      if row > item.line && high == beginning { break }
+      if row > rows.line && high == beginning { break }
       if low < viewport.start || high > viewport.end || high < low { break }
       first := ttf.Substring{}
       last := ttf.Substring{}

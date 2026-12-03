@@ -30,6 +30,7 @@ LAYOUTS = [
  ('SyntaxParseOptions', 'TSParseOptions', 'payload progress_callback:progress'),
  ('SyntaxQueryOptions', 'TSQueryCursorOptions', 'payload progress_callback:progress'),
  ('TsNode', 'TSNode', 'context id tree'),
+ ('SyntaxCursor', 'TSTreeCursor', 'tree id context'),
  ('TsCapture', 'TSQueryCapture', 'node index'),
  ('TsMatch', 'TSQueryMatch', 'id pattern_index capture_count captures'),
  ('TsPredicateStep', 'TSQueryPredicateStep', 'type:kind value_id:id'),
