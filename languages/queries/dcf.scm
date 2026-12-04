@@ -16,13 +16,6 @@
 (modifier
   format: (format_name) @constant)
 
-(schema_rule
-  key: (key_segment) @variable.other.member)
-(schema_rule
-  optional: "?" @operator)
-(member
-  key: (dotted_key) @variable.other.member)
-
 (boolean) @constant.builtin.boolean
 (integer) @constant
 (float) @constant
@@ -34,5 +27,23 @@
 (block_string) @string
 (bare_word) @string
 (escape_sequence) @constant
+
+; Keys and table headers (mapped to DNA's palette, matching hcl.scm).
+(schema_rule
+  key: (key_segment) @function)
+(schema_rule
+  optional: "?" @operator)
+(member
+  key: (dotted_key) @function)
+(member
+  key: (dotted_key) @type
+  value: (table))
+(key_segment
+  (quoted_string) @function)
+(member
+  key: (dotted_key
+    (key_segment
+      (quoted_string) @type))
+  value: (table))
 
 ["=" ":" "|"] @operator
