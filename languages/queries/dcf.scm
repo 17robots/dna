@@ -2,6 +2,12 @@
 (schema_directive) @keyword.directive
 (doc_comment) @comment
 (comment) @comment
+(block_comment) @comment
+
+(use_statement "use" @keyword)
+(extend_statement "extend" @keyword)
+(schema_use "use" @keyword)
+(value_use "use" @keyword)
 
 (type_alias
   "type" @keyword
