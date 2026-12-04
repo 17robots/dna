@@ -45,18 +45,27 @@ with tempfile.TemporaryDirectory(prefix='dna-desktop-') as directory:
     package = work/'DNA with spaces "quotes" $cash `ticks` \\ and 100% & more'
     shutil.copytree(ASSETS, package)
     launcher = package/'dna'
-    launcher.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$DNA_DESKTOP_TEST_LOG"\n')
+    launcher.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$DNA_DESKTOP_TEST_LOG"\nprintf \'%s\\n\' "$PATH" > "$DNA_DESKTOP_TEST_PATH"\n')
     launcher.chmod(0o755)
     home = work/'home'
     home.mkdir()
+    local_bin = home/'.local/bin'
+    local_bin.mkdir(parents=True)
     data = work/'custom data'
+    mise_shims = data/'mise/shims'
+    mise_shims.mkdir(parents=True)
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data), PATH=os.defpath,
-               DNA_DESKTOP_TEST_LOG=str(work/'argv.log'))
+               DNA_DESKTOP_TEST_LOG=str(work/'argv.log'),
+               DNA_DESKTOP_TEST_PATH=str(work/'path.log'))
     document = work/'file with spaces and %f.txt'
     document.write_text('fixture')
     install(package, env)
     for entry, mode in zip(entries(data), ('--gui', '--tui')):
         launch(entry, mode, document, env, work)
+        seen_path = (work/'path.log').read_text().strip().split(os.pathsep)
+        assert str(mise_shims) in seen_path, seen_path
+        assert str(local_bin) in seen_path, seen_path
+        assert seen_path.index(str(mise_shims)) < seen_path.index(str(local_bin)), seen_path
     # Repeating setup is idempotent; an upgrade replaces both executable paths.
     before = [entry.read_bytes() for entry in entries(data)]
     install(package, env)

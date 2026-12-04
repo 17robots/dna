@@ -211,6 +211,21 @@ for fallback in "$root"/lib/host/*; do
     esac
 done
 export LD_LIBRARY_PATH="$path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Desktop launchers do not source shell startup files; include mise shims and
+# ~/.local/bin when present so language servers and formatters (dyn, dcf, etc.)
+# are found on PATH.
+if [ -n "${HOME:-}" ]; then
+    mise_root="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}"
+    for extra_bin in "$HOME/.local/bin" "$mise_root/shims"; do
+        [ -d "$extra_bin" ] || continue
+        case ":${PATH:-}:" in
+            *":$extra_bin:"*) ;;
+            *":$mise_root/installs/"*) PATH="${PATH:+$PATH:}$extra_bin" ;;
+            *) PATH="$extra_bin${PATH:+:$PATH}" ;;
+        esac
+    done
+    export PATH
+fi
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
     exec "$root/bin/dna-wayland" "$@"
 fi
