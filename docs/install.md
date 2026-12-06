@@ -5,7 +5,7 @@
 The Linux x86-64 preview requires **glibc 2.38 or newer** (Ubuntu 24.04, Debian
 13, Fedora 39 and later), a system monospace font, and desktop display
 libraries for GUI mode. See [PRERELEASE.md](../PRERELEASE.md) before
-installing. Preview.30 changes are recorded in
+installing. Preview.32 changes are recorded in
 [RELEASE_NOTES.md](../RELEASE_NOTES.md).
 
 ```sh
