@@ -229,6 +229,7 @@ fn syntax_slot_tick(app: *App, slot: *Slot) bool {
   // slot.colors still shows the old revision. Unfinished code on the edited
   // lines must not recolor the others, so the worker keeps their colors while
   // the new tree has a syntax error between the edit and the lines it changed.
+  if !syntax_colors_ensure(slot, doc.length + 1) { return false }
   if mapped && slot.syntax_revision != 0 && change.old_length < slot.colors.len && change.low <= change.high && change.high <= doc.length {
     keep := SyntaxKeep{ low: #cast(u32, change.low), old_high: #cast(u32, change.old_high), high: #cast(u32, change.high), old_length: #cast(u32, change.old_length), line_low: #cast(u32, buffer.row_start(doc, row)), line_high: #cast(u32, buffer.line_end(doc, change.high)) }
     if syntax_colors_kept(slot.syntax, &slot.colors[0], #cast(u32, doc.length), doc.revision, &keep) != 0 {
@@ -242,6 +243,38 @@ fn syntax_slot_tick(app: *App, slot: *Slot) bool {
     return true
   }
   return false
+}
+// Allocate or grow slot.colors on demand so plain text and small files do not
+// reserve 256 MiB of virtual address space. Preserves existing bytes for
+// syntax_colors_kept.
+fn syntax_colors_ensure(slot: *Slot, needed: usize) bool {
+  if needed == 0 { return true }
+  if slot.colors.len >= needed { return true }
+  limit := buffer.LargeFile + 1
+  if needed > limit { return false }
+  capacity := slot.colors.len * 2
+  if capacity < 4096 {
+    capacity = 4096
+  }
+  for capacity < needed {
+    capacity *= 2
+  }
+  if capacity > limit {
+    capacity = limit
+  }
+  next_arena := arena_owner.try_create(capacity + 64)
+  if next_arena == nil { return false }
+  host.small_pages(next_arena.data)
+  next := mem.push_bytes(next_arena, capacity)
+  if slot.colors.len > 0 {
+    _ = slice.copy(next[..slot.colors.len], slot.colors)
+  }
+  if slot.colors_arena != nil {
+    arena_owner.release(slot.colors_arena)
+  }
+  slot.colors_arena = next_arena
+  slot.colors = next
+  return true
 }
 // Color output extends beyond the drawn view. Parsing reads the whole snapshot.
 const SyntaxMargin: usize = 524288
@@ -302,7 +335,9 @@ fn syntax_window_tick(slot: *Slot) bool {
   }
   // Older colors stay drawn while a moved window parses at the same revision.
   if slot.syntax_shown_tag == slot.syntax_window_tag { return false }
-  if syntax_colors(slot.syntax, &slot.colors[0], #cast(u32, slot.syntax_window_high - slot.syntax_window_low), slot.syntax_window_tag) != 0 {
+  window_len := slot.syntax_window_high - slot.syntax_window_low
+  if !syntax_colors_ensure(slot, window_len + 1) { return false }
+  if syntax_colors(slot.syntax, &slot.colors[0], #cast(u32, window_len), slot.syntax_window_tag) != 0 {
     slot.syntax_shown_low = slot.syntax_window_low
     slot.syntax_shown_high = slot.syntax_window_high
     slot.syntax_shown_tag = slot.syntax_window_tag
@@ -438,138 +473,24 @@ fn draw_syntax(renderer: rawptr, app: *App, typography: *Typography, viewport: T
     display_change.old_high += end - display_change.high
     display_change.high = end
   }
-  if !platform.tui_active() {
-    state := SyntaxDisplayInk{ slot: slot, change: display_change, current: current }
-    state.palette[0] = rgb_value(theme().text)
-    for style in 1..7 {
-      state.palette[style] = rgb_value(syntax_color(#cast(u8, style)))
+  state := SyntaxDisplayInk{ slot: slot, change: display_change, current: current }
+  state.palette[0] = rgb_value(theme().text)
+  is_tui := platform.tui_active()
+  for style in 1..7 {
+    encoded := rgb_value(syntax_color(#cast(u8, style)))
+    if is_tui && syntax_italic(#cast(u8, style)) {
+      encoded |= 0x01000000
     }
-    arranged := &current_pane_text(typography).layout
-    for index in 0..arranged.count {
-      state.offset = arranged.origins[index]
-      text := arranged.lines[arranged.rows[index]].text
-      if !ttf.draw_colored(text, x, y + #cast(f32, index) * arranged.line, syntax_display_ink, #cast(rawptr, &state)) {
-        #panic("syntax line draw")
-      }
-    }
-    return true
+    state.palette[style] = encoded
   }
-  at := viewport.start
-  span_index: usize = 0
-  for at < viewport.end {
-    row := buffer.row_at(doc, at)
-    row_low := buffer.row_start(doc, row)
-    row_high := buffer.line_end(doc, at)
-    origin := line_draw_start(doc, row_low, row_high)
-    shown := line_draw_end(doc, origin, row_high)
-    if at < origin {
-      at = origin
+  arranged := &current_pane_text(typography).layout
+  for index in 0..arranged.count {
+    state.offset = arranged.origins[index]
+    text := arranged.lines[arranged.rows[index]].text
+    if !ttf.draw_colored(text, x, y + arranged.row_y[index], syntax_display_ink, #cast(rawptr, &state)) {
+      #panic("syntax line draw")
     }
-    if at >= shown {
-      at = row_high
-      if at < doc.length {
-        at += 1
-      }
-      continue
-    }
-    // Tabs/newlines have no colored ink. Split at them so tab stops retain the
-    // positions from the original document layout, rather than a span's origin.
-    if buffer.byte_at(doc, at) == 9 || buffer.byte_at(doc, at) == 10 {
-      at += 1
-      continue
-    }
-    style := syntax_display_style(slot, display_change, current, at)
-    end := at + 1
-    for end < shown && end < viewport.end && syntax_display_style(slot, display_change, current, end) == style && buffer.byte_at(doc, end) != 9 && buffer.byte_at(doc, end) != 10 {
-      end += 1
-    }
-    if style != 0 {
-      first := ttf.Substring{}
-      last := ttf.Substring{}
-      cached: *SpanText = nil
-      if span_index < 128 && typography.current_pane < 15 && typography.pane_text[typography.current_pane] != nil {
-        cached = &typography.pane_text[typography.current_pane].spans[span_index]
-        if cached.identity != slot.identity || cached.revision != doc.revision || cached.start != at || cached.end != end {
-          cached.identity = slot.identity
-          cached.revision = doc.revision
-          cached.start = at
-          cached.end = end
-          cached.geometry_ready = false
-          cached.text_ready = false
-        }
-        if cached.viewport_start != viewport.start || cached.viewport_end != viewport.end {
-          cached.viewport_start = viewport.start
-          cached.viewport_end = viewport.end
-          cached.geometry_ready = false
-        }
-      }
-      span_index += 1
-      geometry_ready: bool = false
-      if cached != nil && cached.geometry_ready {
-        first = cached.first
-        last = cached.last
-        geometry_ready = true
-      } else {
-        geometry_ready = layout_substring(&current_pane_text(typography).layout, doc, at, &first) && layout_substring(&current_pane_text(typography).layout, doc, buffer.previous(doc, end), &last)
-        if cached != nil && geometry_ready {
-          cached.first = first
-          cached.last = last
-          cached.geometry_ready = true
-        }
-      }
-      if geometry_ready {
-        left := #cast(i32, x) + first.x
-        top := #cast(i32, y) + first.y
-        right := #cast(i32, x) + last.x + last.width
-        bottom := top + #cast(i32, typography.line)
-        if left < clipping.x {
-          left = clipping.x
-        }
-        if top < clipping.y {
-          top = clipping.y
-        }
-        if right > clipping.x + clipping.width {
-          right = clipping.x + clipping.width
-        }
-        if bottom > clipping.y + clipping.height {
-          bottom = clipping.y + clipping.height
-        }
-        clip := platform.PixelRect{ x: left, y: top, width: right - left, height: bottom - top }
-        if clip.width > 0 && clip.height > 0 {
-          span_start := ttf.Substring{}
-          span_text := typography.syntax_text
-          if cached != nil {
-            if cached.text == nil {
-              blank: [1]u8 = [0]
-              cached.text = ttf.create(typography.engine, typography.font, &blank[0], 0)
-              if cached.text == nil || !ttf.whitespace_visible(cached.text, true) || !ttf.wrap(cached.text, 0) {
-                #panic("syntax cache allocation")
-              }
-            }
-            span_text = cached.text
-            if !cached.text_ready {
-              if !ttf.set(span_text, buffer.pointer(doc, at, end), end - at) || !ttf.substring(span_text, 0, &cached.origin) {
-                #panic("syntax span update")
-              }
-              cached.text_ready = true
-            }
-            span_start = cached.origin
-          } else {
-            if !ttf.set(span_text, buffer.pointer(doc, at, end), end - at) || !ttf.substring(span_text, 0, &span_start) {
-              #panic("syntax overflow span")
-            }
-          }
-          // Cached geometry is local to the text. Scroll/clip and theme remain live.
-          ttf.italic(span_text, syntax_italic(style))
-          if !platform.clip(renderer, &clip) || !tint(span_text, syntax_color(style)) || !ttf.draw(span_text, x + #cast(f32, (first.x - span_start.x)), y + #cast(f32, (first.y - span_start.y))) {
-            #panic("syntax span draw")
-          }
-        }
-      }
-    }
-    at = end
   }
-  _ = platform.clip(renderer, &clipping)
   return true
 }
 fn language_install(app: *App, name: []const u8) {
@@ -599,10 +520,15 @@ fn language_install(app: *App, name: []const u8) {
     app.documents.slots[app.terminal_state.slot].terminal.refresh_syntax = true
   }
 }
+// True when a syntax handle points to a real SyntaxWorker rather than nil or a
+// deterministic test sentinel (e.g. rawptr(1) in pending-syntax frame fixtures).
+fn syntax_real(syntax: rawptr) bool {
+  return syntax != nil && #cast(usize, syntax) > 4096
+}
 fn indent_width(app: *App) usize {
   config := active_file_config(app)
   if config.indent_explicit { return config.indent_width }
-  if app.documents.slots[app.documents.active].syntax != nil {
+  if syntax_real(app.documents.slots[app.documents.active].syntax) {
     return syntax_indent(app.documents.slots[app.documents.active].syntax)
   }
   return config.indent_width
@@ -615,7 +541,7 @@ fn syntax_reset(slot: *Slot) {
 }
 fn filetype_name(slot: *Slot) []const u8 {
   if slot.filetype_length > 0 { return slot.filetype[..slot.filetype_length] }
-  if slot.syntax != nil {
+  if syntax_real(slot.syntax) {
     name := syntax_name(slot.syntax)
     return #slice(name, c.string_length(name, 65))
   }

@@ -14,10 +14,14 @@ struct ProjectSearchState {
   worker: rawptr,
   count: usize,
   status: ProjectFindStatus,
+  pending_submit: bool,
+  submit_due: u64,
   root: [4096]u8,
   root_length: usize,
   query: [4096]u8,
   query_length: usize,
+  preview_line: usize,
+  preview_first_line: usize,
 }
 
 // Owns one cancellable search worker. Results describe saved files, never dirty
@@ -42,14 +46,54 @@ fn project_search_open(app: *App) {
   app.project_find.root_length = copy_text(app.project_find.root[..], app.workspace.project[..app.workspace.project_length])
   project_search_refresh(app)
 }
+// Ripgrep-style smartcase: lowercase queries search case-insensitively via
+// `(?i)`; queries with any uppercase letter or explicit `(?` stay exact.
+fn project_search_format_query(raw: []const u8, out: []u8) usize {
+  if raw.len == 0 {
+    if out.len > 0 {
+      out[0] = 0
+    }
+    return 0
+  }
+  has_upper := false
+  for b in raw {
+    if b >= 'A' && b <= 'Z' {
+      has_upper = true
+      break
+    }
+  }
+  explicit_flag := raw.len >= 2 && raw[0] == '(' && raw[1] == '?'
+  if !has_upper && !explicit_flag && raw.len + 5 < out.len {
+    used := copy_text(out, "(?i)")
+    add_text(out, &used, raw)
+    return used
+  }
+  return copy_text(out, raw)
+}
 fn project_search_refresh(app: *App) {
-  app.project_find.query_length = copy_text(app.project_find.query[..], app.prompt_state.text[..app.prompt_state.length])
+  app.project_find.query_length = project_search_format_query(app.prompt_state.text[..app.prompt_state.length], app.project_find.query[..])
   app.prompt_state.selected = 0
   app.project_find.count = 0
   app.project_find.status = .Searching
-  project_search_submit(app.project_find.worker, &app.project_find.root[0], &app.prompt_state.text[0])
+  app.project_find.preview_line = 0
+  if app.prompt_state.length == 0 {
+    app.project_find.pending_submit = false
+    app.project_find.submit_due = 0
+    project_search_submit(app.project_find.worker, &app.project_find.root[0], &app.project_find.query[0])
+    return
+  }
+  // Brief trailing debounce so rapid typing does not launch redundant full-tree scans.
+  app.project_find.pending_submit = true
+  app.project_find.submit_due = platform.ticks() + 60
 }
 fn project_search_tick(app: *App) bool {
+  if app.project_find.pending_submit {
+    if platform.ticks() < app.project_find.submit_due { return false }
+    app.project_find.pending_submit = false
+    app.project_find.submit_due = 0
+    project_search_submit(app.project_find.worker, &app.project_find.root[0], &app.project_find.query[0])
+    return app.prompt_state.panel == .ProjectSearch
+  }
   status: i32 = 0
   count := project_search_count(app.project_find.worker, &status)
   changed := count != app.project_find.count || project_find_status(status) != app.project_find.status
@@ -58,6 +102,8 @@ fn project_search_tick(app: *App) bool {
   return changed && app.prompt_state.panel == .ProjectSearch
 }
 fn project_search_close(app: *App) {
+  app.project_find.pending_submit = false
+  app.project_find.submit_due = 0
   if app.project_find.worker != nil {
     status: i32 = 0
     _ = project_search_count(app.project_find.worker, &status)
@@ -84,37 +130,162 @@ fn project_search_accept(app: *App) {
   }
   add_text(path[..], &length, "/")
   add_text(path[..], &length, hit.path[..relative_length])
-  compiled := pattern.open_lines(app.prompt_state.text[..app.prompt_state.length])
+  compiled := pattern.open_lines(app.project_find.query[..app.project_find.query_length])
   defer pattern.close(&compiled)
+  if app.documents.count > 0 && app.documents.current != nil && app.documents.slots[app.documents.active].terminal.handle == nil {
+    jump_push(app)
+  }
   open_file(app, path[..length])
   if app.prompt_state.panel == .Message { return }
-  found := pattern.find_document(&compiled, app.documents.current, hit.start)
+  doc := app.documents.current
+  found := pattern.find_document(&compiled, doc, hit.start)
   if !found.found || found.start != hit.start || found.end != hit.end {
-    notice(app, "File changed since search. Search again for current locations.")
+    // Buffer has unsaved edits or moved lines; fall back to the hit's line/column
+    // instead of refusing to jump.
+    target_row: usize = 0
+    if hit.line > 0 {
+      target_row = hit.line - 1
+    }
+    if target_row >= doc.line_count {
+      target_row = doc.line_count - 1
+    }
+    row_low := buffer.row_start(doc, target_row)
+    row_high := buffer.line_end(doc, row_low)
+    target := row_low
+    if hit.column > 1 {
+      col_offset := hit.column - 1
+      if row_low + col_offset < row_high {
+        target = buffer.boundary(doc, row_low + col_offset)
+      } else {
+        target = row_high
+      }
+    }
+    buffer.move_to(doc, target, false)
+    doc.secondary.count = 0
+    app.view.extend = false
+    app.view.insert = false
+    app.prompt_state.panel = .None
+    status_note(app, "Buffer modified since search; jumped to recorded line.")
     return
   }
-  app.documents.current.anchor = hit.start
-  app.documents.current.cursor = hit.end
-  app.documents.current.secondary.count = 0
+  doc.anchor = hit.start
+  doc.cursor = hit.end
+  doc.secondary.count = 0
   app.view.extend = false
   app.view.insert = false
   app.prompt_state.panel = .None
+}
+// Stream a file window centered around `hit_line` into the shared picker preview
+// buffer (O(1) stack memory, no heap allocation, symlink-safe).
+fn project_search_preview_update(app: *App, typography: *Typography, path: []const u8, hit_line: usize, rows: usize) {
+  preview := &app.picker_state.preview
+  if buffer.equal(preview.path[..preview.path_length], path) && app.project_find.preview_line == hit_line && preview.rows == rows && preview.length > 0 {
+    return
+  }
+  preview.path_length = copy_text(preview.path[..], path)
+  preview.rows = rows
+  preview.epoch = app.picker_state.epoch
+  preview.revision = 0
+  app.project_find.preview_line = hit_line
+  first_line: usize = 1
+  lead := rows / 3
+  if hit_line > lead + 1 {
+    first_line = hit_line - lead
+  }
+  app.project_find.preview_first_line = first_line
+  if path.len == 0 {
+    preview_show(app, typography, "")
+    return
+  }
+  opened := dna_fs.open_no_follow(path) catch {
+    preview_show(app, typography, "Cannot open preview")
+    return
+  }
+  defer fs.close(&opened)
+  actual := fs.file_metadata(&opened) catch {
+    preview_show(app, typography, "No preview")
+    return
+  }
+  if (actual.mode & 61440) != 32768 {
+    preview_show(app, typography, "No preview for special files")
+    return
+  }
+  out: [8192]u8
+  used: usize = 0
+  chunk: [16384]u8
+  line_no: usize = 1
+  shown_lines: usize = 0
+  max_lines := rows
+  if max_lines == 0 {
+    max_lines = 1
+  }
+  for shown_lines < max_lines && used < 8190 {
+    got := fs.read(&opened, chunk[..]) catch { break }
+    if got == 0 { break }
+    for i in 0..got {
+      b := chunk[i]
+      if b == 0 {
+        preview_show(app, typography, "Binary file")
+        return
+      }
+      if line_no >= first_line {
+        if used < 8190 {
+          out[used] = b
+          used += 1
+        }
+        if b == 10 {
+          shown_lines += 1
+          if shown_lines >= max_lines || used >= 8190 { break }
+        }
+      }
+      if b == 10 {
+        line_no += 1
+      }
+    }
+  }
+  for used > 0 && !utf8.valid(out[..used]) {
+    used -= 1
+  }
+  preview_show(app, typography, out[..used])
 }
 fn draw_project_search(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32, status: f32) {
   ui := &app.ui
   ui_panel_begin(ui, typography)
   line := typography.line
+  scale := typography.scale
+  padding := 12.0 * scale
   head := mem.push_bytes(ui.frame_arena, 8192)
   length: usize = 0
-  add_text(head, &length, "project regex > ")
-  add_text(head, &length, app.prompt_state.text[..app.prompt_state.length])
-  add_text(head, &length, "_")
+  add_text(head, &length, "project search (smartcase) > ")
+  prompt_render_text(&app.prompt_state, head, &length)
   rows := ui_sheet_rows(typography, height, status)
   app.picker_state.rows = rows
   count := app.project_find.count
   selected := app.prompt_state.selected
   opening := app.view.animation.panel != .ProjectSearch
-  list := ui_sheet_begin(app, ui, typography, "project search", width, height, status, head[..length])
+  show_preview := app.config.picker_preview && #cast(f32, width) >= typography.cell * 72.0
+  rect := place_rect(app, SurfaceDialog, width, height, status, scale, platform.Rect{ x: #cast(f32, width) * 0.05, y: (#cast(f32, height) - status) * 0.06, width: #cast(f32, width) * 0.9, height: (#cast(f32, height) - status) * 0.88 })
+  if opening {
+    motion.snap(&ui.sheet_open, 0.0)
+  }
+  slide := animated_value(app, &ui.sheet_open, 0.0, app.config.popup_animation_ms, false)
+  _ = ui_frame(ui, "project search", platform.Rect{ x: rect.x, y: rect.y + slide, width: rect.width, height: rect.height }, padding, padding, scale)
+  title := ui_label(ui, "header", head[..length], 0)
+  ui_size(ui, title, UiAxisX, .Percent, 1.0, 0.0)
+  ui_spacer(ui, "gap", line)
+  body := ui_make(ui, ui_key(ui, "body"), 0)
+  ui.boxes[body].axis = UiAxisX
+  ui_size(ui, body, UiAxisX, .Percent, 1.0, 1.0)
+  ui_size(ui, body, UiAxisY, .Percent, 1.0, 0.0)
+  ui_push(ui, body)
+  list := ui_make(ui, ui_key(ui, "list"), UiClip | UiScroll)
+  if show_preview {
+    list_w := (rect.width - padding * 3.0) * 0.46
+    ui_size(ui, list, UiAxisX, .Pixels, list_w / scale, 1.0)
+  } else {
+    ui_size(ui, list, UiAxisX, .Percent, 1.0, 1.0)
+  }
+  ui_size(ui, list, UiAxisY, .Percent, 1.0, 1.0)
   ui_list_scroll(app, ui, list, count, selected, line * #cast(f32, rows), opening || count < ui.sheet_count, opening || selected != ui.sheet_selected || count != ui.sheet_count)
   window := ui_list_window(ui, list, count, line * #cast(f32, rows))
   ui_push(ui, list)
@@ -135,14 +306,33 @@ fn draw_project_search(renderer: rawptr, app: *App, typography: *Typography, wid
     ui_text_set(ui, row, label[..used])
     ui.boxes[row].value = index
     ui_size(ui, row, UiAxisX, .Percent, 1.0, 1.0)
-    ui_size(ui, row, UiAxisY, .Pixels, line / typography.scale, 1.0)
+    ui_size(ui, row, UiAxisY, .Pixels, line / scale, 1.0)
     ui_animate(app, ui, row, index == selected)
   }
   ui_spacer(ui, "below", #cast(f32, (count - window.last)) * line)
   ui_pop(ui)
+  preview_box: usize = 0
+  if show_preview {
+    gutter := ui_make(ui, ui_key(ui, "gutter"), 0)
+    ui.boxes[gutter].axis = UiAxisX
+    ui_size(ui, gutter, UiAxisX, .Pixels, padding / scale, 1.0)
+    ui_size(ui, gutter, UiAxisY, .Percent, 1.0, 1.0)
+    ui_push(ui, gutter)
+    before := ui_make(ui, ui_key(ui, "before"), 0)
+    ui_size(ui, before, UiAxisX, .Pixels, padding * 0.5 / scale, 1.0)
+    separator := ui_make(ui, ui_key(ui, "separator"), UiBackground)
+    ui.boxes[separator].fill = theme().border
+    ui_size(ui, separator, UiAxisX, .Pixels, 1.0, 1.0)
+    ui_size(ui, separator, UiAxisY, .Percent, 1.0, 1.0)
+    ui_pop(ui)
+    preview_box = ui_make(ui, ui_key(ui, "preview"), UiClip)
+    ui_size(ui, preview_box, UiAxisX, .Percent, 1.0, 0.0)
+    ui_size(ui, preview_box, UiAxisY, .Percent, 1.0, 1.0)
+  }
+  ui_pop(ui)
   footer: []const u8 = "Saved files • arrows choose • enter or double-click opens • esc closes"
   if count == 0 {
-    footer = "No matches in saved files. Type a regular expression."
+    footer = "No matches in saved files. Type text or a regular expression."
   }
   if app.project_find.status == .Searching {
     footer = "Searching saved files… edit query to restart; esc closes"
@@ -158,6 +348,35 @@ fn draw_project_search(renderer: rawptr, app: *App, typography: *Typography, wid
   ui.sheet_count = count
   ui_layout(ui)
   ui_render(renderer, ui, typography, width, height)
+  if show_preview && selected < count {
+    chosen_hit := ProjectHit{}
+    if project_search_row(app.project_find.worker, selected, &chosen_hit) != 0 {
+      full_path: [4096]u8
+      flen := copy_text(full_path[..], app.project_find.root[..app.project_find.root_length])
+      rlen := c.string_length(&chosen_hit.path[0], 4096)
+      if flen + rlen + 2 < 4096 {
+        add_text(full_path[..], &flen, "/")
+        add_text(full_path[..], &flen, chosen_hit.path[..rlen])
+        area := ui.boxes[preview_box].rect
+        project_search_preview_update(app, typography, full_path[..flen], chosen_hit.line, rows)
+        shown := app.picker_state.preview.bytes[..app.picker_state.preview.length]
+        colors := picker_preview_colors(app, full_path[..flen], nil, shown)
+        ui_clip_rect(renderer, area)
+        if chosen_hit.line >= app.project_find.preview_first_line {
+          match_row := chosen_hit.line - app.project_find.preview_first_line
+          band_y := area.y + #cast(f32, match_row) * line
+          if band_y >= area.y && band_y < area.y + area.height {
+            band := platform.Rect{ x: area.x, y: band_y, width: area.width, height: line }
+            _ = paint(renderer, theme().selection) && platform.fill(renderer, &band)
+          }
+        }
+        if !preview_draw_colored(typography.preview_text, area.x, area.y, theme().text, colors) {
+          #panic("project search preview draw")
+        }
+        ui_clip_reset(renderer)
+      }
+    }
+  }
 }
 
 fn project_search_release(app: *App) {
@@ -184,7 +403,16 @@ fn sheet_mouse(app: *App, typography: *Typography, x: f32, y: f32, pressed: bool
     return
   }
   hit := ui_hit(ui, x, y)
-  if hit == 0 || app.prompt_state.panel != .ProjectSearch || ui.boxes[hit].value >= app.project_find.count {
+  if hit == 0 { return }
+  if app.prompt_state.panel == .ReplacePreview {
+    row := ui.boxes[hit].value
+    if row < app.replacement.plan.count {
+      app.prompt_state.selected = row
+      app.replacement.plan.files[row].enabled = !app.replacement.plan.files[row].enabled
+    }
+    return
+  }
+  if app.prompt_state.panel != .ProjectSearch || ui.boxes[hit].value >= app.project_find.count {
     return
   }
   app.prompt_state.selected = ui.boxes[hit].value

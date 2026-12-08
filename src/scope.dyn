@@ -1,0 +1,357 @@
+// Current-scope breadcrumb (Tree-sitter enclosing type/function with fast
+// indentation/declaration fallback). Defaults to an inline status-bar segment
+// and becomes a dedicated sticky bar or floating pill when positioned via
+// `:place scope ...` or `[place.scope]`.
+
+struct ScopeCache {
+  identity: u64,
+  revision: u64,
+  syntax_tag: u64,
+  row: usize,
+  label: [128]u8,
+  length: usize,
+  valid: bool,
+}
+
+fn scope_syntax_pending(app: *const App, slot: *const Slot, doc: *const buffer.Document, offset: usize) bool {
+  if slot == nil || !app.config.syntax_enabled { return false }
+  if (slot.file.length > 0 || slot.filetype_length > 0) && !slot.syntax_checked { return true }
+  if slot.syntax == nil { return false }
+  if slot.syntax_revision != doc.revision { return true }
+  if doc.length >= buffer.LargeFile {
+    return slot.syntax_shown_high <= slot.syntax_shown_low || offset < slot.syntax_shown_low || offset >= slot.syntax_shown_high
+  }
+  return false
+}
+
+fn scope_is_comment_or_string(slot: *const Slot, offset: usize) bool {
+  if slot == nil || slot.colors.len == 0 { return false }
+  if slot.syntax_shown_high > slot.syntax_shown_low {
+    if offset < slot.syntax_shown_low || offset >= slot.syntax_shown_high { return false }
+    rel := offset - slot.syntax_shown_low
+    if rel >= slot.colors.len { return false }
+    s := slot.colors[rel]
+    return s == 1 || s == 2
+  }
+  if offset >= slot.colors.len { return false }
+  s := slot.colors[offset]
+  return s == 1 || s == 2
+}
+
+fn scope_starts_with(text: []const u8, prefix: []const u8) bool {
+  return text.len >= prefix.len && buffer.equal(text[..prefix.len], prefix)
+}
+
+// True when a trimmed line begins an enclosing declaration (function, method,
+// struct, class, enum, impl, interface, trait, module, namespace).
+fn scope_declaration_kind(trimmed: []const u8) u8 {
+  // 2 = container/type (class, struct, enum, impl, trait, interface, mod, namespace)
+  // 1 = callable (fn, def, func, function, sub)
+  if scope_starts_with(trimmed, "class ") || scope_starts_with(trimmed, "export class ") || scope_starts_with(trimmed, "export default class ") || scope_starts_with(trimmed, "struct ") || scope_starts_with(trimmed, "pub struct ") || scope_starts_with(trimmed, "enum ") || scope_starts_with(trimmed, "pub enum ") || scope_starts_with(trimmed, "impl ") || scope_starts_with(trimmed, "impl<") || scope_starts_with(trimmed, "trait ") || scope_starts_with(trimmed, "pub trait ") || scope_starts_with(trimmed, "interface ") || scope_starts_with(trimmed, "export interface ") || scope_starts_with(trimmed, "namespace ") || scope_starts_with(trimmed, "module ") || scope_starts_with(trimmed, "mod ") || scope_starts_with(trimmed, "pub mod ") {
+    return 2
+  }
+  if scope_starts_with(trimmed, "fn ") || scope_starts_with(trimmed, "pub fn ") || scope_starts_with(trimmed, "async fn ") || scope_starts_with(trimmed, "pub async fn ") || scope_starts_with(trimmed, "const fn ") || scope_starts_with(trimmed, "pub const fn ") || scope_starts_with(trimmed, "def ") || scope_starts_with(trimmed, "async def ") || scope_starts_with(trimmed, "func ") || scope_starts_with(trimmed, "function ") || scope_starts_with(trimmed, "async function ") || scope_starts_with(trimmed, "export function ") || scope_starts_with(trimmed, "export async function ") || scope_starts_with(trimmed, "export default function ") || scope_starts_with(trimmed, "sub ") {
+    return 1
+  }
+  return 0
+}
+
+// Extract a crisp header name from a declaration line (stopping before (, {, :, ;, =).
+fn scope_format_line(doc: *const buffer.Document, row: usize, out: []u8) usize {
+  low := buffer.row_start(doc, row)
+  high := buffer.line_end(doc, low)
+  raw: [160]u8
+  take := high - low
+  if take > 160 {
+    take = 160
+  }
+  if take == 0 { return 0 }
+  buffer.copy_range(doc, low, low + take, raw[..take])
+  start: usize = 0
+  for start < take && (raw[start] == ' ' || raw[start] == 9) {
+    start += 1
+  }
+  end := start
+  for end < take {
+    ch := raw[end]
+    if ch == '(' || ch == '{' || ch == ':' || ch == ';' || ch == '=' || ch == 10 || ch == 13 { break }
+    end += 1
+  }
+  for end > start && (raw[end - 1] == ' ' || raw[end - 1] == 9) {
+    end -= 1
+  }
+  if end <= start { return 0 }
+  len := end - start
+  limit := out.len
+  if limit > 48 {
+    limit = 48
+  }
+  if len > limit {
+    len = limit
+  }
+  return copy_text(out[..limit], raw[start..start + len])
+}
+
+fn scope_line_indent(doc: *const buffer.Document, row: usize, is_blank: *bool) usize {
+  low := buffer.row_start(doc, row)
+  high := buffer.line_end(doc, low)
+  raw: [160]u8
+  take := high - low
+  if take > 160 {
+    take = 160
+  }
+  if take == 0 {
+    is_blank.* = true
+    return 0
+  }
+  buffer.copy_range(doc, low, low + take, raw[..take])
+  indent: usize = 0
+  at: usize = 0
+  for at < take {
+    if raw[at] == ' ' {
+      indent += 1
+    } else if raw[at] == 9 {
+      indent += 4
+    } else {
+      break
+    }
+    at += 1
+  }
+  if at >= take || raw[at] == 13 || raw[at] == 10 {
+    is_blank.* = true
+    return 0
+  }
+  is_blank.* = false
+  return indent
+}
+
+fn scope_compute(slot: *const Slot, doc: *const buffer.Document, position: usize, row: usize, out: []u8) usize {
+  line_off := buffer.line_nonblank(doc, buffer.row_start(doc, row))
+  // Prefer Tree-sitter enclosing type (kind 3) and function (kind 1) when ready.
+  if syntax_real(slot.syntax) {
+    revision := syntax_tree_revision(slot)
+    point := #cast(u32, position)
+    type_start: u32 = 0
+    type_end: u32 = 0
+    has_type := syntax_object(slot.syntax, revision, point, point, 3, 1, &type_start, &type_end) != 0 && type_start <= position && position <= type_end
+    fn_start: u32 = 0
+    fn_end: u32 = 0
+    has_fn := syntax_object(slot.syntax, revision, point, point, 1, 1, &fn_start, &fn_end) != 0 && fn_start <= position && position <= fn_end
+    if has_type || has_fn {
+      used: usize = 0
+      if has_type && (!has_fn || type_start <= fn_start) {
+        trow := buffer.row_at(doc, type_start)
+        tbuf: [56]u8
+        tlen := scope_format_line(doc, trow, tbuf[..])
+        if tlen > 0 {
+          add_text(out, &used, tbuf[..tlen])
+        }
+        if has_fn && fn_start != type_start {
+          frow := buffer.row_at(doc, fn_start)
+          fbuf: [56]u8
+          flen := scope_format_line(doc, frow, fbuf[..])
+          if flen > 0 {
+            if used > 0 {
+              add_text(out, &used, " > ")
+            }
+            add_text(out, &used, fbuf[..flen])
+          }
+        }
+        if used > 0 { return used }
+      } else if has_fn {
+        frow := buffer.row_at(doc, fn_start)
+        fbuf: [56]u8
+        flen := scope_format_line(doc, frow, fbuf[..])
+        if flen > 0 { return copy_text(out, fbuf[..flen]) }
+      }
+    }
+  }
+  // Fast bounded upward declaration fallback (works for every language without a grammar).
+  if scope_is_comment_or_string(slot, line_off) { return 0 }
+  blank := false
+  cur_indent := scope_line_indent(doc, row, &blank)
+  if blank {
+    cur_indent = 9999
+  }
+  best_indent := cur_indent
+  outer_row: usize = doc.line_count
+  inner_row: usize = doc.line_count
+  inner_indent: usize = 9999
+  scan := row
+  steps: usize = 0
+  for steps < 300 {
+    line_blank := false
+    indent := scope_line_indent(doc, scan, &line_blank)
+    if !line_blank {
+      low := buffer.row_start(doc, scan)
+      high := buffer.line_end(doc, low)
+      raw: [160]u8
+      take := high - low
+      if take > 160 {
+        take = 160
+      }
+      if take > 0 {
+        buffer.copy_range(doc, low, low + take, raw[..take])
+        start: usize = 0
+        for start < take && (raw[start] == ' ' || raw[start] == 9) {
+          start += 1
+        }
+        trimmed := raw[start..take]
+        kind := scope_declaration_kind(trimmed)
+        if kind != 0 && !scope_is_comment_or_string(slot, low + start) {
+          if scan == row || indent < best_indent || (indent == 0 && best_indent == 0 && inner_row == doc.line_count && outer_row == doc.line_count && trimmed[0] != '}') {
+            if kind == 1 && inner_row == doc.line_count && outer_row == doc.line_count {
+              inner_row = scan
+              inner_indent = indent
+              best_indent = indent
+            } else if kind == 2 && outer_row == doc.line_count && (inner_row == doc.line_count || indent < inner_indent) {
+              outer_row = scan
+              best_indent = indent
+              break
+            }
+          }
+        } else if indent < best_indent {
+          // A closing brace at column 0 ends any prior top-level scope above us.
+          if indent == 0 && trimmed.len > 0 && trimmed[0] == '}' && scan < row { break }
+          best_indent = indent
+        }
+      }
+    }
+    if scan == 0 { break }
+    scan -= 1
+    steps += 1
+  }
+  used: usize = 0
+  if outer_row < doc.line_count {
+    obuf: [56]u8
+    olen := scope_format_line(doc, outer_row, obuf[..])
+    if olen > 0 {
+      add_text(out, &used, obuf[..olen])
+    }
+  }
+  if inner_row < doc.line_count && inner_row != outer_row {
+    ibuf: [56]u8
+    ilen := scope_format_line(doc, inner_row, ibuf[..])
+    if ilen > 0 {
+      if used > 0 {
+        add_text(out, &used, " > ")
+      }
+      add_text(out, &used, ibuf[..ilen])
+    }
+  }
+  return used
+}
+
+fn scope_update(app: *App) {
+  if !app.view.status_line && place_of(app, SurfaceScope).mode == .Default { return }
+  if app.documents.count == 0 || app.documents.current == nil {
+    app.scope_cache.length = 0
+    app.scope_cache.valid = false
+    return
+  }
+  slot := app.documents.slots[app.documents.active]
+  if slot.terminal.handle != nil {
+    app.scope_cache.length = 0
+    app.scope_cache.valid = false
+    return
+  }
+  doc := slot.document
+  pos := doc.cursor
+  if !app.view.insert {
+    pos = buffer.head(doc)
+  }
+  row := buffer.row_at(doc, pos)
+  checked_bits: u64 = 0
+  if slot.syntax_checked {
+    checked_bits = 1
+  }
+  if slot.syntax != nil {
+    checked_bits |= 2
+  }
+  stag := (slot.syntax_revision << 2) ^ checked_bits ^ slot.syntax_shown_tag ^ slot.syntax_shown_low ^ slot.syntax_shown_high
+  cache := &app.scope_cache
+  if cache.valid && cache.identity == slot.identity && cache.revision == doc.revision && cache.syntax_tag == stag && cache.row == row {
+    return
+  }
+  line_off := buffer.line_nonblank(doc, buffer.row_start(doc, row))
+  if scope_syntax_pending(app, slot, doc, line_off) {
+    // Keep the previously computed scope on the same file during brief
+    // incremental re-parses so typing never flickers the status bar.
+    if cache.valid && cache.identity == slot.identity && slot.syntax != nil && slot.syntax_revision != 0 && (doc.length < buffer.LargeFile || (slot.syntax_shown_high > slot.syntax_shown_low && line_off >= slot.syntax_shown_low && line_off < slot.syntax_shown_high)) {
+      return
+    }
+    cache.identity = slot.identity
+    cache.revision = doc.revision
+    cache.syntax_tag = stag
+    cache.row = row
+    cache.length = 0
+    cache.valid = true
+    return
+  }
+  cache.identity = slot.identity
+  cache.revision = doc.revision
+  cache.syntax_tag = stag
+  cache.row = row
+  cache.valid = true
+  cache.length = scope_compute(slot, doc, pos, row, cache.label[..])
+}
+
+// Draw the dedicated repositionable sticky scope bar when placed via
+// `:place scope ...` or `[place.scope]` (default mode renders in the status bar).
+fn draw_scope_bar(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32, status: f32) {
+  place := place_of(app, SurfaceScope)
+  if place.mode == .Default || app.scope_cache.length == 0 { return }
+  if app.documents.count == 0 || app.documents.current == nil || app.documents.slots[app.documents.active].terminal.handle != nil {
+    return
+  }
+  ui := &app.ui
+  ui_panel_begin(ui, typography)
+  scale := typography.scale
+  line := typography.line
+  text: [160]u8
+  used := copy_text(text[..], "> ")
+  add_text(text[..], &used, app.scope_cache.label[..app.scope_cache.length])
+  pad_x := typography.cell
+  pad_y := 4.0 * scale
+  border_pad := 4.0 * scale
+  if platform.tui_active() {
+    pad_y = 0.0
+    border_pad = typography.cell * 2.0
+  }
+  natural_w := ui_text_width(ui, text[..used]) + pad_x * 2.0 + border_pad
+  if natural_w < typography.cell * 16.0 {
+    natural_w = typography.cell * 16.0
+  }
+  max_w := #cast(f32, width) * 0.85
+  if natural_w > max_w {
+    natural_w = max_w
+  }
+  natural_h := line + pad_y * 2.0
+  natural := platform.Rect{
+    x: #cast(f32, width) - natural_w - 12.0 * scale,
+    y: 8.0 * scale,
+    width: natural_w,
+    height: natural_h,
+  }
+  rect := place_rect(app, SurfaceScope, width, height, status, scale, natural)
+  if place.mode == .Dock {
+    bar := ui_make(ui, ui_key(ui, "scope_dock"), UiFloating | UiBackground | UiClip)
+    ui.boxes[bar].fill = theme().surface
+    ui.boxes[bar].floating[0] = rect.x
+    ui.boxes[bar].floating[1] = rect.y
+    ui.boxes[bar].padding[0] = pad_x
+    ui_size(ui, bar, UiAxisX, .Pixels, rect.width / scale, 1.0)
+    ui_size(ui, bar, UiAxisY, .Pixels, rect.height / scale, 1.0)
+    ui_push(ui, bar)
+    label := ui_label(ui, "scope_text", text[..used], UiMuted | UiClip)
+    ui_size(ui, label, UiAxisX, .Percent, 1.0, 0.0)
+    ui_pop(ui)
+  } else {
+    _ = ui_frame(ui, "scope", rect, pad_x, pad_y, scale)
+    label := ui_label(ui, "scope_text", text[..used], UiMuted | UiClip)
+    ui_size(ui, label, UiAxisX, .Percent, 1.0, 0.0)
+    ui_pop(ui)
+  }
+  ui_layout(ui)
+  ui_render(renderer, ui, typography, width, height)
+}

@@ -27,10 +27,7 @@ fn mouse_select(app: *App, typography: *Typography, x: f32, y: f32, dragging: bo
   }
   active_rect := app.view.panes[app.view.focused].rect
   margin := app.config.document_padding * typography.scale
-  gutter: f32 = 0.0
-  if app.view.line_numbers {
-    gutter = typography.cell * 7.0
-  }
+  gutter := gutter_width(app, app.documents.current, typography.cell)
   scroll_x := app.view.scroll_x
   scroll_y := app.view.scroll_y
   if app.view.animation.document == app.documents.current && app.view.animation.view_revision == app.view.revision && app.view.animation.file.y.ready {
@@ -195,6 +192,11 @@ fn mouse_event(renderer: rawptr, window: rawptr, app: *App, typography: *Typogra
     app.pointer.dragging = false
     return
   }
+  if lsp_picker_active(app) {
+    app.pointer.dragging = false
+    lsp_picker_mouse(app, typography, x, y, !dragging && !released, dragging, clicks)
+    return
+  }
   if app.prompt_state.panel == .ProjectSearch || app.prompt_state.panel == .ReplacePreview {
     app.pointer.dragging = false
     sheet_mouse(app, typography, x, y, !dragging && !released, dragging, clicks)
@@ -296,24 +298,120 @@ fn mouse_event(renderer: rawptr, window: rawptr, app: *App, typography: *Typogra
   mouse_select(app, typography, x, y, dragging, (platform.modifiers() & 3) != 0, clicks)
 }
 
-// Wheel input for immediate-mode panels; true when it needs a redraw.
-fn mouse_wheel(app: *App, event: *const platform.Event) bool {
-  if app.config.mouse_enabled && (app.prompt_state.panel == .None || app.prompt_state.panel == .Tree) {
-    tree_wheel_event := #cast(*const platform.MouseWheel, event)
-    tree_amount := tree_wheel_event.y
-    if tree_wheel_event.direction == 1 {
-      tree_amount = -tree_amount
+fn terminal_wheel(handle: rawptr, interactive: bool, x: f32, y: f32, amount: f32) bool {
+  if handle == nil { return false }
+  down := amount < 0.0
+  magnitude := amount
+  if magnitude < 0.0 {
+    magnitude = -magnitude
+  }
+  steps := #cast(i32, magnitude * 3.0)
+  if steps < 1 {
+    steps = 1
+  }
+  if steps > 24 {
+    steps = 24
+  }
+  if interactive {
+    wheel_event: i32 = 3
+    if down {
+      wheel_event = 4
     }
-    if tree_wheel(app, tree_amount) { return true }
+    mods := platform.modifiers()
+    if terminal_application_mouse(handle, x, y, wheel_event, mods) != 0 {
+      for step in 1..steps {
+        _ = terminal_application_mouse(handle, x, y, wheel_event, mods)
+      }
+      return true
+    }
   }
-  if !app.config.mouse_enabled || (app.prompt_state.panel != .Directory && app.prompt_state.panel != .Commands && app.prompt_state.panel != .Open && app.prompt_state.panel != .Buffers && !completion_visible(app) && app.prompt_state.panel != .Hover && !dialog_panel(app) && app.prompt_state.panel != .ProjectSearch && app.prompt_state.panel != .ReplacePreview) {
-    return false
+  delta := steps
+  if down {
+    delta = -steps
   }
+  terminal_scroll(handle, delta)
+  return true
+}
+
+// Wheel input for documents, terminals, docked tree, and immediate-mode panels.
+fn mouse_wheel(app: *App, typography: *Typography, event: *const platform.Event) bool {
+  if !app.config.mouse_enabled { return false }
   wheel := #cast(*const platform.MouseWheel, event)
   amount := wheel.y
   if wheel.direction == 1 {
     amount = -amount
   }
+  if amount == 0.0 { return false }
+  if app.prompt_state.panel == .None || app.prompt_state.panel == .Tree {
+    if tree_wheel(app, amount) { return true }
+  }
+  if app.prompt_state.panel == .Terminal {
+    slot := app.documents.slots[app.terminal_state.slot]
+    if slot.terminal.handle == nil || slot.terminal.review { return false }
+    return terminal_wheel(slot.terminal.handle, slot.terminal.input, app.ui.mouse_x, app.ui.mouse_y, amount)
+  }
+  if app.prompt_state.panel == .None {
+    if app.documents.current == nil { return false }
+    target := app.view.focused
+    if app.ui.mouse_seen {
+      for index in 0..15 {
+        pane := &app.view.panes[index]
+        rect := pane.rect
+        if pane.used && !pane.branch && app.ui.mouse_x >= #cast(f32, rect.x) && app.ui.mouse_y >= #cast(f32, rect.y) && app.ui.mouse_x < #cast(f32, (rect.x + rect.width)) && app.ui.mouse_y < #cast(f32, (rect.y + rect.height)) {
+          target = index
+          break
+        }
+      }
+    }
+    previous_pane := app.view.focused
+    switched := target != previous_pane && target < 15 && app.view.panes[target].used && !app.view.panes[target].branch
+    if switched {
+      pane_store(app)
+      pane_load(app, target)
+      app.view.focused = target
+    }
+    defer {
+      if switched {
+        pane_store(app)
+        pane_load(app, previous_pane)
+        app.view.focused = previous_pane
+      }
+    }
+    slot := app.documents.slots[app.documents.active]
+    if slot.terminal.handle != nil {
+      if slot.terminal.review { return false }
+      rect := app.view.panes[app.view.focused].rect
+      return terminal_wheel(slot.terminal.handle, slot.terminal.input, app.ui.mouse_x - #cast(f32, rect.x), app.ui.mouse_y - #cast(f32, rect.y), amount)
+    }
+    down := amount < 0.0
+    magnitude := amount
+    if magnitude < 0.0 {
+      magnitude = -magnitude
+    }
+    steps := #cast(i32, magnitude * 3.0)
+    if steps < 1 {
+      steps = 1
+    }
+    if steps > 24 {
+      steps = 24
+    }
+    doc := app.documents.current
+    max_scroll: f32 = 0.0
+    if doc.line_count > 1 && typography != nil {
+      max_scroll = #cast(f32, doc.line_count - 1) * typography.line
+    }
+    for step in 0..steps {
+      if typography == nil { break }
+      if down && app.view.scroll_y >= max_scroll { break }
+      if !down && app.view.scroll_y <= 0.0 { break }
+      view_scroll_lines(app, typography, down)
+      if app.view.scroll_y > max_scroll {
+        app.view.scroll_y = max_scroll
+      }
+    }
+    return true
+  }
+  if !overlay_accepts_wheel(app) { return false }
   if app.prompt_state.panel == .Directory && !app.explorer.insert && app.explorer.document != nil {
     steps := #cast(i32, (amount * 3.0))
     key: u32 = KeyK
@@ -328,7 +426,7 @@ fn mouse_wheel(app: *App, event: *const platform.Event) bool {
     return true
   }
   app.ui.wheel += amount
-  return amount != 0.0
+  return true
 }
 // Status segment click: focus that pane, then run the segment's command.
 fn status_click(app: *App, typography: *Typography, encoded: usize) {
@@ -387,10 +485,7 @@ fn pointer_over_text(app: *App) bool {
     rect := platform.Rect{ x: #cast(f32, pane.rect.x), y: #cast(f32, pane.rect.y), width: #cast(f32, pane.rect.width), height: #cast(f32, pane.rect.height) }
     if pane.used && !pane.branch && ui_contains(rect, ui.mouse_x, ui.mouse_y) {
       if app.documents.slots[pane.slot].terminal.handle != nil { return false }
-      gutter: f32 = 0.0
-      if app.view.line_numbers {
-        gutter = ui.cell * 7.0
-      }
+      gutter := gutter_width(app, app.documents.slots[pane.slot].document, ui.cell)
       status: f32 = 0.0
       if app.view.status_line {
         status = ui.line

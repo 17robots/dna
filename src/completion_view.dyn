@@ -2,8 +2,8 @@
 // the label with the server's detail (usually a type or signature) muted on
 // the right; clicking a row accepts it.
 // LSP CompletionItemKind, shortened to a tag.
-fn completion_kind(item: *const json.Value) []const u8 {
-  case lsp.number(json.object_get(item, "kind")).value {
+fn completion_kind_tag(kind: usize) []const u8 {
+  case kind {
     2, 3, 4 => { return "fn" }
     5, 10 => { return "field" }
     6 => { return "var" }
@@ -16,6 +16,9 @@ fn completion_kind(item: *const json.Value) []const u8 {
     20, 21 => { return "const" }
     _ => { return "word" }
   }
+}
+fn completion_kind(item: *const json.Value) []const u8 {
+  return completion_kind_tag(lsp.number(json.object_get(item, "kind")).value)
 }
 fn draw_completion(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32) {
   state := &app.lsp.results
@@ -42,20 +45,36 @@ fn draw_completion(renderer: rawptr, app: *App, typography: *Typography, width: 
     ui.completion_rows = shown
   }
   shown = ui.completion_rows
-  // Size to the widest visible label and detail, within the pane.
-  widest: f32 = 0.0
-  result_hash: u64 = 0
-  for measured in 0..count {
-    item := state.items[measured]
-    span := ui_text_width(ui, json_text(item, "label")) + typography.cell * 8.0
-    detail := json_text(item, "detail")
-    result_hash = ui_hash(ui_hash(result_hash, json_text(item, "label")), detail)
-    if detail.len > 0 {
-      span += ui_text_width(ui, detail) + typography.cell * 2.0
+  // Size to the widest visible label and detail, within the pane. Cache the
+  // measurement per result set so navigation/redraw frames skip re-measuring.
+  if !state.decoded_valid {
+    lsp_decode_completions(state)
+  }
+  widest := ui.completion_measured_widest
+  result_hash := ui.completion_hash
+  need_measure := opening || count != ui.completion_count || state.source != ui.completion_measured_source || state.revision != ui.completion_measured_revision || state.position != ui.completion_measured_position || typography.cell != ui.completion_measured_cell || scale != ui.completion_measured_scale
+  if need_measure {
+    widest = 0.0
+    result_hash = 0
+    for measured in 0..count {
+      decoded := &state.decoded[measured]
+      label := decoded.label
+      span := ui_text_width(ui, label) + typography.cell * 8.0
+      detail := decoded.detail
+      result_hash = ui_hash(ui_hash(result_hash, label), detail)
+      if detail.len > 0 {
+        span += ui_text_width(ui, detail) + typography.cell * 2.0
+      }
+      if span > widest {
+        widest = span
+      }
     }
-    if span > widest {
-      widest = span
-    }
+    ui.completion_measured_widest = widest
+    ui.completion_measured_source = state.source
+    ui.completion_measured_revision = state.revision
+    ui.completion_measured_position = state.position
+    ui.completion_measured_cell = typography.cell
+    ui.completion_measured_scale = scale
   }
   limit := 560.0 * scale
   if widest > limit {
@@ -133,8 +152,8 @@ fn draw_completion(renderer: rawptr, app: *App, typography: *Typography, width: 
   ui_push(ui, list)
   ui_spacer(ui, "above", #cast(f32, window.first) * line)
   for row in window.first..window.last {
-    item := state.items[row]
-    label := json_text(item, "label")
+    decoded := &state.decoded[row]
+    label := decoded.label
     entry := ui_make(ui, ui_hash_number(ui.boxes[list].key, row), UiClickable | UiHover | UiClip)
     ui.boxes[entry].axis = UiAxisX
     ui.boxes[entry].value = row
@@ -142,12 +161,12 @@ fn draw_completion(renderer: rawptr, app: *App, typography: *Typography, width: 
     ui_size(ui, entry, UiAxisX, .Percent, 1.0, 1.0)
     ui_size(ui, entry, UiAxisY, .Pixels, line / scale, 1.0)
     ui_push(ui, entry)
-    badge := ui_label(ui, "kind", completion_kind(item), UiMuted | UiClip)
+    badge := ui_label(ui, "kind", completion_kind_tag(decoded.kind), UiMuted | UiClip)
     ui_size(ui, badge, UiAxisX, .Pixels, typography.cell * 6.0 / scale, 1.0)
     _ = ui_label(ui, "label", label, UiClip)
     fill := ui_make(ui, ui_key(ui, "fill"), 0)
     ui_size(ui, fill, UiAxisX, .Pixels, 16.0, 0.0)
-    detail := json_text(item, "detail")
+    detail := decoded.detail
     if detail.len > 0 {
       // Detail yields first: long signatures clip before the label does.
       described := ui_label(ui, "detail", detail, UiMuted | UiClip | UiTextRight)
@@ -269,9 +288,6 @@ fn draw_hover(renderer: rawptr, app: *App, typography: *Typography, width: i32, 
   ui_render(renderer, ui, typography, width, height)
   area := scrolled.rect
   ui_clip_rect(renderer, area)
-  if !ttf.draw(typography.palette, area.x, area.y - scrolled.scroll.value) {
-    #panic("hover text draw")
-  }
   hover_colors_draw(app, typography, area.x, area.y - scrolled.scroll.value)
   ui_clip_reset(renderer)
 }

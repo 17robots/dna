@@ -70,28 +70,18 @@ fn clipboard_replace(app: *App, doc: *buffer.Document, text: []const u8) bool {
   }
   return buffer.replace_all(doc, text)
 }
-// All input paths feed the same document operations, including smoke events.
-fn prompting(app: *const App) bool {
-  return app.prompt_state.panel == .ProjectSearch || app.prompt_state.panel == .Buffers || app.prompt_state.panel == .Commands || app.prompt_state.panel == .Open || app.prompt_state.panel == .SaveAs || search_prompt(app.prompt_state.panel) || app.prompt_state.panel == .Layout || app.prompt_state.panel == .FileOp
-}
 // Keep text input enabled both while waiting and while draining queued events.
 fn wants_text_input(app: *App) bool {
-  if app.prompt_state.panel == .Tree && app.tree.searching { return true }
-  if app.prompt_state.panel == .Open && app.resource_state.kind == .Languages {
-    return app.language_manager.searching
-  }
-  if terminal_target(app) != nil { return terminal_mode(app).input }
-  return (app.prompt_state.panel == .LspResults && (app.lsp.results.kind == .DocumentSymbol || app.lsp.results.kind == .WorkspaceSymbol)) || (app.prompt_state.panel == .Hover && app.view.insert) || app.register_state.pending || completion_visible(app) || (app.prompt_state.panel == .Match && app.match_state.stage != .Menu) || app.input_state.pending != 0 || prompting(app) || (app.prompt_state.panel == .None && app.view.insert) || (app.prompt_state.panel == .Directory && app.explorer.insert)
+  return overlay_wants_text(app)
 }
 fn changed(app: *App, text: []const u8) {
-  if snippet_replace(app, text) { return }
-  if !buffer.replace_all(app.documents.current, text) {
+  target := active_target(app)
+  if !target.explorer && snippet_replace(app, text) { return }
+  if !buffer.replace_all(target.doc, text) {
     notice(app, "Edit rejected: invalid UTF-8, NUL, or an insertion over 256 MiB.")
   }
 }
 fn text_input(app: *App, text: []const u8) {
-  explorer_borrow := explorer_vim_begin(app)
-  defer explorer_vim_end(app, &explorer_borrow)
   if app.prompt_state.panel == .Open && app.resource_state.kind == .Languages && !app.language_manager.searching {
     return
   }
@@ -135,11 +125,11 @@ fn text_input(app: *App, text: []const u8) {
     return
   }
   if app.prompt_state.panel == .Tree && app.tree.searching {
-    tree_search_text(app, text)
+    _ = overlay_text(app, text)
     return
   }
   if app.prompt_state.panel == .LspResults && (app.lsp.results.kind == .DocumentSymbol || app.lsp.results.kind == .WorkspaceSymbol) {
-    lsp_symbol_query(app, text, false)
+    _ = overlay_text(app, text)
     return
   }
   target := terminal_target(app)
@@ -159,38 +149,18 @@ fn text_input(app: *App, text: []const u8) {
     }
     return
   }
-  if app.prompt_state.panel == .Match {
-    match_character(app, text)
-    return
-  }
   if app.input_state.pending != 0 {
     character_input(app, text)
     return
   }
-  if prompting(app) {
-    if app.prompt_state.length + text.len >= 4096 {
-      notice(app, "Input is too long.")
-      return
-    }
-    add_text(app.prompt_state.text[..], &app.prompt_state.length, text)
-    app.prompt_state.selected = 0
-    if app.prompt_state.panel == .Open {
-      completion_refresh(app)
-    }
-    if search_prompt(app.prompt_state.panel) {
-      search_preview_request(app)
-    }
-    if app.prompt_state.panel == .ProjectSearch {
-      project_search_refresh(app)
-    }
-  } else if app.prompt_state.panel == .Directory && app.explorer.insert {
-    if !buffer.replace_all(app.explorer.document, text) {
-      notice(app, "Explorer edit exceeds text capacity.")
-    }
-  } else if (app.prompt_state.panel == .None || completion_visible(app)) && app.view.insert && app.config.vim_keys && app.vim.replacing {
+  edit_target := active_target(app)
+  if (app.prompt_state.panel == .None || completion_visible(app) || edit_target.explorer) && edit_target.insert.* && app.config.vim_keys && edit_target.vim.replacing {
     vim_replace_text(app, text)
-  } else if (app.prompt_state.panel == .None || completion_visible(app)) && app.view.insert {
-    changed(app, text)
+    return
+  }
+  if overlay_text(app, text) { return }
+  if (app.prompt_state.panel == .None || completion_visible(app)) && app.view.insert {
+    insert_typed_text(app, text)
     app.lsp.completion_typed = true
     if refilter {
       completion_refilter(app)
@@ -203,7 +173,7 @@ fn clipboard_copy(app: *App) bool {
     notice(app, "Register is read-only.")
     return false
   }
-  doc := app.documents.current
+  doc := active_target(app).doc
   ordered := buffer.collect_ordered(doc)
   selections := ordered.items
   count := ordered.count
@@ -245,6 +215,32 @@ fn clipboard_copy(app: *App) bool {
   slot.linewise = false
   slot.count = count
   slot.starts = offsets
+  slot.lengths = lengths
+  return true
+}
+fn clipboard_store_text(app: *App, text: []const u8) bool {
+  if text.len == 0 { return false }
+  allocated := arena_owner.create(text.len + 1)
+  storage := mem.push_bytes(allocated, text.len + 1)
+  used: usize = 0
+  add_text(storage, &used, text)
+  storage[used] = 0
+  _ = platform.clipboard_set(&storage[0])
+  slot := &app.register_state.clipboard
+  if slot.owned {
+    arena_owner.release(slot.arena)
+    slot.arena = nil
+  }
+  slot.arena = allocated
+  allocated = nil
+  slot.owned = true
+  slot.text = storage[..used]
+  slot.linewise = false
+  slot.count = 1
+  starts: [32]usize
+  lengths: [32]usize
+  lengths[0] = used
+  slot.starts = starts
   slot.lengths = lengths
   return true
 }
@@ -300,11 +296,12 @@ fn clipboard_paste(app: *App) {
     notice(app, "Clipboard exceeds document capacity.")
     return
   }
-  buffer.checkpoint(app.documents.current)
-  if !clipboard_replace(app, app.documents.current, #slice(incoming, length)) {
+  doc := active_target(app).doc
+  buffer.checkpoint(doc)
+  if !clipboard_replace(app, doc, #slice(incoming, length)) {
     notice(app, "Paste exceeds capacity or has conflicting selections.")
   }
-  buffer.checkpoint(app.documents.current)
+  buffer.checkpoint(doc)
 }
 fn key_trace(app: *App, key: u32, modifiers: u16) {
   if !app.input_state.trace_checked {
@@ -351,22 +348,14 @@ fn key_input(app: *App, typography: *Typography, key: u32, modifiers: u16) {
   if (key >= 1073742048 && key <= 1073742055) || key == 1073742081 { return }
   // A status message lasts until the next key; the key may set a new one.
   status_message_clear(app)
-  explorer_borrow := explorer_vim_begin(app)
-  defer explorer_vim_end(app, &explorer_borrow)
   // Helix `.` repeats the last insert.
   if !app.config.vim_keys && !app.view.insert && app.prompt_state.panel == .None && key == KeyPeriod && modifiers == 0 && app.input_state.pending == 0 && insert_repeat_run(app, typography) {
     return
   }
   defer insert_repeat_after_key(app, key, modifiers, app.view.insert)
-  recorded_panel := app.prompt_state.panel
-  if app.explorer.vim_borrowed {
-    app.prompt_state.panel = .None
-  }
   vim_record_key(app, key, modifiers)
-  app.prompt_state.panel = recorded_panel
   key_dispatch(app, typography, key, modifiers)
   vim_settle(app)
-  explorer_vim_finish(app, typography, &explorer_borrow)
 }
 // Enter normal mode through the same path whether completion is open or not.
 fn input_normal_mode(app: *App) {
@@ -388,182 +377,16 @@ fn input_normal_mode(app: *App) {
   }
   app.view.insert = false
   app.view.extend = false
+  search_clear_highlights(app)
   if app.config.vim_keys {
     vim_escape(app)
   }
 }
-fn key_early_panel(app: *App, key: u32) bool {
-  case app.prompt_state.panel {
-    .Setting => {
-      if key == KeyEscape {
-        app.prompt_state.panel = .None
-      } else if key == KeyReturn {
-        setting_edit(app)
-      }
-      return true
-    }
-    .FileConflict => {
-      if key == KeyEscape || key == KeyK {
-        app.prompt_state.panel = .None
-      } else if key == KeyR {
-        disk_reload(app, true)
-      } else if key == KeyS {
-        panel(app, .SaveAs)
-      }
-      return true
-    }
-    .LspResults, .LspEdit, .Diagnostics => {
-      if key == KeyEscape {
-        if app.prompt_state.panel == .LspResults && app.lsp.results.kind == .Completion {
-          completion_cancel_refresh(app)
-          lsp_results_release(app)
-          app.prompt_state.panel = .None
-          input_normal_mode(app)
-          return true
-        }
-        if app.prompt_state.panel == .LspEdit {
-          lsp_edits_release(app)
-        }
-        app.prompt_state.panel = .None
-        return true
-      }
-      if key == KeyReturn || (key == KeyTab && app.prompt_state.panel == .LspResults && app.lsp.results.kind == .Completion) {
-        if app.prompt_state.panel == .LspEdit {
-          lsp_apply(app)
-        } else if app.prompt_state.panel == .LspResults {
-          lsp_accept(app)
-        } else {
-          diagnostics := &app.documents.slots[app.documents.active].diagnostics
-          if app.prompt_state.selected < diagnostics.count && diagnostics.revision == app.documents.current.revision {
-            item := &diagnostics.items[app.prompt_state.selected]
-            position := diagnostic_offset(app.documents.current, item.line, item.character)
-            if position.valid {
-              jump_push(app)
-              buffer.move_to(app.documents.current, position.value, false)
-              buffer.select_current(app.documents.current)
-            }
-          }
-          app.prompt_state.panel = .None
-        }
-        return true
-      }
-      if key == KeyBackspace && app.prompt_state.panel == .LspResults && (app.lsp.results.kind == .DocumentSymbol || app.lsp.results.kind == .WorkspaceSymbol) {
-        lsp_symbol_query(app, "", true)
-        return true
-      }
-      count := app.lsp.results.count
-      if app.prompt_state.panel == .Diagnostics {
-        count = app.documents.slots[app.documents.active].diagnostics.count
-      }
-      if key == KeyDown && app.prompt_state.selected + 1 < count {
-        app.prompt_state.selected += 1
-      }
-      if key == KeyUp && app.prompt_state.selected > 0 {
-        app.prompt_state.selected -= 1
-      }
-      return true
-    }
-    _ => { return false }
-  }
-}
-fn key_modal_panel(app: *App, key: u32) bool {
-  case app.prompt_state.panel {
-    .PluginGrant, .PluginEdit => {
-      if key == KeyEscape {
-        app.prompt_state.panel = .None
-      } else if key == KeyReturn {
-        if app.prompt_state.panel == .PluginGrant {
-          plugin_start_pending(app)
-        } else {
-          plugin_apply_edit(app)
-        }
-      }
-      return true
-    }
-    .ReplacePreview => {
-      if key == KeyEscape {
-        replace_release(app)
-        app.prompt_state.panel = .None
-      } else if key == KeyReturn {
-        replace_apply(app)
-      } else if key == KeyDown && app.prompt_state.selected + 1 < app.replacement.plan.count {
-        app.prompt_state.selected += 1
-      } else if key == KeyUp && app.prompt_state.selected > 0 {
-        app.prompt_state.selected -= 1
-      }
-      return true
-    }
-    .TerminalClose => {
-      if key == KeyEscape || key == KeyC {
-        cancel_buffer_close(app)
-      } else if key == KeyReturn {
-        if app.picker_state.closing {
-          close_slot(app, app.picker_state.close_target)
-          finish_picker_close(app)
-        } else if app.terminal_state.closing_all {
-          app.terminal_state.quit_confirmed = true
-          request_quit(app)
-        } else {
-          close_clean(app)
-        }
-      }
-      return true
-    }
-    _ => { return false }
-  }
-}
-fn key_panel_escape(app: *App) {
-  if app.prompt_state.panel == .ProjectSearch {
-    project_search_close(app)
-    return
-  }
-  if app.prompt_state.panel == .Open {
-    app.resource_state.fonts = false
-    app.resource_state.kind = .None
-  }
-  if app.prompt_state.panel == .Commands && app.terminal_state.commands {
-    app.terminal_state.commands = false
-    app.prompt_state.panel = .Terminal
-    return
-  }
-  app.input_state.repeat_count = 0
-  app.input_state.pending = 0
-  app.register_state.pending = false
-  app.register_state.selected = 0
-  case app.prompt_state.panel {
-    .Match => { match_close(app) }
-    // A cancelled file action returns to the explorer that started it.
-    .FileOp, .Trash => { file_op_finish(app, "") }
-    .Leader => {
-      app.prompt_state.panel = .None
-      if app.input_state.leader_explorer {
-        app.prompt_state.panel = .Directory
-      }
-      app.input_state.leader_explorer = false
-    }
-    .Goto => {
-      app.prompt_state.panel = .None
-      if app.input_state.goto_explorer {
-        app.prompt_state.panel = .Directory
-      }
-      app.input_state.goto_explorer = false
-    }
-    .None => { input_normal_mode(app) }
-    _ => {
-      if search_prompt(app.prompt_state.panel) {
-        search_restore(app)
-        search_close(app)
-      } else if app.prompt_state.panel == .Commands && app.explorer.commands {
-        app.explorer.commands = false
-        app.prompt_state.panel = .Directory
-      } else {
-        cancel_buffer_close(app)
-      }
-    }
-  }
-}
 fn key_leader_dispatch(app: *App, typography: *Typography, key: u32, shift: bool) {
   normalized := key
+  if shift && key >= KeyA && key <= KeyZ && key != KeyT {
+    normalized = key - 32
+  }
   if key == KeyUpperT {
     normalized = KeyT
   }
@@ -586,6 +409,7 @@ fn key_leader_dispatch(app: *App, typography: *Typography, key: u32, shift: bool
     action(app, typography, chosen)
   }
   app.input_state.leader_explorer = false
+  app.tree.leader_tree = false
 }
 fn key_control_dispatch(app: *App, typography: *Typography, key: u32, shift: bool) {
   doc := app.documents.current
@@ -609,6 +433,11 @@ fn key_control_dispatch(app: *App, typography: *Typography, key: u32, shift: boo
       if !app.view.insert {
         jump_push(app)
         status_note(app, "Saved the selection to the jump list")
+      }
+    }
+    KeyN => {
+      if !app.view.insert {
+        select_next_occurrence(app)
       }
     }
     KeyP => { panel(app, .Commands) }
@@ -778,14 +607,50 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
     }
   }
   if app.prompt_state.panel == .Hover {
-    if key == KeyDown {
+    hover_scroll := modifiers == 0 && !app.view.insert
+    if key == KeyDown || (hover_scroll && key == KeyJ) {
       app.prompt_state.selected += 1
+      if key == KeyJ {
+        app.binding_state.swallow = key
+      }
       return
     }
-    if key == KeyUp {
+    if key == KeyUp || (hover_scroll && key == KeyK) {
       if app.prompt_state.selected > 0 {
         app.prompt_state.selected -= 1
       }
+      if key == KeyK {
+        app.binding_state.swallow = key
+      }
+      return
+    }
+    if key == KeyPageDown || ((modifiers & ModCtrl) != 0 && key == KeyD) {
+      app.prompt_state.selected += 6
+      return
+    }
+    if key == KeyPageUp || ((modifiers & ModCtrl) != 0 && key == KeyU) {
+      if app.prompt_state.selected > 6 {
+        app.prompt_state.selected -= 6
+      } else {
+        app.prompt_state.selected = 0
+      }
+      return
+    }
+    if hover_scroll && key == KeyHome {
+      app.prompt_state.selected = 0
+      return
+    }
+    if hover_scroll && key == KeyY {
+      _ = clipboard_store_text(app, app.prompt_state.message[..app.prompt_state.message_length])
+      app.prompt_state.panel = .None
+      app.binding_state.swallow = key
+      status_note(app, "Copied hover text.")
+      return
+    }
+    if hover_scroll && app.previews.hover_diff && key == KeyR {
+      app.prompt_state.panel = .None
+      app.binding_state.swallow = key
+      git_action_start(app, .Revert)
       return
     }
     app.prompt_state.panel = .None
@@ -803,15 +668,19 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
     app.prompt_state.panel = .None
     lsp_results_release(app)
   }
-  if key_early_panel(app, key) { return }
+  if overlay_key_early(app, key) { return }
   if app.prompt_state.panel == .None && terminal_target(app) == nil && (modifiers & ModCtrl) != 0 && key == KeySpace {
     lsp_request(app, .Completion, "")
+    return
+  }
+  if app.prompt_state.panel == .None && app.view.insert && terminal_target(app) == nil && (modifiers & ModAlt) != 0 && (modifiers & ModCtrl) == 0 && key == KeyK {
+    lsp_request(app, .SignatureHelp, "")
     return
   }
   if key != KeyEscape {
     terminal_escape_flush(app)
   }
-  if key_modal_panel(app, key) { return }
+  if overlay_key_modal(app, key) { return }
   app.binding_state.swallow = 0
   if configured_key(app, typography, key, modifiers) { return }
   if key == KeyX && (modifiers & ModCtrl) != 0 && app.prompt_state.panel == .Buffers {
@@ -831,126 +700,8 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
   if terminal_input_key(app, key, modifiers) { return }
   shift := (modifiers & ModShift) != 0
   control := (modifiers & ModCtrl) != 0
-  doc := app.documents.current
   if (app.input_state.pending != 0 || app.register_state.pending) && key != KeyEscape { return }
-  case app.prompt_state.panel {
-    .Directory => {
-      explorer_key(app, typography, key, modifiers)
-      return
-    }
-    .Tree => {
-      tree_key(app, key, modifiers)
-      return
-    }
-    .DirectoryApply => {
-      if key == KeyEscape {
-        app.prompt_state.panel = .Directory
-      } else if key == KeyReturn {
-        explorer_apply(app)
-      } else if key == KeyDown && app.explorer.preview_row + 1 < app.explorer.edit_count {
-        app.explorer.preview_row += 1
-      } else if key == KeyUp && app.explorer.preview_row > 0 {
-        app.explorer.preview_row -= 1
-      }
-      return
-    }
-    .DirectoryDiscard => {
-      if key == KeyEscape {
-        app.prompt_state.panel = .Directory
-        app.explorer.quit_after_discard = false
-      } else if key == KeyD {
-        if app.explorer.document != nil {
-          buffer.mark_saved(app.explorer.document)
-        }
-        app.prompt_state.panel = .Directory
-        directory_refresh(app)
-        if app.explorer.quit_after_discard {
-          app.explorer.quit_after_discard = false
-          request_quit(app)
-        }
-      }
-      return
-    }
-    _ => {}
-  }
-  if app.prompt_state.panel == .Open && app.resource_state.kind == .Languages && language_manager_key(app, key, modifiers) {
-    return
-  }
-  if key == KeyEscape {
-    key_panel_escape(app)
-    return
-  }
-  case app.prompt_state.panel {
-    .Quit => {
-      if key == KeyC {
-        cancel_buffer_close(app)
-      } else if key == KeyS {
-        if app.picker_state.closing {
-          activate(app, app.picker_state.close_target)
-        }
-        app.documents.quit_after_save = true
-        run_command(app, typography, .Write)
-      } else if key == KeyD {
-        if app.picker_state.closing {
-          close_slot(app, app.picker_state.close_target)
-          finish_picker_close(app)
-          return
-        }
-        files.discard_recovery(app.documents.file)
-        if app.documents.closing_one {
-          close_clean(app)
-        } else {
-          _ = buffer.load(doc, buffer.saved_text(doc)[..doc.saved_length])
-          request_quit(app)
-        }
-      }
-      return
-    }
-    .Match => {
-      match_key(app, key)
-      return
-    }
-    .Windows => {
-      window_key(app, key)
-      return
-    }
-    .Goto => {
-      goto_key(app, typography, key)
-      return
-    }
-    .View => {
-      view_key(app, typography, key)
-      return
-    }
-    .Bracket => {
-      bracket_key(app, key, modifiers)
-      return
-    }
-    .Leader => {
-      key_leader_dispatch(app, typography, key, shift)
-      return
-    }
-    .Message => {
-      if app.prompt_state.selected == DiscardConfirmId && key == KeyD {
-        files.discard_recovery(app.documents.file)
-        _ = buffer.load(doc, buffer.saved_text(doc)[..doc.saved_length])
-        app.prompt_state.panel = .None
-        app.view.extend = false
-      } else if app.prompt_state.selected != DiscardConfirmId && key == KeyReturn {
-        if explorer_dirty(app) {
-          app.prompt_state.panel = .Directory
-        } else {
-          app.prompt_state.panel = .None
-        }
-      }
-      return
-    }
-    .None => {}
-    _ => {
-      prompt_key(app, typography, key, modifiers)
-      return
-    }
-  }
+  if overlay_key_active(app, typography, key, modifiers) { return }
   // Normal-mode document keys go to the active keymap profile first.
   if app.config.vim_keys && vim_key(app, typography, key, modifiers) { return }
   if app.view.insert && !app.config.vim_keys && (control || (modifiers & ModAlt) != 0) && insert_edit_key(app, key, modifiers) {

@@ -15,7 +15,9 @@ const PickerIndexRows: usize = 262144
 const PickerIndexBytes: usize = 33554432
 struct PickerIndex {
   names: []u8,
+  names_arena: *mem.Arena,
   offsets: []usize,
+  offsets_arena: *mem.Arena,
   used: usize,
   count: usize,
   visited: usize,
@@ -54,6 +56,14 @@ fn completion_refresh(app: *App) {
     task_refresh(app)
     return
   }
+  if app.resource_state.kind == .VcsStatus {
+    vcs_status_refresh(app)
+    return
+  }
+  if app.resource_state.kind == .Diagnostics || app.resource_state.kind == .Jumps {
+    picker_target_refresh(app)
+    return
+  }
   if app.resource_state.fonts || app.resource_state.kind != .None {
     font_refresh(app)
     return
@@ -72,13 +82,10 @@ fn completion_refresh(app: *App) {
   }
   fragment := path[split..]
   if app.picker_state.index == nil {
-    allocated := arena_owner.create(#sizeof(PickerIndex) + #alignof(usize) + #sizeof(usize) * PickerIndexRows + PickerIndexBytes)
+    allocated := arena_owner.create(#sizeof(PickerIndex) + 64)
     app.picker_state.arena = allocated
     allocated = nil
-    // A fresh mapping is already zero; only touched entries become resident.
     app.picker_state.index = mem.push<PickerIndex>(app.picker_state.arena)
-    app.picker_state.index.offsets = mem.push_array<usize>(app.picker_state.arena, PickerIndexRows)
-    app.picker_state.index.names = mem.push_bytes(app.picker_state.arena, PickerIndexBytes)
   }
   index := app.picker_state.index
   changed_root := !buffer.equal(directory, index.root[..index.root_length])
@@ -96,20 +103,87 @@ fn completion_refresh(app: *App) {
   }
   _ = picker_index_receive(app)
   app.completion.error = index.error
-  for pass in 0..3 {
-    row: usize = 0
-    for row < index.count && app.completion.count < 128 {
-      name := picker_index_name(index, row)
-      prefix := fragment.len <= name.len && fuzzy.substring_match(name[..fragment.len], fragment)
-      substring := fuzzy.substring_match(name, fragment)
-      if (pass == 0 && prefix) || (pass == 1 && !prefix && substring) || (pass == 2 && !substring && fuzzy.score(name, fragment) != fuzzy.NoMatch) {
-        output := &app.completion.entries[app.completion.count]
-        output.length = copy_text(output.name[..], name)
-        output.directory = false
-        app.completion.count += 1
-      }
-      row += 1
+  // Collect relative paths of open buffers under this root so open files float
+  // higher in Space f (and appear first when the query is empty).
+  open_paths: [32][]const u8
+  open_count := picker_open_paths(app, directory, open_paths[..])
+  if fragment.len == 0 {
+    // Open buffers under the root appear first, followed by indexed files.
+    for open_i in 0..open_count {
+      if app.completion.count >= 128 { break }
+      output := &app.completion.entries[app.completion.count]
+      output.length = copy_text(output.name[..], open_paths[open_i])
+      output.directory = false
+      app.completion.count += 1
     }
+    for row in 0..index.count {
+      if app.completion.count >= 128 { break }
+      name := picker_index_name(index, row)
+      dup := false
+      for open_i in 0..open_count {
+        if buffer.equal(name, open_paths[open_i]) {
+          dup = true
+          break
+        }
+      }
+      if dup { continue }
+      output := &app.completion.entries[app.completion.count]
+      output.length = copy_text(output.name[..], name)
+      output.directory = false
+      app.completion.count += 1
+    }
+    return
+  }
+  // Single-pass top-128 ranked filter: exact prefix > basename substring >
+  // path substring > fuzzy match, with a boost for currently open buffers.
+  top_rows: [128]usize
+  top_scores: [128]i32
+  top_count: usize = 0
+  for row in 0..index.count {
+    name := picker_index_name(index, row)
+    base_score := fuzzy.score(name, fragment)
+    if base_score == fuzzy.NoMatch { continue }
+    rank := base_score
+    if fragment.len <= name.len && fuzzy.substring_match(name[..fragment.len], fragment) {
+      rank += 20000
+    } else {
+      leaf := path_leaf_start(name)
+      if leaf < name.len && fuzzy.substring_match(name[leaf..], fragment) {
+        rank += 15000
+        if fragment.len <= name.len - leaf && fuzzy.substring_match(name[leaf..leaf + fragment.len], fragment) {
+          rank += 3000
+        }
+      } else if fuzzy.substring_match(name, fragment) {
+        rank += 10000
+      }
+    }
+    for open_i in 0..open_count {
+      if buffer.equal(name, open_paths[open_i]) {
+        rank += 2500
+        break
+      }
+    }
+    if top_count == 128 && rank <= top_scores[127] { continue }
+    pos := top_count
+    if pos == 128 {
+      pos = 127
+    } else {
+      top_count += 1
+    }
+    for pos > 0 && rank > top_scores[pos - 1] {
+      top_scores[pos] = top_scores[pos - 1]
+      top_rows[pos] = top_rows[pos - 1]
+      pos -= 1
+    }
+    top_scores[pos] = rank
+    top_rows[pos] = row
+  }
+  for idx in 0..top_count {
+    name := picker_index_name(index, top_rows[idx])
+    output := &app.completion.entries[app.completion.count]
+    output.length = copy_text(output.name[..], name)
+    output.directory = false
+    app.completion.count += 1
   }
 }
 fn complete_path(app: *App) bool {
@@ -123,6 +197,26 @@ fn complete_path(app: *App) bool {
   add_text(app.prompt_state.text[..], &app.prompt_state.length, entry.name[..entry.length])
   completion_refresh(app)
   return true
+}
+fn picker_open_paths(app: *App, directory: []const u8, out: [][]const u8) usize {
+  open_count: usize = 0
+  dir_len := directory.len
+  for slot in app.documents.slots {
+    if open_count >= out.len { break }
+    if slot.document == nil || slot.terminal.handle != nil { continue }
+    full := files.name(&slot.file)
+    if full.len > dir_len && buffer.equal(full[..dir_len], directory) {
+      rel := full[dir_len..]
+      if rel.len > 0 && rel[0] == '/' {
+        rel = rel[1..]
+      }
+      if rel.len > 0 {
+        out[open_count] = rel
+        open_count += 1
+      }
+    }
+  }
+  return open_count
 }
 // Commands that hand their argument to one handler; trim drops surrounding
 // spaces first.
@@ -272,8 +366,8 @@ fn command_execute(app: *App, typography: *Typography) {
     }
     _ => {}
   }
-  // Search highlights end with the search; nothing stays highlighted to clear.
   if buffer.equal(text, "noh") || buffer.equal(text, "nohlsearch") {
+    search_clear_highlights(app)
     app.prompt_state.panel = .None
     return
   }

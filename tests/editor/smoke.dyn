@@ -19,6 +19,199 @@ fn workflow_smoke(app: *App, typography: *Typography) {
   if app.prompt_state.panel != .None || !buffer.equal(buffer.all(app.documents.current), "first\nsecond\n") {
     #panic("open workflow")
   }
+  // Matching bracket pair lookup: forward, backward, nested, and insert-mode pos-1.
+  {
+    _ = buffer.load(app.documents.current, "fn f(a[0]) { return (1 + 2) }\n")
+    p1 := find_matching_bracket(app.documents.current, 4, false)
+    if !p1.found || p1.open_pos != 4 || p1.close_pos != 9 {
+      #panic("matching paren forward")
+    }
+    p2 := find_matching_bracket(app.documents.current, 9, false)
+    if !p2.found || p2.open_pos != 4 || p2.close_pos != 9 {
+      #panic("matching paren backward")
+    }
+    p3 := find_matching_bracket(app.documents.current, 12, true)
+    if !p3.found || p3.open_pos != 11 || p3.close_pos != 28 {
+      #panic("matching brace insert pos-1")
+    }
+    p4 := find_matching_bracket(app.documents.current, 0, false)
+    if p4.found {
+      #panic("non-bracket must not match")
+    }
+    // String-aware bracket matching skips quoted brackets when starting outside quotes.
+    _ = buffer.load(app.documents.current, "fn g() { s := \"}\" }\n")
+    p5 := find_matching_bracket(app.documents.current, 7, false)
+    if !p5.found || p5.open_pos != 7 || p5.close_pos != 18 {
+      #panic("string-aware brace forward")
+    }
+    p6 := find_matching_bracket(app.documents.current, 18, false)
+    if !p6.found || p6.open_pos != 7 || p6.close_pos != 18 {
+      #panic("string-aware brace backward")
+    }
+    // Alt-Up / Alt-Down move_lines, insert_shift_line, and :trim.
+    _ = buffer.load(app.documents.current, "one\ntwo\nthree\n")
+    buffer.move_to(app.documents.current, 4, false)
+    move_lines(app, true)
+    if !buffer.equal(buffer.all(app.documents.current), "one\nthree\ntwo\n") {
+      #panic("move_lines down")
+    }
+    move_lines(app, false)
+    if !buffer.equal(buffer.all(app.documents.current), "one\ntwo\nthree\n") {
+      #panic("move_lines up")
+    }
+    _ = buffer.load(app.documents.current, "    code\n")
+    buffer.move_to(app.documents.current, 6, false)
+    insert_shift_line(app, true)
+    if !buffer.equal(buffer.all(app.documents.current), "code\n") || app.documents.current.cursor != 2 {
+      #panic("insert_shift_line dedent")
+    }
+    insert_shift_line(app, false)
+    if !buffer.equal(buffer.all(app.documents.current), "    code\n") || app.documents.current.cursor != 6 {
+      #panic("insert_shift_line indent")
+    }
+    _ = buffer.load(app.documents.current, "alpha   \nbeta\t \r\ngamma\n")
+    trim_trailing_whitespace(app)
+    if !buffer.equal(buffer.all(app.documents.current), "alpha\nbeta\r\ngamma\n") {
+      #panic("trim_trailing_whitespace")
+    }
+    _ = buffer.load(app.documents.current, "aa\nbb\n")
+    buffer.move_to(app.documents.current, 0, false)
+    duplicate_lines(app, true)
+    if !buffer.equal(buffer.all(app.documents.current), "aa\naa\nbb\n") || app.documents.current.cursor != 3 {
+      #panic("duplicate_lines down")
+    }
+    duplicate_lines(app, false)
+    if !buffer.equal(buffer.all(app.documents.current), "aa\naa\naa\nbb\n") || app.documents.current.cursor != 3 {
+      #panic("duplicate_lines up")
+    }
+    word_count_report(app)
+    if !fuzzy.substring_match(status_message_text(app), "4 lines, 4 words, 12 chars (12 B)") {
+      #panic("word_count_report")
+    }
+    // Optional auto_pairs: auto-close, skip-over, Enter split, and paired Backspace.
+    app.config.auto_pairs = true
+    _ = buffer.load(app.documents.current, "")
+    buffer.move_to(app.documents.current, 0, false)
+    app.view.insert = true
+    insert_typed_text(app, "(")
+    if !buffer.equal(buffer.all(app.documents.current), "()") || app.documents.current.cursor != 1 {
+      #panic("auto_pairs open paren")
+    }
+    insert_typed_text(app, ")")
+    if !buffer.equal(buffer.all(app.documents.current), "()") || app.documents.current.cursor != 2 {
+      #panic("auto_pairs skip close paren")
+    }
+    insert_typed_text(app, "{")
+    insert_newline(app)
+    if !buffer.equal(buffer.all(app.documents.current), "(){\n    \n}") || app.documents.current.cursor != 8 {
+      #panic("auto_pairs enter split")
+    }
+    _ = buffer.load(app.documents.current, "[]")
+    buffer.move_to(app.documents.current, 1, false)
+    insert_backspace(app)
+    if app.documents.current.length != 0 {
+      #panic("auto_pairs paired backspace")
+    }
+    app.view.insert = false
+    // Smartcase query formatting for Space / (project search).
+    qbuf: [64]u8
+    q1 := project_search_format_query("needle", qbuf[..])
+    if !buffer.equal(qbuf[..q1], "(?i)needle") {
+      #panic("smartcase lowercase adds (?i)")
+    }
+    q2 := project_search_format_query("Needle", qbuf[..])
+    if !buffer.equal(qbuf[..q2], "Needle") {
+      #panic("smartcase uppercase stays case-sensitive")
+    }
+    q3 := project_search_format_query("(?s)needle", qbuf[..])
+    if !buffer.equal(qbuf[..q3], "(?s)needle") {
+      #panic("smartcase explicit inline flag preserved")
+    }
+    // VCS status parsers (Git porcelain & jj diff --summary, including renames).
+    if resource_list_ensure(app) {
+      app.resource_state.font_list_length = 0
+      vcs_parse_git_status(app, " M a.txt\n?? new.txt\nR  old.c -> dir/new.c\n")
+      if !buffer.equal(app.resource_state.font_list[..app.resource_state.font_list_length], "M  a.txt\n?  new.txt\nR  dir/new.c\n") {
+        #panic("vcs_parse_git_status")
+      }
+      app.resource_state.font_list_length = 0
+      vcs_parse_jj_status(app, "M a.txt\nA b.txt\nR src/{old.dyn => new.dyn}\n")
+      if !buffer.equal(app.resource_state.font_list[..app.resource_state.font_list_length], "M  a.txt\nA  b.txt\nR  src/new.dyn\n") {
+        #panic("vcs_parse_jj_status")
+      }
+      app.resource_state.font_list_length = 0
+    }
+    // Blame date formatter, scope breadcrumb computation, and [place.scope] config parsing.
+    dbuf: [32]u8
+    dlen: usize = 0
+    blame_format_unix_date(dbuf[..], &dlen, 1700000000)
+    if !buffer.equal(dbuf[..dlen], "2023-11-14") {
+      #panic("blame_format_unix_date")
+    }
+    _ = buffer.load(app.documents.current, "class Widget:\n    def render(self):\n        return 42\n")
+    sbuf: [128]u8
+    slen := scope_compute(app.documents.slots[app.documents.active], app.documents.current, 42, 2, sbuf[..])
+    if !buffer.equal(sbuf[..slen], "class Widget > def render") {
+      #panic("scope_compute nested class > def")
+    }
+    scope_cfg: settings.Settings
+    settings.defaults(&scope_cfg)
+    if !settings.parse("[place.scope]\nside = \"top\"\n", &scope_cfg) || scope_cfg.places[SurfaceScope].mode != .Dock || scope_cfg.places[SurfaceScope].side != .Top {
+      #panic("[place.scope] parse")
+    }
+    if !settings.parse("ruler = 80\nsoft_wrap = true\ninlay_hints = false\n", &scope_cfg) || scope_cfg.ruler != 80 || !scope_cfg.soft_wrap || scope_cfg.inlay_hints {
+      #panic("ruler / soft_wrap / inlay_hints config parse")
+    }
+    // Live :s substitute preview parser & code folding range detection.
+    sub_spec := substitute_preview_parse("%s/foo/bar/gi", app.documents.current, 1)
+    if !sub_spec.valid || !sub_spec.all_lines || !sub_spec.global || !sub_spec.ignore_case || !buffer.equal("%s/foo/bar/gi"[sub_spec.pat_start..sub_spec.pat_end], "foo") {
+      #panic("substitute_preview_parse")
+    }
+    fold_r := fold_range_at(app.documents.slots[app.documents.active], app.documents.current, 0)
+    if fold_r.start_row != 0 || fold_r.end_row != 2 {
+      #panic("fold_range_at python class")
+    }
+    app.config.auto_pairs = false
+    // :sort-lines, :uniq, and :reverse-lines.
+    _ = buffer.load(app.documents.current, "cherry\napple\napple\nbanana\n")
+    buffer.move_to(app.documents.current, 0, false)
+    transform_lines(app, 0)
+    if !buffer.equal(buffer.all(app.documents.current), "apple\napple\nbanana\ncherry\n") {
+      #panic("sort_lines")
+    }
+    transform_lines(app, 1)
+    if !buffer.equal(buffer.all(app.documents.current), "apple\nbanana\ncherry\n") {
+      #panic("unique_lines")
+    }
+    transform_lines(app, 2)
+    if !buffer.equal(buffer.all(app.documents.current), "cherry\nbanana\napple\n") {
+      #panic("reverse_lines")
+    }
+    // Path :line[:col] parsing and Ctrl-n select_next_occurrence multi-cursor.
+    loc1 := parse_path_location("nonexistent_sample.dyn:42")
+    if !loc1.has_location || loc1.path_len != 22 || loc1.line != 42 || loc1.column != 1 {
+      #panic("parse_path_location line")
+    }
+    loc2 := parse_path_location("nonexistent_sample.dyn:42:10")
+    if !loc2.has_location || loc2.path_len != 22 || loc2.line != 42 || loc2.column != 10 {
+      #panic("parse_path_location line:col")
+    }
+    _ = buffer.load(app.documents.current, "foo bar foo baz foo\n")
+    buffer.move_to(app.documents.current, 0, false)
+    select_next_occurrence(app)
+    select_next_occurrence(app)
+    select_next_occurrence(app)
+    if app.documents.current.secondary.count != 2 {
+      #panic("select_next_occurrence 3 cursors")
+    }
+    _ = buffer.replace_all(app.documents.current, "qux")
+    if !buffer.equal(buffer.all(app.documents.current), "qux bar qux baz qux\n") {
+      #panic("select_next_occurrence multi-cursor edit")
+    }
+    app.documents.current.secondary.count = 0
+    app.status_message.length = 0
+    _ = buffer.load(app.documents.current, "first\nsecond\n")
+  }
   key_input(app, typography, 105, 0)
   text_input(app, "edited ")
   key_input(app, typography, 27, 0)
@@ -577,10 +770,46 @@ fn explorer_smoke(app: *App, typography: *Typography) {
     #panic("file folder duplicate accepted")
   }
   explorer_load(app)
+  // Unsafe traversal/absolute/empty-segment nested paths are refused.
   buffer.move_to(doc, doc.length, false)
-  _ = buffer.replace(doc, "nested/child/\n")
+  _ = buffer.replace(doc, "../escape.txt\n")
   if explorer_plan(app).len == 0 {
-    #panic("nested folder path accepted")
+    #panic("parent traversal path accepted")
+  }
+  explorer_load(app)
+  buffer.move_to(doc, doc.length, false)
+  _ = buffer.replace(doc, "a//b.txt\n")
+  if explorer_plan(app).len == 0 {
+    #panic("empty path segment accepted")
+  }
+  explorer_load(app)
+  // Nested file and folder creation creates all missing parent directories cleanly.
+  buffer.move_to(doc, doc.length, false)
+  _ = buffer.replace(doc, "folder/folder1/file_name.ext\nfolder/folder2/file_name1.ext\notherfolder/file_name2.ext\nnested/child/\n")
+  explorer_preview(app)
+  if app.prompt_state.panel != .DirectoryApply || app.explorer.edit_count != 4 {
+    #panic("nested explorer creation preview")
+  }
+  explorer_apply(app)
+  nested1_storage: [4096]u8
+  nested2_storage: [4096]u8
+  nested3_storage: [4096]u8
+  nested_dir_storage: [4096]u8
+  nested1 := joined(app, "folder/folder1/file_name.ext", nested1_storage[..])
+  nested2 := joined(app, "folder/folder2/file_name1.ext", nested2_storage[..])
+  nested3 := joined(app, "otherfolder/file_name2.ext", nested3_storage[..])
+  nested_dir := joined(app, "nested/child", nested_dir_storage[..])
+  nested_dir_info := files.metadata(nested_dir) catch {
+    #panic("nested directory apply")
+  }
+  if !smoke_exists(nested1) || !smoke_exists(nested2) || !smoke_exists(nested3) || (nested_dir_info.mode & 61440) != 16384 || explorer_dirty(app) {
+    #panic("nested explorer creation apply")
+  }
+  // File-vs-parent conflict within a batch is rejected cleanly.
+  buffer.move_to(doc, doc.length, false)
+  _ = buffer.replace(doc, "conflict_node\nconflict_node/inside.txt\n")
+  if explorer_plan(app).len == 0 {
+    #panic("file used as parent folder accepted")
   }
   explorer_load(app)
   // External collision after preview is rechecked on Enter.
@@ -917,7 +1146,7 @@ fn editing_smoke(renderer: rawptr, window: rawptr, app: *App, typography: *Typog
   draw(renderer, window, app, typography)
   origin := app.config.document_padding * typography.scale
   if app.view.line_numbers {
-    origin += typography.cell * 7.0
+    origin += gutter_width(app, app.documents.current, typography.cell)
   }
   mouse_select(app, typography, origin, app.config.document_padding * typography.scale + typography.line * 0.5, false, false, 1)
   mouse_select(app, typography, origin + typography.cell * 4.0, app.config.document_padding * typography.scale + typography.line * 0.5, true, false, 1)

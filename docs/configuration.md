@@ -3,18 +3,23 @@
 ## Settings and fonts
 
 Copy [config.example.dcf](../config.example.dcf) to `~/.config/dna/config.dcf`
-(or run `dna --init-config` to scaffold a starter file without overwriting),
-validated by [config.schema.dcf](../config.schema.dcf) via `dcf check` and `dcf lsp`,
-or copy [config.example.toml](../config.example.toml) to `~/.config/dna/config.toml`.
-Custom theme files also support both `.dcf` (see [theme.schema.dcf](../theme.schema.dcf))
-and `.toml`. When both exist, `config.dcf` takes priority (and in projects, `dna.dcf`
-takes priority over `dna.toml`). `XDG_CONFIG_HOME` and `DNA_CONFIG` override the global
-location. Config is loaded at startup; `:config-check` validates config files without
-mutating active settings, `:config-reload` applies edits without restarting, and
-`:config` opens an existing config file. DNA does not overwrite your personal config.
-`:format` (and `=` in Helix mode) formats via the active LSP server when available,
-and falls back to `dyn fmt -` for Dyn and `dcf fmt -` for DCF when no custom formatter
-is configured.
+(or run `dna --init-config` or `:config` to scaffold a starter file with
+`config.schema.dcf` and `theme.schema.dcf` beside it without overwriting),
+validated by [config.schema.dcf](../config.schema.dcf) via `dcf check` and `dcf lsp`.
+Existing `~/.config/dna/config.toml` and `dna.toml` files remain supported for
+compatibility. Custom theme files also support both `.dcf` (see
+[theme.schema.dcf](../theme.schema.dcf)) and `.toml`. When both exist, `config.dcf`
+takes priority (and in projects, `dna.dcf` takes priority over `dna.toml`).
+`XDG_CONFIG_HOME` and `DNA_CONFIG` override the global location. Config is loaded
+at startup; `:config-check` validates config files without mutating active settings,
+`:config-reload` applies edits without restarting, and `:config` opens or initializes
+your config file. DNA does not overwrite your personal config.
+`:format` (`Space F`, and `=` in Helix mode) formats via the active LSP server when
+available, and falls back to `dyn fmt -` for Dyn and `dcf fmt -` for DCF when no
+custom formatter is configured. Set `files { format_on_save = true }` (or
+`format_on_save = true`) to auto-format on save; files without an active formatter
+or formatting-capable language server save silently without error. `Space a` opens
+LSP code actions.
 
 ### Modules and build profiles
 
@@ -65,12 +70,14 @@ containers, SSH). It always starts in the terminal.
 
 `explorer = "buffer"` (the default) is the editable explorer described under
 [Editable explorer](explorer.md#editable-explorer). `explorer = "tree"` makes Space e
-open the project as a collapsible tree, docked on the left (`[place.explorer]`
+open the project as a collapsible tree, docked on the left (`place { explorer { ... } }`
 docks it elsewhere or floats it). Like NERDTree, a docked tree stays beside the
 panes after you open a file, with focus on the file. **Space e** toggles the
 tree from anywhere: it closes an open tree, focused or not, and otherwise opens
-it on the current file. **Space E** (or a click) moves focus back to an open
-tree. Set `close_on_open = true` under `[explorer]` to close the tree whenever
+it on the current file. **Space E**, **Ctrl-w h** (moving toward the docked edge),
+**Ctrl-w w** (when a single editor pane is open), or a click moves focus back to an
+open tree; **Ctrl-w l** / **Ctrl-w w** / **Esc** returns focus to the editor without
+closing it. Set `explorer { close_on_open = true }` to close the tree whenever
 you open a file from it. The first row is the root folder itself: select it and
 press `a` to create a file or folder directly in the root. `:cd` moves the
 tree's root along with the project directory.
@@ -99,9 +106,12 @@ Up/Down and Ctrl-N/P/J/K browse matches without leaving search. Normal key overr
 also apply in the tree.
 
 The tree opens on the current file, keeps open folders across reloads and
-hides `.git`. While it is open it watches its root and every open folder, so
-files created, renamed or deleted by anything (a shell, git, the editable
-explorer) show up at once. It holds up to 4096 rows.
+hides `.git` and `.jj`. While it is open it watches its root and every open folder, so
+files created, renamed or deleted by anything (a shell, git, `jj`, the editable
+explorer) show up at once. It holds up to 4096 rows. In the editable buffer
+explorer, nested paths such as `folder/sub/file.ext` create missing parent
+directories automatically, and editing an entry's path moves files or renames
+directories in one previewed batch.
 
 `picker = "full"` is the large picker with a preview. `compact` sizes file,
 buffer and resource pickers like the command palette (query and matches only,
@@ -111,11 +121,12 @@ palette from the top edge of the window. `[place.picker]` and
 Picker rows fit the final placed height, and resizing keeps the selected match
 visible even when the query and selection have not changed.
 
-Launch with a file or directory: `./dna src/main.dyn` opens the file;
+Launch with one or more files (including `path:line[:col]` jumps) or a directory:
+`./dna src/main.dyn:42:5` opens the file at line 42 column 5;
 `./dna ./src` uses that directory as the project and opens the explorer.
 Paths containing spaces must be quoted. Use `./dna -- --gui` to open a file
-literally named `--gui`. The first path is used; `--gui` and `--tui` select
-the frontend and may appear before or after it (before `--`).
+literally named `--gui`. `--gui` and `--tui` select the frontend and may appear
+before or after paths (before `--`).
 
 ### Terminal frontend
 
@@ -167,12 +178,17 @@ for `:session-restore`. It is removed only after a successful handoff restore.
 ### Placement
 
 Window popups (`palette`, `picker`, `dialog`, floating `explorer`, and popup
-`terminal`) share a top-center anchor, six percent down the window. Pickers,
-the command palette and key menus settle into their anchors from a small
-centered opening shape. The editable explorer expands from its left edge. Click
-bounds follow the painted frame; dismissal releases input immediately while
+`terminal`) share a top-center anchor, six percent down the window. Pickers
+(including `Space f`, `Space b`, `Space G` VCS changed files, `Space D`
+diagnostics, `Space j` jump list, `Space s`/`Space S` symbols, and LSP
+references), the command palette and key menus settle into their anchors from a
+small centered opening shape. The editable explorer expands from its left edge.
+Click bounds follow the painted frame; dismissal releases input immediately while
 the editable explorer briefly retracts its retained visual layer. Completion and
-hover remain near the caret, key menus keep
+hover (including `Space d` VCS diff, `Space B` line blame, and LSP hover/signature)
+remain near the caret, `scope` (the enclosing function/type breadcrumb) defaults
+to the status bar and becomes a dedicated sticky bar or floating pill when placed
+(`:place scope dock top` or `:place scope float top-right`), key menus keep
 their contextual position, and a docked explorer stays docked. Each surface can
 still override its placement:
 
@@ -227,7 +243,10 @@ for the launch they are given on.
 
 Supported settings include `font_size` (8–72), `line_height` (1–3), `font` (font
 file path), optional `fallback_font` for missing Unicode glyphs, `indent_width`
-(1–16), `theme` (`charcoal`, `light`, or a theme file path), line-number/status options,
+(1–16), `ruler` (0–400 vertical column guide), `soft_wrap` (visual line wrapping,
+toggled via `:wrap`), `auto_pairs` (optional bracket/quote auto-closing),
+`inlay_hints` (LSP type/parameter hints, toggled via `:inlay-hints`), `theme`
+(`charcoal`, `light`, or a theme file path), line-number/status options,
 `reduced_motion`, `shell`, and `terminal_escape` (default `ctrl-backslash`).
 In the GUI, `:font` opens a searchable list of installed monospace fonts; `:font /path/font.ttf`
 applies an explicit file. Ctrl +/-/0 or `:zoom-in`, `:zoom-out`, `:zoom-reset`

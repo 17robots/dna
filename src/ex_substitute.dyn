@@ -1,0 +1,784 @@
+// Ex substitution engine (:s, :&, :~, interactive :s///c confirmation).
+
+// ---------------------------------------------------------------------------
+// :substitute
+
+// Expand ~ in a new replacement into the previous one, as Vim's regtilde.
+fn vim_tilde(app: *App, source: []const u8, magic: bool) bool {
+  state := &app.vim.ex
+  expanded: [1024]u8
+  used: usize = 0
+  index: usize = 0
+  for index < source.len {
+    byte := source[index]
+    if (magic && byte == '~') || (!magic && byte == '\\' && index + 1 < source.len && source[index + 1] == '~') {
+      if used + state.replacement_length >= expanded.len { return false }
+      for previous in state.replacement[..state.replacement_length] {
+        expanded[used] = previous
+        used += 1
+      }
+      index += 1
+      if !magic {
+        index += 1
+      }
+      continue
+    }
+    count: usize = 1
+    if byte == '\\' && index + 1 < source.len {
+      count = 2
+    }
+    if used + count >= expanded.len { return false }
+    buffer.copy(expanded[used..], source[index..index + count])
+    used += count
+    index += count
+  }
+  buffer.copy(state.replacement[..], expanded[..used])
+  state.replacement_length = used
+  state.replacement_valid = true
+  return true
+}
+fn vim_ex_substitute(app: *App, typography: *Typography, doc: *buffer.Document, range_in: VimRange, text: []const u8, start: usize, magic_mode: u8, kind: u8) bool {
+  state := &app.vim.ex
+  range := range_in
+  at := start
+  magic := magic_mode != 2
+  source: []const u8 = ""
+  fresh := false
+  if kind == 's' && at < text.len && text[at] != ' ' && text[at] != 9 && !rx_one_of(text[at], "0123456789cegriIp|\"&") {
+    delimiter := text[at]
+    if vim_ex_alpha(delimiter) {
+      return vim_ex_fail(app, "E146: Regular expressions can't be delimited by letters")
+    }
+    if delimiter == '\\' {
+      if at + 1 >= text.len || (text[at + 1] != '/' && text[at + 1] != '?' && text[at + 1] != '&') {
+        return vim_ex_fail(app, "E10: \\ should be followed by /, ? or &")
+      }
+      if text[at + 1] == '&' {
+        source = state.pattern[..state.pattern_length]
+      } else {
+        source = vim_last_search(app)
+      }
+      delimiter = text[at + 1]
+      at += 2
+    } else {
+      at += 1
+      end := vim_skip_pattern(text, at, delimiter)
+      source = text[at..end]
+      at = end
+      if at < text.len {
+        at += 1
+      }
+      if source.len == 0 {
+        source = vim_last_search(app)
+      }
+    }
+    // The substitute string runs to the next unescaped delimiter.
+    replacement_start := at
+    for at < text.len && text[at] != delimiter {
+      if text[at] == '\\' && at + 1 < text.len {
+        at += 1
+      }
+      at += 1
+    }
+    replacement := text[replacement_start..at]
+    if at < text.len {
+      at += 1
+    }
+    if replacement.len >= 2 && replacement[0] == '\\' && replacement[1] == '=' {
+      return vim_ex_fail(app, "Expression replacements (\\=) need Vimscript and are not supported.")
+    }
+    if !vim_tilde(app, replacement, magic) {
+      return vim_ex_fail(app, "Substitute string is too long.")
+    }
+    fresh = true
+  }
+  // Flags.
+  flags := VimSubFlags{ global: app.vim_session.gdefault }
+  if at < text.len && text[at] == '&' {
+    flags = state.flags
+    at += 1
+  }
+  use_search := kind == '~'
+  for at < text.len && rx_one_of(text[at], "cegiInp#lr") {
+    flag := text[at]
+    case flag {
+      'g' => {
+        flags.global = !flags.global
+      }
+      'c' => {
+        flags.confirm = true
+      }
+      'e' => {
+        flags.quiet = true
+      }
+      'i', 'I' => {
+        flags.case = flag
+      }
+      'n' => {
+        flags.count_only = true
+      }
+      'r' => {
+        use_search = true
+      }
+      _ => {
+        flags.print = flag
+      }
+    }
+    at += 1
+  }
+  vim_ex_skip_space(text, &at)
+  if at < text.len && text[at] >= '0' && text[at] <= '9' {
+    count := vim_number(text, &at)
+    if count == 0 { return vim_ex_fail(app, "E939: Positive count required") }
+    range.first = range.last
+    range.last = range.last + count - 1
+    if range.last > vim_last_row(doc) {
+      range.last = vim_last_row(doc)
+    }
+  }
+  tail := at
+  vim_ex_skip_space(text, &tail)
+  if tail < text.len && text[tail] != '|' && text[tail] != '"' {
+    return vim_ex_fail(app, "E488: Trailing characters")
+  }
+  if !fresh {
+    if use_search {
+      source = vim_last_search(app)
+    } else {
+      source = state.pattern[..state.pattern_length]
+    }
+    if !state.replacement_valid { return vim_ex_fail(app, "E35: No previous regular expression") }
+  }
+  if source.len == 0 { return vim_ex_fail(app, "E35: No previous regular expression") }
+  if !vim_range_valid(app, doc, range) { return true }
+  // The pattern becomes both the last substitute and the last search
+  // pattern; a :snomagic pattern keeps its meaning through \M.
+  job := &state.job
+  job.* = VimSub{}
+  if magic_mode == 2 {
+    job.source_length = copy_text(job.source[..], "\\M")
+    add_text(job.source[..], &job.source_length, source)
+  } else if magic_mode == 1 {
+    job.source_length = copy_text(job.source[..], "\\m")
+    add_text(job.source[..], &job.source_length, source)
+  } else {
+    job.source_length = copy_text(job.source[..], source)
+  }
+  effective := job.source[..job.source_length]
+  state.pattern_length = copy_text(state.pattern[..], effective)
+  state.pattern_valid = true
+  vim_set_last_search(app, effective)
+  state.flags = flags
+  job.magic = magic
+  job.global = flags.global
+  job.count_only = flags.count_only
+  buffer.copy(job.replacement[..], state.replacement[..state.replacement_length])
+  job.replacement_length = state.replacement_length
+  job.compiled = vim_compile(app, effective, flags.case, &job.regex)
+  if !job.compiled.valid {
+    pattern.close(&job.compiled)
+    if !job.regex.valid { return vim_ex_fail(app, job.regex.message) }
+    return vim_ex_fail(app, "Invalid substitute pattern.")
+  }
+  job.cursor = buffer.head(doc)
+  job.base = buffer.row_start(doc, range.first)
+  job.at = job.base
+  job.last_row = range.last
+  job.skip_empty = VimRxNone
+  job.counted_row = VimRxNone
+  if !state.batch {
+    app.prompt_state.panel = .None
+  }
+  if flags.confirm && !flags.count_only && !state.batch {
+    buffer.checkpoint(doc)
+    state.confirming = true
+    state.confirm_start = VimRxNone
+    vim_confirm_next(app)
+    return true
+  }
+  done := vim_sub_run(app, doc)
+  pattern.close(&job.compiled)
+  if done {
+    _ = vim_ex_trailing(app, typography, text, at)
+  }
+  return true
+}
+// Whether a match starting at position satisfies the pattern's \% filters.
+// Where a \% position item stands in the pattern, the matcher calls back.
+struct VimCallout { app: *App, doc: *buffer.Document, regex: *VimRegex, cursor: usize, base: usize }
+fn vim_callout(block: rawptr, data: rawptr) i32 {
+  context := #cast(*VimCallout, data)
+  number := #cast(usize, pattern.callout_number(block))
+  if number == 0 || number > context.regex.filter_count { return 0 }
+  position := context.base + pattern.callout_position(block)
+  if vim_filter_check(context.app, context.doc, context.regex.filters[number - 1], position, context.cursor) {
+    return 0
+  }
+  return 1
+}
+// Whether one \% item holds at position. cursor is where . and \%# mean.
+fn vim_filter_check(app: *App, doc: *buffer.Document, filter: VimRegexFilter, position: usize, cursor: usize) bool {
+  row := buffer.row_at(doc, position)
+  column := position - buffer.row_start(doc, row)
+  for once in 0..1 {
+    actual: usize = 0
+    wanted := filter.value
+    case filter.kind {
+      'V' => {
+        if !app.vim.last_valid { return false }
+        low := app.vim.last_anchor
+        high := app.vim.last_head
+        if high < low {
+          low = app.vim.last_head
+          high = app.vim.last_anchor
+        }
+        if app.vim.last_mode == .Visual {
+          if position < low || position > high { return false }
+          continue
+        }
+        first_row := buffer.row_at(doc, low)
+        last_row := buffer.row_at(doc, high)
+        if row < first_row || row > last_row { return false }
+        if app.vim.last_mode == .VisualBlock {
+          left := low - buffer.row_start(doc, first_row)
+          right := high - buffer.row_start(doc, last_row)
+          if right < left {
+            swap := left
+            left = right
+            right = swap
+          }
+          if column < left || column > right { return false }
+        }
+        continue
+      }
+      '#' => {
+        if position != cursor { return false }
+        continue
+      }
+      'm' => {
+        mark_row: usize = 0
+        mark := #cast(u8, filter.value)
+        if !vim_mark_row(app, doc, mark, &mark_row) { return false }
+        // Marks compare by position; '< and '> by their visual ends.
+        target := buffer.row_start(doc, mark_row)
+        if mark >= 'a' && mark <= 'z' {
+          target = doc.marks[buffer.NamedMarkBase + (mark - 'a')]
+        } else if mark == '<' {
+          target = app.vim.last_anchor
+          if app.vim.last_head < target {
+            target = app.vim.last_head
+          }
+        } else {
+          target = app.vim.last_anchor
+          if app.vim.last_head > target {
+            target = app.vim.last_head
+          }
+        }
+        actual = position
+        wanted = target
+      }
+      'l' => {
+        actual = row + 1
+        if wanted == VimRxCursor {
+          wanted = buffer.row_at(doc, cursor) + 1
+        }
+      }
+      _ => {
+        // c counts bytes, v screen columns (tabs to the next multiple of 8).
+        actual = column + 1
+        if filter.kind == 'v' {
+          actual = vim_virtual_column(doc, buffer.row_start(doc, row), position) + 1
+        }
+        if wanted == VimRxCursor {
+          cursor_low := buffer.row_start(doc, buffer.row_at(doc, cursor))
+          wanted = cursor - cursor_low + 1
+          if filter.kind == 'v' {
+            wanted = vim_virtual_column(doc, cursor_low, cursor) + 1
+          }
+        }
+      }
+    }
+    if filter.compare == '=' && actual != wanted { return false }
+    if filter.compare == '<' && actual >= wanted { return false }
+    if filter.compare == '>' && actual <= wanted { return false }
+  }
+  return true
+}
+fn vim_virtual_column(doc: *buffer.Document, low: usize, position: usize) usize {
+  column: usize = 0
+  at := low
+  for at < position {
+    byte := buffer.byte_at(doc, at)
+    if byte == 9 {
+      column = column / 8 * 8 + 8
+    } else if (byte & 192) != 128 {
+      column += 1
+    }
+    at += 1
+  }
+  return column
+}
+// The next match from job.at whose start lies in the range, or not found.
+fn vim_sub_find(app: *App, doc: *buffer.Document, job: *VimSub) pattern.Match {
+  callout := VimCallout{ app: app, doc: doc, regex: &job.regex, cursor: job.cursor }
+  pattern.set_callout(&job.compiled, vim_callout, #cast(rawptr, &callout))
+  for {
+    if job.at > doc.length { return pattern.Match{} }
+    row := buffer.row_at(doc, job.at)
+    if row > job.last_row { return pattern.Match{} }
+    line_low := buffer.row_start(doc, row)
+    line_high := vim_text_end(doc, line_low)
+    hay_base := line_low
+    found := pattern.Match{}
+    if job.regex.multiline {
+      hay_base = job.base
+      limit := vim_text_limit(doc)
+      if job.at > limit { return pattern.Match{} }
+      callout.base = hay_base
+      found = pattern.find(&job.compiled, buffer.range(doc, job.base, limit), job.at - job.base)
+      if found.error { return found }
+      if !found.found || buffer.row_at(doc, job.base + found.start) > job.last_row {
+        return pattern.Match{}
+      }
+    } else {
+      if job.at > line_high {
+        if row + 1 >= doc.line_count { return pattern.Match{} }
+        job.at = buffer.row_start(doc, row + 1)
+        continue
+      }
+      callout.base = hay_base
+      found = pattern.find(&job.compiled, buffer.range(doc, line_low, line_high), job.at - line_low)
+      if found.error { return found }
+      if !found.found {
+        if row + 1 >= doc.line_count { return pattern.Match{} }
+        job.at = buffer.row_start(doc, row + 1)
+        continue
+      }
+    }
+    for index in 0..10 {
+      group := pattern.group(&job.compiled, index)
+      if group.found {
+        group.start += hay_base
+        group.end += hay_base
+      }
+      job.groups[index] = group
+    }
+    start := hay_base + found.start
+    end := hay_base + found.end
+    if start == end && start == job.skip_empty {
+      if start >= doc.length { return pattern.Match{} }
+      job.at = buffer.next(doc, start)
+      continue
+    }
+    return pattern.Match{ found: true, start: start, end: end }
+  }
+  return pattern.Match{}
+}
+// Continue after a match now spanning start..end in the document.
+fn vim_sub_advance(doc: *buffer.Document, job: *VimSub, start: usize, end: usize, empty: bool) {
+  job.skip_empty = end
+  if job.global {
+    job.at = end
+    if empty {
+      if end >= doc.length {
+        job.at = doc.length + 1
+      } else {
+        job.at = buffer.next(doc, end)
+      }
+    }
+    return
+  }
+  // Without g, the next line after the match's last line; a match that
+  // swallowed a line break continues on the line it reached.
+  end_row := buffer.row_at(doc, end)
+  if end > start && end_row > buffer.row_at(doc, start) && end == buffer.row_start(doc, end_row) {
+    job.at = end
+    return
+  }
+  if end_row + 1 >= doc.line_count {
+    job.at = doc.length + 1
+    return
+  }
+  job.at = buffer.row_start(doc, end_row + 1)
+}
+// Upper or lower case of a character, for \u \U \l \L: ASCII, Latin-1,
+// Latin Extended-A, Greek and Cyrillic, where the UTF-8 length is kept.
+fn vim_case_map(character: u32, upper: bool) u32 {
+  ch := character
+  if upper {
+    if (ch >= 'a' && ch <= 'z') || (ch >= 0xe0 && ch <= 0xfe && ch != 0xf7) || (ch >= 0x3b1 && ch <= 0x3c9 && ch != 0x3c2) || (ch >= 0x430 && ch <= 0x44f) {
+      return ch - 32
+    }
+    if ch == 0xff { return 0x178 }
+    if ch == 0x3c2 { return 0x3a3 }
+    if ch >= 0x450 && ch <= 0x45f { return ch - 80 }
+    if (ch >= 0x101 && ch <= 0x137 && (ch & 1) == 1) || (ch >= 0x13a && ch <= 0x148 && (ch & 1) == 0) || (ch >= 0x14b && ch <= 0x177 && (ch & 1) == 1) || (ch >= 0x17a && ch <= 0x17e && (ch & 1) == 0) {
+      return ch - 1
+    }
+    return ch
+  }
+  if (ch >= 'A' && ch <= 'Z') || (ch >= 0xc0 && ch <= 0xde && ch != 0xd7) || (ch >= 0x391 && ch <= 0x3a9 && ch != 0x3a2) || (ch >= 0x410 && ch <= 0x42f) {
+    return ch + 32
+  }
+  if ch == 0x178 { return 0xff }
+  if ch >= 0x400 && ch <= 0x40f { return ch + 80 }
+  if (ch >= 0x100 && ch <= 0x136 && (ch & 1) == 0) || (ch >= 0x139 && ch <= 0x147 && (ch & 1) == 1) || (ch >= 0x14a && ch <= 0x176 && (ch & 1) == 0) || (ch >= 0x179 && ch <= 0x17d && (ch & 1) == 1) {
+    return ch + 1
+  }
+  return ch
+}
+// Apply \u \l (the next character) or \U \L (all) to output[from..to].
+fn vim_case_region(output: []u8, from: usize, to: usize, one: *u8, all: u8) {
+  index := from
+  for index < to {
+    size := rx_char_size(output[index])
+    if index + size > to {
+      size = to - index
+    }
+    mode := all
+    if one.* != 0 {
+      mode = one.*
+      one.* = 0
+    }
+    if mode != 0 {
+      character := vim_decode(output[index..index + size])
+      mapped := vim_case_map(character, mode == 'u' || mode == 'U')
+      if mapped != character {
+        encoded: [4]u8
+        length := vim_encode(mapped, encoded[..])
+        if length == size {
+          for part in 0..size {
+            output[index + part] = encoded[part]
+          }
+        }
+      }
+    }
+    index += size
+  }
+}
+// One literal byte. A multi-byte character arrives byte by byte; its case
+// is applied once its last byte is in.
+fn vim_sub_put(output: []u8, used: *usize, byte: u8, one: *u8, all: u8) bool {
+  if used.* + 1 > buffer.Capacity { return false }
+  output[used.*] = byte
+  used.* += 1
+  if (byte & 192) != 128 && byte < 192 {
+    vim_case_region(output, used.* - 1, used.*, one, all)
+  } else if (byte & 192) == 128 {
+    // Find the lead byte; once the character is whole, convert it.
+    lead := used.* - 1
+    for lead > 0 && (output[lead] & 192) == 128 {
+      lead -= 1
+    }
+    if lead + rx_char_size(output[lead]) == used.* {
+      vim_case_region(output, lead, used.*, one, all)
+    }
+  }
+  return true
+}
+fn vim_sub_group(doc: *buffer.Document, job: *VimSub, index: usize, output: []u8, used: *usize, one: *u8, all: u8) bool {
+  group := job.groups[index]
+  if !group.found || group.end <= group.start { return true }
+  length := group.end - group.start
+  if used.* + length > buffer.Capacity { return false }
+  buffer.copy_range(doc, group.start, group.end, output[used.*..])
+  vim_case_region(output, used.*, used.* + length, one, all)
+  used.* += length
+  return true
+}
+fn vim_sub_expand(doc: *buffer.Document, job: *VimSub, output: []u8, used: *usize) bool {
+  replacement := job.replacement[..job.replacement_length]
+  one: u8 = 0
+  all: u8 = 0
+  index: usize = 0
+  for index < replacement.len {
+    byte := replacement[index]
+    ok := true
+    if byte == '\\' && index + 1 < replacement.len {
+      escaped := replacement[index + 1]
+      index += 2
+      if escaped >= '0' && escaped <= '9' {
+        ok = vim_sub_group(doc, job, escaped - '0', output, used, &one, all)
+      } else if escaped == '&' && !job.magic {
+        ok = vim_sub_group(doc, job, 0, output, used, &one, all)
+      } else if escaped == 'u' || escaped == 'l' {
+        one = escaped
+      } else if escaped == 'U' || escaped == 'L' {
+        all = escaped
+      } else if escaped == 'E' || escaped == 'e' {
+        all = 0
+        one = 0
+      } else if escaped == 'r' || escaped == 'n' {
+        ok = vim_sub_put(output, used, 10, &one, all)
+      } else if escaped == 't' {
+        ok = vim_sub_put(output, used, 9, &one, all)
+      } else {
+        // \<CR> is a literal carriage return; any other \x is x.
+        ok = vim_sub_put(output, used, escaped, &one, all)
+      }
+    } else {
+      index += 1
+      if byte == '&' && job.magic {
+        ok = vim_sub_group(doc, job, 0, output, used, &one, all)
+      } else if byte == 13 {
+        ok = vim_sub_put(output, used, 10, &one, all)
+      } else {
+        ok = vim_sub_put(output, used, byte, &one, all)
+      }
+    }
+    if !ok { return false }
+  }
+  return true
+}
+fn vim_sub_count(job: *VimSub, doc: *buffer.Document, start: usize) {
+  job.count += 1
+  row := buffer.row_at(doc, start)
+  if row != job.counted_row {
+    job.lines += 1
+    job.counted_row = row
+  }
+}
+fn vim_sub_report(app: *App, job: *VimSub, noun: []const u8) {
+  message: [128]u8
+  used: usize = 0
+  add_number(message[..], &used, job.count)
+  add_text(message[..], &used, " ")
+  add_text(message[..], &used, noun)
+  if job.count != 1 {
+    add_text(message[..], &used, "es")
+  }
+  add_text(message[..], &used, " on ")
+  add_number(message[..], &used, job.lines)
+  add_text(message[..], &used, " line")
+  if job.lines != 1 {
+    add_text(message[..], &used, "s")
+  }
+  notice(app, message[..used])
+}
+fn vim_sub_not_found(app: *App, job: *VimSub) {
+  if app.vim.ex.flags.quiet || app.vim.ex.batch { return }
+  macro_fail(app)
+  message: [1200]u8
+  used := copy_text(message[..], "E486: Pattern not found: ")
+  add_text(message[..], &used, job.source[..job.source_length])
+  status_error(app, message[..used])
+}
+// Substitute every match at once: build the new text of the span from the
+// first match to the last and replace it in one edit. Returns false when it
+// stopped on an error.
+fn vim_sub_run(app: *App, doc: *buffer.Document) bool {
+  job := &app.vim.ex.job
+  reserved := arena_owner.create(buffer.Capacity + 1)
+  defer arena_owner.release(reserved)
+  output := mem.push_bytes(reserved, buffer.Capacity + 1)
+  used: usize = 0
+  low := VimRxNone
+  copied: usize = 0
+  last_new: usize = 0
+  for {
+    found := vim_sub_find(app, doc, job)
+    if found.error {
+      notice(app, "Substitute pattern exceeded its work limit.")
+      return false
+    }
+    if !found.found { break }
+    vim_sub_count(job, doc, found.start)
+    if !job.count_only && found.start >= copied {
+      if low == VimRxNone {
+        low = found.start
+        copied = found.start
+      }
+      if used + (found.start - copied) > buffer.Capacity {
+        notice(app, "Substitution exceeds document capacity.")
+        return false
+      }
+      buffer.copy_range(doc, copied, found.start, output[used..])
+      used += found.start - copied
+      last_new = low + used
+      if !vim_sub_expand(doc, job, output, &used) {
+        notice(app, "Substitution exceeds document capacity.")
+        return false
+      }
+      copied = found.end
+    }
+    vim_sub_advance(doc, job, found.start, found.end, found.start == found.end)
+  }
+  if job.count == 0 {
+    vim_sub_not_found(app, job)
+    return false
+  }
+  if job.count_only {
+    vim_sub_report(app, job, "match")
+    return true
+  }
+  if low == VimRxNone { return true }
+  if !app.vim.ex.batch {
+    buffer.checkpoint(doc)
+  }
+  vim_set_range(doc, low, copied)
+  if !buffer.replace(doc, output[..used]) {
+    notice(app, "Substitution exceeds document capacity.")
+    return false
+  }
+  if !app.vim.ex.batch {
+    buffer.checkpoint(doc)
+  }
+  vim_sub_finish_cursor(app, doc, buffer.row_at(doc, last_new))
+  return true
+}
+fn vim_sub_finish_cursor(app: *App, doc: *buffer.Document, row: usize) {
+  if app.config.vim_keys {
+    vim_escape(app)
+    vim_place(app, vim_first_nonblank(doc, row))
+  } else {
+    buffer.select_to(doc, vim_first_nonblank(doc, row), false)
+  }
+  flag := app.vim.ex.flags.print
+  if flag != 0 {
+    vim_ex_print(app, doc, row, flag == '#')
+    if !app.vim.ex.batch {
+      vim_ex_show_printed(app)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// :s///c, one match at a time: y n a q l, Escape quits.
+
+fn vim_confirm_next(app: *App) {
+  state := &app.vim.ex
+  job := &state.job
+  doc := vim_doc(app)
+  found := vim_sub_find(app, doc, job)
+  if found.error || !found.found {
+    vim_confirm_finish(app, found.error)
+    return
+  }
+  state.confirm_start = found.start
+  state.confirm_end = found.end
+  // Show the match selected; Vim highlights it the same way.
+  doc.secondary.count = 0
+  doc.anchor = found.start
+  doc.cursor = found.end
+  if found.end == found.start && found.end < doc.length {
+    doc.cursor = buffer.next(doc, found.end)
+  }
+  message: [1200]u8
+  used := copy_text(message[..], "replace with ")
+  add_text(message[..], &used, job.replacement[..job.replacement_length])
+  add_text(message[..], &used, " (y/n/a/q/l/^E/^Y)?")
+  notice(app, message[..used])
+}
+fn vim_confirm_replace(app: *App) bool {
+  state := &app.vim.ex
+  job := &state.job
+  doc := vim_doc(app)
+  start := state.confirm_start
+  end := state.confirm_end
+  reserved := arena_owner.create(buffer.Capacity + 1)
+  defer arena_owner.release(reserved)
+  output := mem.push_bytes(reserved, buffer.Capacity + 1)
+  used: usize = 0
+  if !vim_sub_expand(doc, job, output, &used) {
+    notice(app, "Substitution exceeds document capacity.")
+    return false
+  }
+  removed: usize = 0
+  for at in start..end {
+    if buffer.byte_at(doc, at) == 10 {
+      removed += 1
+    }
+  }
+  added: usize = 0
+  for byte in output[..used] {
+    if byte == 10 {
+      added += 1
+    }
+  }
+  vim_sub_count(job, doc, start)
+  vim_set_range(doc, start, end)
+  if !buffer.replace(doc, output[..used]) {
+    notice(app, "Substitution exceeds document capacity.")
+    return false
+  }
+  job.last_row = job.last_row + added - removed
+  job.changed = true
+  job.last_changed = start
+  vim_sub_advance(doc, job, start, start + used, start == end)
+  return true
+}
+fn vim_confirm_skip(app: *App) {
+  state := &app.vim.ex
+  vim_sub_advance(vim_doc(app), &state.job, state.confirm_start, state.confirm_end, state.confirm_start == state.confirm_end)
+}
+fn vim_confirm_finish(app: *App, failed: bool) {
+  state := &app.vim.ex
+  job := &state.job
+  doc := vim_doc(app)
+  state.confirming = false
+  pattern.close(&job.compiled)
+  app.prompt_state.panel = .None
+  buffer.checkpoint(doc)
+  if failed {
+    notice(app, "Substitute pattern exceeded its work limit.")
+  }
+  if job.changed {
+    vim_sub_finish_cursor(app, doc, buffer.row_at(doc, job.last_changed))
+    return
+  }
+  doc.anchor = job.cursor
+  doc.cursor = job.cursor
+  if app.config.vim_keys {
+    vim_escape(app)
+    vim_place(app, job.cursor)
+  }
+  if job.count == 0 && !failed && state.confirm_start == VimRxNone {
+    vim_sub_not_found(app, job)
+  }
+}
+// Keys while a :s///c waits. Returns true: every key belongs to the prompt.
+fn vim_confirm_key(app: *App, typography: *Typography, key: u32, modifiers: u16) bool {
+  if (modifiers & ModCtrl) != 0 {
+    if key == KeyC {
+      vim_confirm_finish(app, false)
+    } else if key == KeyE || key == KeyY {
+      // Scroll a line; the match stays selected, with no undo step.
+      line := typography.line
+      if key == KeyE {
+        app.view.scroll_y += line
+      } else if app.view.scroll_y >= line {
+        app.view.scroll_y -= line
+      } else {
+        app.view.scroll_y = 0.0
+      }
+    }
+    return true
+  }
+  character := app.input_state.character
+  if character == 0 && key >= 'a' && key <= 'z' {
+    character = key
+  }
+  if key == KeyEscape || character == 'q' {
+    vim_confirm_finish(app, false)
+  } else if character == 'y' || character == 'l' {
+    if !vim_confirm_replace(app) || character == 'l' {
+      vim_confirm_finish(app, false)
+      return true
+    }
+    vim_confirm_next(app)
+  } else if character == 'n' {
+    vim_confirm_skip(app)
+    vim_confirm_next(app)
+  } else if character == 'a' {
+    for {
+      if !vim_confirm_replace(app) { break }
+      found := vim_sub_find(app, vim_doc(app), &app.vim.ex.job)
+      if !found.found { break }
+      app.vim.ex.confirm_start = found.start
+      app.vim.ex.confirm_end = found.end
+    }
+    vim_confirm_finish(app, false)
+  }
+  return true
+}
+

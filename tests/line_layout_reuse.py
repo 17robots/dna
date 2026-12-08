@@ -29,6 +29,7 @@ pub fn wrap(text:rawptr,width:i32)bool{return true}
 pub fn whitespace_visible(text:rawptr,visible:bool)bool{return true}
 pub fn set_font(text,font:rawptr)bool{return true}
 pub fn draw(text:rawptr,x,y:f32)bool{return true}
+pub fn size(text:rawptr,w:*i32,h:*i32)bool{return false}
 pub fn substring(text:rawptr,offset:i32,out:*Substring)bool{return true}
 ''')
 main='''use "heap/mem"
@@ -39,6 +40,9 @@ struct Typography {font:rawptr,engine:rawptr,line:f32}
 struct Rgb {red:u8,green:u8,blue:u8}
 fn tint(text:rawptr,color:Rgb)bool{return true}
 struct TextViewport {start:usize,end:usize,y:f32}
+struct FoldRange {start_row:usize,end_row:usize}
+struct FoldState {ranges:[64]FoldRange,count:usize}
+fn fold_hidden(folds:*const FoldState,row:usize)bool{return false}
 pub fn probe()u64 {
  arena:=arena_owner.create(0)
  defer arena_owner.release(arena)

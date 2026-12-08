@@ -81,7 +81,7 @@ pub fn dirty_cached(doc:*Document) bool { return false }
 pub fn valid(bytes:[]const u8) bool { return true }
 pub fn equal(a:[]const u8,b:[]const u8) bool { if a.len!=b.len {return false} for i in 0..a.len { if a[i]!=b[i] {return false} } return true }
 '''
-FILES = '''pub struct State { path:[4096]u8, length:usize }
+FILES = '''pub struct State { path:[4096]u8, length:usize, new_file:bool }
 pub fn name(file:*const State) []const u8 { return file.path[..file.length] }
 pub struct Stamp { inode, size: u64, mode: u16 }
 pub fn saved_stamp(file:*const State) Stamp { _ = file
@@ -116,6 +116,7 @@ fn syntax_snapshot_done(context:rawptr) {}
 fn syntax_snapshot_collect() {}
 fn syntax_stream(handle:rawptr,request:*const SyntaxStream) i32 { probe_updates+=1 return 0 }
 fn syntax_stream_needed(handle:rawptr,revision:u64) i32 { return 0 }
+fn syntax_colors_ensure(slot:*Slot,needed:usize) bool { return needed <= slot.colors.len }
 struct SyntaxChange { revision:u64, low, old_high, high, old_length, row, column:u32 }
 struct SyntaxKeep { low, old_high, high, old_length, line_low, line_high:u32 }
 struct DiskWatch { identity,epoch:u64, path:[4096]u8,length:usize, dirty,ready:bool,next:*Slot }

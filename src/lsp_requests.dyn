@@ -1,0 +1,721 @@
+// LSP request builders, diagnostics ingestion, response dispatch, and tick.
+use "./lsp"
+
+fn lsp_position(out: []u8, used: *usize, position: lsp.Position) {
+  add_text(out, used, "{\"line\":")
+  add_number(out, used, position.line)
+  add_text(out, used, ",\"character\":")
+  add_number(out, used, position.character)
+  add_text(out, used, "}")
+}
+// Open the rename-symbol prompt prefilled with the identifier under the cursor
+// so the user can edit it with Left/Right/Ctrl-W and press Enter to preview/apply.
+fn lsp_rename_prompt(app: *App) {
+  doc := app.documents.current
+  if doc == nil { return }
+  server := lsp_for(app)
+  if server >= 8 {
+    notice(app, "No language server configured for this file.")
+    return
+  }
+  if !app.lsp.servers[server].ready {
+    notice(app, "Language server is still starting.")
+    return
+  }
+  pos := buffer.head(doc)
+  if pos >= doc.length && doc.length > 0 {
+    pos = doc.length - 1
+  }
+  start := pos
+  for start > 0 && completion_word_byte(buffer.byte_at(doc, start - 1)) {
+    start -= 1
+  }
+  end := pos
+  for end < doc.length && completion_word_byte(buffer.byte_at(doc, end)) {
+    end += 1
+  }
+  panel(app, .Commands)
+  app.prompt_state.length = copy_text(app.prompt_state.text[..], "rename-symbol ")
+  if end > start && end - start <= 128 {
+    word: [128]u8
+    buffer.copy_range(doc, start, end, word[..end - start])
+    add_text(app.prompt_state.text[..], &app.prompt_state.length, word[..end - start])
+  }
+  app.prompt_state.cursor_from_end = 0
+  prompt_changed_refresh(app)
+}
+fn lsp_request(app: *App, kind: LspRequest, argument: []const u8) {
+  if kind != .Completion {
+    app.lsp.results.active = false
+  }
+  app.lsp.automatic = false
+  if kind == .Hover && diagnostic_cursor_hover(app) { return }
+  index := lsp_for(app)
+  if index == 8 {
+    notice(app, "No server for this filetype. Use :lsp-start <filetype> <command> or :lsp-config.")
+    return
+  }
+  server := &app.lsp.servers[index]
+  if !server.ready {
+    notice(app, "Language server is initializing. Try again shortly; :lsp-log shows failures.")
+    return
+  }
+  if app.documents.file.length == 0 {
+    notice(app, "Save the buffer before requesting language features.")
+    return
+  }
+  lsp_sync(app, index, true)
+  if server.process == nil || server.allocation_retry_due != 0 { return }
+  active := app.documents.active
+  if active >= server.documents.len || server.documents[active].identity != app.documents.slots[active].identity || server.documents[active].revision != app.documents.current.revision {
+    return
+  }
+  lsp_cancel_request(app)
+  if server.process == nil { return }
+  doc := app.documents.current
+  position := doc.cursor
+  if !app.view.insert {
+    position = buffer.head(doc)
+  }
+  method: []const u8 = "textDocument/completion"
+  case kind {
+    .Hover => { method = "textDocument/hover" }
+    .Definition => { method = "textDocument/definition" }
+    .References => { method = "textDocument/references" }
+    .Rename => { method = "textDocument/rename" }
+    .CodeAction => { method = "textDocument/codeAction" }
+    .SignatureHelp => { method = "textDocument/signatureHelp" }
+    .Formatting => { method = "textDocument/formatting" }
+    .TypeDefinition => { method = "textDocument/typeDefinition" }
+    .Implementation => { method = "textDocument/implementation" }
+    .DocumentSymbol => { method = "textDocument/documentSymbol" }
+    .WorkspaceSymbol => { method = "workspace/symbol" }
+    _ => {}
+  }
+  app.lsp.serial += 1
+  if app.lsp.serial < 2 {
+    app.lsp.serial = 2
+  }
+  app.lsp.request_started = platform.ticks()
+  app.lsp.pending = app.lsp.serial
+  app.lsp.kind = kind
+  app.lsp.server = index
+  app.lsp.slot = app.documents.active
+  app.lsp.identity = app.documents.slots[app.documents.active].identity
+  app.lsp.revision = doc.revision
+  app.lsp.position = position
+  app.lsp.insert = app.view.insert
+  app.lsp.deadline = platform.ticks() + #cast(u64, app.config.lsp_timeout_ms)
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  message := mem.push_bytes(app.scratch, 65536)
+  escaped := mem.push_bytes(app.scratch, 32768)
+  used: usize = 0
+  lsp_header(message, &used, method, app.lsp.pending)
+  if kind == .WorkspaceSymbol {
+    add_text(message, &used, "{\"query\":")
+    add_text(message, &used, lsp_json_string(escaped, argument))
+    add_text(message, &used, "}}")
+    _ = lsp_send(app, index, message[..used])
+    return
+  }
+  add_text(message[..], &used, "{\"textDocument\":{\"uri\":")
+  lsp_document_uri(app.scratch, message[..], &used, files.name(app.documents.file))
+  if kind == .DocumentSymbol {
+    add_text(message[..], &used, "}}}")
+    _ = lsp_send(app, index, message[..used])
+    app.prompt_state.panel = .None
+    lsp_note(app, "Language request pending…")
+    return
+  }
+  add_text(message[..], &used, "},")
+  if kind == .Formatting {
+    add_text(message[..], &used, "\"options\":{\"tabSize\":")
+    add_number(message[..], &used, indent_width(app))
+    add_text(message[..], &used, ",\"insertSpaces\":")
+    if use_tabs(app) {
+      add_text(message[..], &used, "false}")
+    } else {
+      add_text(message[..], &used, "true}")
+    }
+  } else if kind == .CodeAction {
+    start_pos := lsp_document_position(doc, buffer.start(doc))
+    end_pos := lsp_document_position(doc, buffer.end(doc))
+    add_text(message[..], &used, "\"range\":{\"start\":")
+    lsp_position(message[..], &used, start_pos)
+    add_text(message[..], &used, ",\"end\":")
+    lsp_position(message[..], &used, end_pos)
+    add_text(message[..], &used, "},\"context\":{\"diagnostics\":[")
+    slot_diags := &app.documents.slots[app.documents.active].diagnostics
+    if slot_diags.revision == doc.revision {
+      sent_diags: usize = 0
+      for d_index in 0..slot_diags.count {
+        d := &slot_diags.items[d_index]
+        raw := slot_diags.raw[d_index]
+        if raw.len == 0 { continue }
+        // Include diagnostics overlapping the selection (or on the cursor line when collapsed).
+        overlaps := !(d.end_line < start_pos.line || d.line > end_pos.line)
+        if overlaps && start_pos.line == end_pos.line && start_pos.character < end_pos.character {
+          if (d.end_line == start_pos.line && d.end_character < start_pos.character) || (d.line == end_pos.line && d.character > end_pos.character) {
+            overlaps = false
+          }
+        }
+        if overlaps && used + raw.len + 256 < message.len {
+          if sent_diags > 0 {
+            add_text(message[..], &used, ",")
+          }
+          add_text(message[..], &used, raw)
+          sent_diags += 1
+        }
+      }
+    }
+    add_text(message[..], &used, "],\"triggerKind\":1}")
+  } else {
+    add_text(message[..], &used, "\"position\":")
+    lsp_position(message[..], &used, lsp_document_position(doc, position))
+  }
+  if kind == .Completion {
+    if argument.len != 0 {
+      add_text(message[..], &used, ",\"context\":{\"triggerKind\":2,\"triggerCharacter\":")
+      add_text(message[..], &used, lsp_json_string(escaped[..], argument))
+      add_text(message[..], &used, "}")
+    } else {
+      add_text(message[..], &used, ",\"context\":{\"triggerKind\":1}")
+    }
+  }
+  if kind == .References {
+    add_text(message[..], &used, ",\"context\":{\"includeDeclaration\":true}")
+  }
+  if kind == .Rename {
+    if argument.len == 0 {
+      app.lsp.pending = 0
+      notice(app, "Use :rename-symbol <new name>")
+      return
+    }
+    add_text(message[..], &used, ",\"newName\":")
+    add_text(message[..], &used, lsp_json_string(escaped[..], argument))
+  }
+  add_text(message[..], &used, "}}")
+  _ = lsp_send(app, index, message[..used])
+  // Keep locally filtered completions visible while their replacement arrives.
+  // Closing here also restarts the popup animation on every typing pause.
+  if kind != .Completion || !completion_visible(app) {
+    app.prompt_state.panel = .None
+  }
+  lsp_note(app, "Language request pending…")
+}
+fn lsp_diagnostics(app: *App, index: usize, params: *const json.Value) {
+  storage: [4096]u8
+  path := lsp.path(json_text(params, "uri"), storage[..])
+  count := app.documents.slots.len
+  if count > app.lsp.servers[index].documents.len {
+    count = app.lsp.servers[index].documents.len
+  }
+  for slot_index in 0..count {
+    slot := app.documents.slots[slot_index]
+    tracked := &app.lsp.servers[index].documents[slot_index]
+    if slot.document != nil && tracked.identity != 0 && tracked.identity == slot.identity && path.len > 0 && buffer.equal(files.name(&slot.file), path) && tracked.revision == slot.document.revision && buffer.equal(filetype_name(slot), app.lsp.servers[index].language[..app.lsp.servers[index].length]) {
+      version := lsp.number(json.object_get(params, "version"))
+      if version.valid && version.value != tracked.version { return }
+      diagnostics := &slot.diagnostics
+      old_count := diagnostics.count
+      old_items := diagnostics.items
+      old_arena := diagnostics.raw_arena
+      changed := diagnostics.revision != slot.document.revision
+      diagnostics.revision = slot.document.revision
+      diagnostics.line_count = slot.document.line_count
+      values := json.object_get(params, "diagnostics")
+      if !json.is_array(values) || values.first == nil {
+        diagnostics.count = 0
+        diagnostics.items = diagnostics.items[..0]
+        diagnostics.raw = diagnostics.raw[..0]
+        diagnostics.raw_arena = nil
+        if old_arena != nil {
+          arena_owner.release(old_arena)
+        }
+        if old_count != 0 && slot_visible(app, slot_index) {
+          render_request(app, RenderLsp)
+        }
+        return
+      }
+      incoming: usize = 0
+      probe := values.first
+      for probe != nil && incoming < 128 {
+        position := json.object_get(json.object_get(probe, "range"), "start")
+        line := lsp.number(json.object_get(position, "line"))
+        character := lsp.number(json.object_get(position, "character"))
+        text := json_text(probe, "message")
+        if line.valid && character.valid && text.len > 0 {
+          incoming += 1
+        }
+        probe = probe.next
+      }
+      if incoming == 0 {
+        diagnostics.count = 0
+        diagnostics.items = diagnostics.items[..0]
+        diagnostics.raw = diagnostics.raw[..0]
+        diagnostics.raw_arena = nil
+        if old_arena != nil {
+          arena_owner.release(old_arena)
+        }
+        if old_count != 0 && slot_visible(app, slot_index) {
+          render_request(app, RenderLsp)
+        }
+        return
+      }
+      new_arena := arena_owner.try_create(incoming * (#sizeof(Diagnostic) + #sizeof([]const u8)) + 131072)
+      if new_arena == nil {
+        diagnostics.count = 0
+        diagnostics.items = diagnostics.items[..0]
+        diagnostics.raw = diagnostics.raw[..0]
+        diagnostics.raw_arena = nil
+        if old_arena != nil {
+          arena_owner.release(old_arena)
+        }
+        return
+      }
+      host.small_pages(new_arena.data)
+      new_items := mem.push_array<Diagnostic>(new_arena, incoming)
+      new_raw := mem.push_array<[]const u8>(new_arena, incoming)
+      added_count: usize = 0
+      item := values.first
+      for item != nil && added_count < incoming {
+        position := json.object_get(json.object_get(item, "range"), "start")
+        line := lsp.number(json.object_get(position, "line"))
+        character := lsp.number(json.object_get(position, "character"))
+        text := json_text(item, "message")
+        severity := lsp.number(json.object_get(item, "severity"))
+        if line.valid && character.valid && text.len > 0 {
+          diagnostic := &new_items[added_count]
+          diagnostic.line = line.value
+          diagnostic.character = character.value
+          diagnostic.severity = severity.value
+          ending := json.object_get(json.object_get(item, "range"), "end")
+          end_line := lsp.number(json.object_get(ending, "line"))
+          end_character := lsp.number(json.object_get(ending, "character"))
+          diagnostic.end_line = line.value
+          diagnostic.end_character = character.value
+          if end_line.valid && end_character.valid {
+            diagnostic.end_line = end_line.value
+            diagnostic.end_character = end_character.value
+          }
+          length := utf8.truncate(text, 511).len
+          if added_count >= old_count || added_count >= old_items.len {
+            changed = true
+          } else {
+            previous := &old_items[added_count]
+            if previous.line != diagnostic.line || previous.character != diagnostic.character || previous.end_line != diagnostic.end_line || previous.end_character != diagnostic.end_character || previous.severity != diagnostic.severity || !buffer.equal(previous.text[..previous.length], text[..length]) {
+              changed = true
+            }
+          }
+          diagnostic.length = copy_text(diagnostic.text[..], text[..length])
+          raw_buf: [8192]u8
+          encoded_diag := lsp_json_encode(raw_buf[..], item)
+          if encoded_diag.len > 0 && mem.arena_room(new_arena) >= encoded_diag.len {
+            stored := mem.push_bytes(new_arena, encoded_diag.len)
+            _ = slice.copy(stored, encoded_diag)
+            new_raw[added_count] = stored[..encoded_diag.len]
+          }
+          added_count += 1
+        }
+        item = item.next
+      }
+      diagnostics.items = new_items[..added_count]
+      diagnostics.raw = new_raw[..added_count]
+      diagnostics.raw_arena = new_arena
+      diagnostics.count = added_count
+      if old_arena != nil {
+        arena_owner.release(old_arena)
+      }
+      if (changed || old_count != diagnostics.count) && slot_visible(app, slot_index) {
+        render_request(app, RenderLsp)
+      }
+      return
+    }
+  }
+}
+fn lsp_markup(out: []u8, used: *usize, value: *const json.Value) {
+  if json.is_string(value) {
+    add_text(out, used, value.text)
+  } else if json.is_object(value) {
+    add_text(out, used, json_text(value, "value"))
+  } else if json.is_array(value) {
+    item := value.first
+    for item != nil {
+      if json.is_string(item) {
+        add_text(out, used, item.text)
+      } else {
+        add_text(out, used, json_text(item, "value"))
+      }
+      add_text(out, used, "\n")
+      item = item.next
+    }
+  }
+}
+fn lsp_handle(app: *App, index: usize, source: []const u8, arena: *mem.Arena) bool {
+  root := json.parse(arena, source) catch {
+    lsp_note(app, "Malformed JSON from language server; stopped.")
+    lsp_stop(app, index)
+    return false
+  }
+  if !json.is_object(root) {
+    lsp_note(app, "Malformed JSON from language server; stopped.")
+    lsp_stop(app, index)
+    return false
+  }
+  method := json_text(root, "method")
+  id := lsp.number(json.object_get(root, "id"))
+  if method.len > 0 {
+    params := json.object_get(root, "params")
+    if buffer.equal(method, "textDocument/publishDiagnostics") {
+      lsp_diagnostics(app, index, params)
+    } else if buffer.equal(method, "window/logMessage") || buffer.equal(method, "window/showMessage") {
+      lsp_note(app, json_text(params, "message"))
+    }
+    if buffer.equal(method, "workspace/applyEdit") && !json.is_missing(json.object_get(root, "id")) && app.lsp.servers[index].ready && app.prompt_state.panel == .None {
+      reply: [512]u8
+      encoded_reply := lsp_json_encode(reply[..], json.object_get(root, "id"))
+      if encoded_reply.len > 0 {
+        app.lsp.results.server = index
+        lsp_prepare_edit_mode(app, json.object_get(params, "edit"), true, nil, index, encoded_reply)
+        render_request(app, RenderLsp)
+        // Either applied directly (which already sent the reply) or opened the preview modal.
+        if app.prompt_state.panel == .LspEdit || app.prompt_state.panel == .None { return false }
+      }
+    }
+    if !json.is_missing(json.object_get(root, "id")) {
+      reply_mark := mem.arena_mark(app.scratch)
+      defer mem.arena_rewind(app.scratch, reply_mark)
+      response := mem.push_bytes(app.scratch, 65536)
+      encoded := mem.push_bytes(app.scratch, 16384)
+      used := copy_text(response, "{\"jsonrpc\":\"2.0\",\"id\":")
+      encoded_id := lsp_json_encode(encoded, json.object_get(root, "id"))
+      if encoded_id.len == 0 { return false }
+      add_text(response[..], &used, encoded_id)
+      case method {
+        "workspace/configuration" => {
+          add_text(response[..], &used, ",\"result\":[")
+          count := json.count(json.object_get(params, "items"))
+          if count > 128 {
+            count = 128
+          }
+          for item_index in 0..count {
+            if item_index > 0 {
+              add_text(response[..], &used, ",")
+            }
+            add_text(response[..], &used, "null")
+          }
+          add_text(response[..], &used, "]}")
+        }
+        "window/workDoneProgress/create" => {
+          add_text(response[..], &used, ",\"result\":null}")
+        }
+        "workspace/applyEdit" => {
+          add_text(response[..], &used, ",\"result\":{\"applied\":false,\"failureReason\":\"Use an explicit previewed code action\"}}")
+        }
+        _ => {
+          add_text(response[..], &used, ",\"error\":{\"code\":-32601,\"message\":\"Client method not supported\"}}")
+        }
+      }
+      _ = lsp_send(app, index, response[..used])
+    }
+    return false
+  }
+  if !id.valid { return false }
+  server := &app.lsp.servers[index]
+  result := json.object_get(root, "result")
+  if id.value == 1 && !server.ready {
+    if !json.is_missing(json.object_get(root, "error")) || !json.is_object(result) {
+      lsp_failure(app, "Language server initialization failed.")
+      lsp_failure_record(app, server.language[..server.length], "initialization failed")
+      lsp_stop(app, index)
+      return false
+    }
+    caps := json.object_get(result, "capabilities")
+    encoding := json_text(caps, "positionEncoding")
+    if encoding.len > 0 && !buffer.equal(encoding, "utf-16") {
+      lsp_failure(app, "Server did not negotiate UTF-16 positions.")
+      lsp_failure_record(app, server.language[..server.length], "did not negotiate UTF-16 positions")
+      lsp_stop(app, index)
+      return false
+    }
+    synced := json.object_get(caps, "textDocumentSync")
+    change := lsp.number(synced)
+    if json.is_object(synced) {
+      change = lsp.number(json.object_get(synced, "change"))
+    }
+    save := json.object_get(synced, "save")
+    server.save = json.is_object(save) || (json.is_bool(save) && save.boolean)
+    include := json.object_get(save, "includeText")
+    server.save_text = json.is_bool(include) && include.boolean
+    if app.lsp.failed {
+      render_request(app, RenderLsp)
+    }
+    app.lsp.failed = false
+    server.sync = change.value
+    fmt_cap := json.object_get(caps, "documentFormattingProvider")
+    server.formatting_provider = json.is_object(fmt_cap) || (json.is_bool(fmt_cap) && fmt_cap.boolean)
+    inlay_cap := json.object_get(caps, "inlayHintProvider")
+    server.supports_inlay_hints = json.is_object(inlay_cap) || (json.is_bool(inlay_cap) && inlay_cap.boolean)
+    completion_capabilities(server, json.object_get(caps, "completionProvider"))
+    server.ready = true
+    server.deadline = 0
+    _ = lsp_send(app, index, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    lsp_note(app, "Language server ready.")
+    lsp_sync(app, index, true)
+    return false
+  }
+  if app.lsp.inlay_pending != 0 && id.value == app.lsp.inlay_pending && index == app.lsp.inlay_server {
+    app.lsp.inlay_pending = 0
+    if json.is_missing(json.object_get(root, "error")) {
+      inlay_hints_handle_response(app, result)
+      return true
+    }
+    return false
+  }
+  if id.value != app.lsp.pending || index != app.lsp.server { return false }
+  app.lsp.response_elapsed = platform.ticks() - app.lsp.request_started
+  app.lsp.response_received = true
+  app.lsp.pending = 0
+  if !json.is_missing(json.object_get(root, "error")) {
+    if app.lsp.kind == .Formatting && app.formatting.lsp_save {
+      format_lsp_save_finish(app)
+      return false
+    }
+    lsp_note(app, json_text(json.object_get(root, "error"), "message"))
+    if app.prompt_state.panel == .None && !app.lsp.automatic {
+      notice(app, app.lsp.log[..app.lsp.log_length])
+      render_request(app, RenderLsp)
+    }
+    return false
+  }
+  if app.lsp.kind == .ExecuteCommand {
+    lsp_note(app, "Language command completed.")
+    return false
+  }
+  slot := app.documents.slots[app.lsp.slot]
+  continued := completion_request_compatible(app) && completion_response_matches(app, result)
+  stale: []const u8 = ""
+  if slot.document == nil || slot.identity != app.lsp.identity {
+    stale = "buffer replaced or closed"
+  } else if app.documents.active != app.lsp.slot {
+    stale = "active buffer changed"
+  } else if slot.document.revision != app.lsp.revision && !continued {
+    stale = "document changed"
+  } else if (app.lsp.kind == .Completion || app.lsp.kind == .Hover || app.lsp.kind == .SignatureHelp) && app.view.insert != app.lsp.insert {
+    stale = "editing mode changed"
+  } else if (app.lsp.kind == .Completion || app.lsp.kind == .Hover || app.lsp.kind == .SignatureHelp) && language_cursor(slot.document, app.view.insert) != app.lsp.position && !continued {
+    stale = "cursor moved"
+  } else if app.prompt_state.panel != .None && !(app.lsp.kind == .Completion && completion_visible(app)) && !(app.lsp.kind == .WorkspaceSymbol && app.prompt_state.panel == .LspResults) {
+    stale = "another panel is open"
+  }
+  if stale.len > 0 {
+    if app.lsp.kind == .Formatting && app.formatting.lsp_save {
+      app.formatting.lsp_save = false
+      app.formatting.save = false
+      save_cancel(app)
+    }
+    stale_status: [256]u8
+    stale_length: usize = 0
+    if app.lsp.automatic && app.lsp.kind == .Completion {
+      // Never apply stale edits. Let the scheduler request the current position.
+      app.lsp.completion_identity = 0
+      app.lsp.completion_retry = true
+      add_text(stale_status[..], &stale_length, "Automatic completion discarded: ")
+    } else {
+      add_text(stale_status[..], &stale_length, "Language response discarded: ")
+    }
+    add_text(stale_status[..], &stale_length, stale)
+    add_text(stale_status[..], &stale_length, ".")
+    lsp_note(app, stale_status[..stale_length])
+    return false
+  }
+  // An automatic answer with nothing for the typed word keeps a list that
+  // still matches it (buffer words shown while the server worked, or an
+  // earlier answer refiltered while typing). Closing it, then reopening on
+  // the next keystroke's answer, blinked the popup on every key.
+  if app.lsp.kind == .Completion && app.lsp.automatic && completion_visible(app) && completion_session(app) && app.lsp.results.count > 0 && !completion_response_matches(app, result) {
+    lsp_note(app, "Automatic completion: no new matches; the open list stays.")
+    return false
+  }
+  render_request(app, RenderLsp)
+  if app.lsp.kind == .SignatureHelp {
+    lsp_signature(app, result)
+    return false
+  }
+  if app.lsp.kind == .Hover {
+    text: [8192]u8
+    length: usize = 0
+    lsp_markup(text[..], &length, json.object_get(result, "contents"))
+    if length == 0 {
+      hover_notice(app, "No hover information.")
+    } else {
+      hover_markdown(app, text[..length], json.object_get(result, "contents"))
+    }
+    return false
+  }
+  lsp_results_release(app)
+  state := &app.lsp.results
+  state.arena = arena
+  state.owned = true
+  state.kind = app.lsp.kind
+  state.server = index
+  state.slot = app.lsp.slot
+  state.identity = app.lsp.identity
+  state.revision = app.lsp.revision
+  state.position = app.lsp.position
+  state.insert = app.lsp.insert
+  case state.kind {
+    .Formatting => {
+      lsp_prepare_format(app, result)
+      return true
+    }
+    .Rename => {
+      lsp_prepare_edit(app, result)
+      return true
+    }
+    .CodeActionResolve => {
+      state.kind = .CodeAction
+      state.resolved = true
+      if json.is_object(result) {
+        state.items[0] = result
+        state.count = 1
+        app.prompt_state.selected = 0
+        lsp_accept(app)
+        return true
+      }
+    }
+    _ => {}
+  }
+  if state.kind == .DocumentSymbol || state.kind == .WorkspaceSymbol {
+    lsp_symbols_collect(state, result, 0)
+    lsp_symbols_filter(app)
+    app.prompt_state.panel = .LspResults
+    if app.lsp.symbol_requery && state.kind == .WorkspaceSymbol {
+      app.lsp.symbol_requery = false
+      lsp_request(app, .WorkspaceSymbol, app.lsp.symbol_query[..app.lsp.symbol_query_length])
+    }
+    return true
+  }
+  items := result
+  if state.kind == .Completion && json.is_object(result) {
+    items = json.object_get(result, "items")
+  }
+  if state.kind == .Completion {
+    if json.is_array(items) {
+      state.source = items.first
+      state.origin = state.position
+      if continued {
+        state.position = slot.document.cursor
+        state.revision = slot.document.revision
+      }
+      state.prefix_start = completion_prefix_start(slot.document, state.position)
+      state.active = true
+      incomplete := json.object_get(result, "isIncomplete")
+      state.incomplete = json.is_bool(incomplete) && incomplete.boolean
+      completion_collect(state, slot.document)
+    }
+  } else if json.is_array(items) {
+    item := items.first
+    for item != nil && state.count < 128 {
+      state.items[state.count] = item
+      state.count += 1
+      item = item.next
+    }
+    lsp_decode_items(state)
+  } else if json.is_object(items) {
+    state.items[0] = items
+    state.count = 1
+    lsp_decode_items(state)
+  }
+  if state.count == 0 {
+    if app.prompt_state.panel == .LspResults {
+      app.prompt_state.panel = .None
+    }
+    if !app.lsp.automatic {
+      notice(app, "No language results.")
+    }
+  } else {
+    app.prompt_state.selected = 0
+    app.prompt_state.panel = .LspResults
+  }
+  if state.kind == .Completion {
+    status: [256]u8
+    status_length: usize = 0
+    if app.lsp.automatic {
+      add_text(status[..], &status_length, "Automatic completion: ")
+    } else {
+      add_text(status[..], &status_length, "Manual completion: ")
+    }
+    add_number(status[..], &status_length, state.count)
+    if state.count == 0 {
+      add_text(status[..], &status_length, " results returned.")
+    } else {
+      add_text(status[..], &status_length, " results; popup opened.")
+    }
+    lsp_note(app, status[..status_length])
+  }
+  return true
+}
+fn lsp_tick(app: *App) bool {
+  changed: bool = false
+  index: usize = 0
+  for index < 8 {
+    server := &app.lsp.servers[index]
+    if server.process != nil {
+      if server.deadline > 0 && platform.ticks() >= server.deadline {
+        lsp_failure(app, "Language server initialization timed out.")
+        lsp_failure_record(app, server.language[..server.length], "initialization timed out")
+        changed = true
+        lsp_stop(app, index)
+        index += 1
+        continue
+      }
+      if !lsp_encode_tick(app, index) {
+        changed = true
+        index += 1
+        continue
+      }
+      lsp_sync(app, index, false)
+      count: usize = 0
+      for count < 16 && server.process != nil {
+        length := rpc_size(server.process)
+        if length == 0 { break }
+        if length < 0 {
+          app.lsp.log_length = rpc_log(server.process, &app.lsp.log[0], 8192)
+          if app.lsp.log_length == 0 {
+            lsp_note(app, "Language server exited or sent an invalid frame. Use :lsp-restart.")
+          }
+          lsp_server_failure(app, index, lsp_failure_summary(app.lsp.log[..app.lsp.log_length]))
+          changed = true
+          lsp_stop(app, index)
+          break
+        }
+        size := #cast(usize, length)
+        work := &app.operations.lsp_receive
+        if !work_acquire(app, work, size * 16 + 65536, "lsp_receive") {
+          lsp_stop(app, index)
+          break
+        }
+        bytes := mem.push_bytes(work.arena, size + 1)
+        taken := rpc_take(server.process, &bytes[0], size + 1)
+        retained: bool = false
+        if taken > 0 {
+          retained = lsp_handle(app, index, bytes[..size], work.arena)
+        }
+        lsp_receive_finish(app, work, retained)
+        count += 1
+      }
+    }
+    index += 1
+  }
+  if app.lsp.pending != 0 && platform.ticks() >= app.lsp.deadline {
+    app.lsp.pending = 0
+    if app.lsp.kind == .Formatting && app.formatting.lsp_save {
+      format_lsp_save_finish(app)
+    } else {
+      lsp_note(app, "Language request timed out. Editing remains available.")
+    }
+  }
+  return changed || (app.render_pending & RenderLsp) != 0
+}

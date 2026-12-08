@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory(prefix="dna-launch-") as temporary:
     cases = [
         ([str(project / "example.dyn")], "file", project / "example.dyn"),
         (["project with spaces/example.dyn", "--gui"], "file", project / "example.dyn"),
-        (["--gui", "project with spaces/new.dyn"], "error", project / "new.dyn"),
+        (["--gui", "project with spaces/new.dyn"], "file", project / "new.dyn"),
+        (["--gui", "project with spaces/missing-dir/new.dyn"], "error", project / "missing-dir/new.dyn"),
         (["--", "--gui"], "file", root / "--gui"),
         (["--", "--version"], "file", root / "--version"),
         (["--", "version"], "file", root / "version"),

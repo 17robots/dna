@@ -22,6 +22,11 @@ pub struct Gpu {
   texture: u32,
   mask, premultiplied: bool,
   clip: ui.Rect,
+  state_ready: bool,
+  bound_texture: u32,
+  bound_mode: i32,
+  bound_width, bound_height: i32,
+  bound_clip: ui.Rect,
   slots: [2048]GlyphSlot,
   slot_index: [4096]u16,
   slot_count: usize,
@@ -65,6 +70,13 @@ pub fn gpu_open(gpu: *Gpu) bool {
   gpu_unpack(gpu)
   gpu_texture_setup(gpu, gpu.atlas)
   api.tex_image_2d(gl.Texture2d, 0, #cast(i32, gl.R8), 1024, 1024, 0, gl.Red, gl.UnsignedByte, nil)
+  // Seed texel (0, 0) with 255 so solid rects and triangles share the glyph
+  // atlas batch without switching textures or shaders.
+  white_texel: u8 = 255
+  api.tex_sub_image_2d(gl.Texture2d, 0, 0, 0, 1, 1, gl.Red, gl.UnsignedByte, #cast(rawptr, &white_texel))
+  gpu.atlas_x = 2
+  gpu.atlas_y = 0
+  gpu.atlas_row = 2
   gpu_texture_setup(gpu, gpu.scratch)
   if gpu.vao == 0 || gpu.buffer == 0 || gpu.atlas == 0 || gpu.scratch == 0 || gpu.max_texture < 1024 || !healthy(api) {
     gpu_close(gpu)
@@ -104,15 +116,6 @@ pub fn gpu_flush(gpu: *Gpu) bool {
   if gpu.failed { return false }
   if gpu.count == 0 { return true }
   api := &gpu.api
-  api.viewport(0, 0, gpu.width, gpu.height)
-  api.use_program(gpu.program)
-  api.bind_vertex_array(gpu.vao)
-  api.bind_buffer(gl.ArrayBuffer, gpu.buffer)
-  api.active_texture(gl.Texture0)
-  api.bind_sampler(0, 0)
-  api.bind_texture(gl.Texture2d, gpu.texture)
-  api.uniform_2f(gpu.viewport, #cast(f32, gpu.width), #cast(f32, gpu.height))
-  api.uniform_1i(gpu.sampler, 0)
   mode: i32 = 0
   if gpu.texture != 0 {
     mode = 2
@@ -123,37 +126,77 @@ pub fn gpu_flush(gpu: *Gpu) bool {
   if gpu.premultiplied {
     mode = 3
   }
-  api.uniform_1i(gpu.mode, mode)
-  api.color_mask(1, 1, 1, 1)
-  api.polygon_mode(gl.FrontAndBack, gl.Fill)
-  api.disable(gl.ColorLogicOp)
-  api.disable(gl.RasterizerDiscard)
-  api.disable(gl.DepthTest)
-  api.disable(gl.CullFace)
-  api.disable(gl.StencilTest)
-  api.disable(gl.FramebufferSrgb)
-  api.disable(gl.Dither)
-  api.enable(gl.ScissorTest)
-  api.scissor(gpu.clip.x, gpu.height - gpu.clip.y - gpu.clip.height, gpu.clip.width, gpu.clip.height)
-  api.enable(gl.Blend)
-  api.blend_equation_separate(gl.FuncAdd, gl.FuncAdd)
-  api.blend_func_separate(gl.One, gl.OneMinusSrcAlpha, gl.One, gl.OneMinusSrcAlpha)
+  if !gpu.state_ready {
+    api.viewport(0, 0, gpu.width, gpu.height)
+    api.use_program(gpu.program)
+    api.bind_vertex_array(gpu.vao)
+    api.bind_buffer(gl.ArrayBuffer, gpu.buffer)
+    api.active_texture(gl.Texture0)
+    api.bind_sampler(0, 0)
+    api.bind_texture(gl.Texture2d, gpu.texture)
+    api.uniform_2f(gpu.viewport, #cast(f32, gpu.width), #cast(f32, gpu.height))
+    api.uniform_1i(gpu.sampler, 0)
+    api.uniform_1i(gpu.mode, mode)
+    api.color_mask(1, 1, 1, 1)
+    api.polygon_mode(gl.FrontAndBack, gl.Fill)
+    api.disable(gl.ColorLogicOp)
+    api.disable(gl.RasterizerDiscard)
+    api.disable(gl.DepthTest)
+    api.disable(gl.CullFace)
+    api.disable(gl.StencilTest)
+    api.disable(gl.FramebufferSrgb)
+    api.disable(gl.Dither)
+    api.enable(gl.ScissorTest)
+    api.scissor(gpu.clip.x, gpu.height - gpu.clip.y - gpu.clip.height, gpu.clip.width, gpu.clip.height)
+    api.enable(gl.Blend)
+    api.blend_equation_separate(gl.FuncAdd, gl.FuncAdd)
+    api.blend_func_separate(gl.One, gl.OneMinusSrcAlpha, gl.One, gl.OneMinusSrcAlpha)
+    gpu.state_ready = true
+    gpu.bound_texture = gpu.texture
+    gpu.bound_mode = mode
+    gpu.bound_width = gpu.width
+    gpu.bound_height = gpu.height
+    gpu.bound_clip = gpu.clip
+  } else {
+    if gpu.bound_width != gpu.width || gpu.bound_height != gpu.height {
+      api.viewport(0, 0, gpu.width, gpu.height)
+      api.uniform_2f(gpu.viewport, #cast(f32, gpu.width), #cast(f32, gpu.height))
+      gpu.bound_width = gpu.width
+      gpu.bound_height = gpu.height
+      gpu.bound_clip.width = -1
+    }
+    if gpu.bound_texture != gpu.texture {
+      api.bind_texture(gl.Texture2d, gpu.texture)
+      gpu.bound_texture = gpu.texture
+    }
+    if gpu.bound_mode != mode {
+      api.uniform_1i(gpu.mode, mode)
+      gpu.bound_mode = mode
+    }
+    if gpu.bound_clip.x != gpu.clip.x || gpu.bound_clip.y != gpu.clip.y || gpu.bound_clip.width != gpu.clip.width || gpu.bound_clip.height != gpu.clip.height {
+      api.scissor(gpu.clip.x, gpu.height - gpu.clip.y - gpu.clip.height, gpu.clip.width, gpu.clip.height)
+      gpu.bound_clip = gpu.clip
+    }
+  }
+  // Orphan the streaming VBO so the driver does not stall waiting on in-flight draws.
+  api.buffer_data(gl.ArrayBuffer, #cast(isize, 6144 * #sizeof(GpuVertex)), nil, gl.DynamicDraw)
   gpu.sub_data(gl.ArrayBuffer, 0, #cast(isize, gpu.count * #sizeof(GpuVertex)), #cast(rawptr, &gpu.vertices[0]))
   api.draw_arrays(gl.Triangles, 0, #cast(i32, gpu.count))
   gpu.count = 0
-  gpu.failed = !healthy(api)
-  return !gpu.failed
+  return true
 }
 pub fn gpu_clear(gpu: *Gpu, width, height: i32, color: ui.Color) bool {
   if !gpu_flush(gpu) || width <= 0 || height <= 0 { return false }
   gpu.width = width
   gpu.height = height
+  gpu.state_ready = false
   gpu.api.color_mask(1, 1, 1, 1)
   gpu.api.disable(gl.ScissorTest)
   alpha := #cast(f32, color.a) / 255.0
   gpu.api.clear_color(#cast(f32, color.r) / 255.0 * alpha, #cast(f32, color.g) / 255.0 * alpha, #cast(f32, color.b) / 255.0 * alpha, alpha)
   gpu.api.clear(gl.ColorBufferBit)
-  return healthy(&gpu.api)
+  gpu.failed = !healthy(&gpu.api)
+  return !gpu.failed
 }
 fn gpu_batch(gpu: *Gpu, texture: u32, mask, premultiplied: bool, clip: ui.Rect, needed: usize) bool {
   if gpu.failed { return false }
@@ -168,26 +211,54 @@ fn gpu_batch(gpu: *Gpu, texture: u32, mask, premultiplied: bool, clip: ui.Rect, 
 }
 pub fn gpu_triangle(gpu: *Gpu, a, b, c: GpuVertex, clip: ui.Rect) bool {
   if clip.width <= 0 || clip.height <= 0 { return true }
-  if !gpu_batch(gpu, 0, false, false, clip, 3) { return false }
-  gpu.vertices[gpu.count] = a
-  gpu.vertices[gpu.count + 1] = b
-  gpu.vertices[gpu.count + 2] = c
+  white_uv: f32 = 0.5 / 1024.0
+  if !gpu_batch(gpu, gpu.atlas, true, false, clip, 3) { return false }
+  va := a
+  vb := b
+  vc := c
+  va.u = white_uv
+  va.v = white_uv
+  vb.u = white_uv
+  vb.v = white_uv
+  vc.u = white_uv
+  vc.v = white_uv
+  gpu.vertices[gpu.count] = va
+  gpu.vertices[gpu.count + 1] = vb
+  gpu.vertices[gpu.count + 2] = vc
   gpu.count += 3
   return true
 }
 pub fn gpu_quad(gpu: *Gpu, bounds: ui.Rect, clip: ui.Rect, color: ui.Color, texture: u32, mask, premultiplied: bool, u, v, right, bottom: f32) bool {
   if bounds.width <= 0 || bounds.height <= 0 || clip.width <= 0 || clip.height <= 0 { return true }
-  if !gpu_batch(gpu, texture, mask, premultiplied, clip, 6) { return false }
-  a := GpuVertex{ x: #cast(f32, bounds.x), y: #cast(f32, bounds.y), u: u, v: v, r: #cast(f32, color.r) / 255.0, g: #cast(f32, color.g) / 255.0, b: #cast(f32, color.b) / 255.0, a: #cast(f32, color.a) / 255.0 }
+  batch_texture := texture
+  batch_mask := mask
+  batch_premultiplied := premultiplied
+  u0 := u
+  v0 := v
+  u1 := right
+  v1 := bottom
+  if batch_texture == 0 && !batch_mask && !batch_premultiplied {
+    // Route solid fills through the 1x1 white texel in the glyph atlas so
+    // backgrounds, cursors and text stay in one batch.
+    white_uv: f32 = 0.5 / 1024.0
+    batch_texture = gpu.atlas
+    batch_mask = true
+    u0 = white_uv
+    v0 = white_uv
+    u1 = white_uv
+    v1 = white_uv
+  }
+  if !gpu_batch(gpu, batch_texture, batch_mask, batch_premultiplied, clip, 6) { return false }
+  a := GpuVertex{ x: #cast(f32, bounds.x), y: #cast(f32, bounds.y), u: u0, v: v0, r: #cast(f32, color.r) / 255.0, g: #cast(f32, color.g) / 255.0, b: #cast(f32, color.b) / 255.0, a: #cast(f32, color.a) / 255.0 }
   b := a
   b.x += #cast(f32, bounds.width)
-  b.u = right
+  b.u = u1
   c := b
   c.y += #cast(f32, bounds.height)
-  c.v = bottom
+  c.v = v1
   d := a
   d.y = c.y
-  d.v = bottom
+  d.v = v1
   gpu.vertices[gpu.count] = a
   gpu.vertices[gpu.count + 1] = b
   gpu.vertices[gpu.count + 2] = c
@@ -209,6 +280,7 @@ pub fn gpu_upload(gpu: *Gpu, texture: *u32, pixels: *const u8, width, height: i3
   } else {
     gpu.api.bind_texture(gl.Texture2d, texture.*)
   }
+  gpu.bound_texture = texture.*
   if create {
     gpu.api.tex_image_2d(gl.Texture2d, 0, #cast(i32, gl.Rgba8), width, height, 0, gl.Rgba, gl.UnsignedByte, #cast(rawptr, pixels))
   } else {
@@ -239,9 +311,10 @@ fn gpu_atlas_find(gpu: *const Gpu, key: u64, width, height: i32, out_slot: *Glyp
 fn gpu_atlas_reset(gpu: *Gpu) {
   gpu.slot_count = 0
   #init(&gpu.slot_index)
-  gpu.atlas_x = 0
+  // Preserve the 1x1 white texel at (0, 0) used by solid rects/triangles.
+  gpu.atlas_x = 2
   gpu.atlas_y = 0
-  gpu.atlas_row = 0
+  gpu.atlas_row = 2
 }
 pub fn gpu_glyph(gpu: *Gpu, key: u64, pixels: *const u8, width, height: i32, bounds, clip: ui.Rect, color: ui.Color, sx, sy: f32) bool {
   visible := ui.intersect(bounds, clip)
@@ -253,7 +326,7 @@ pub fn gpu_glyph(gpu: *Gpu, key: u64, pixels: *const u8, width, height: i32, bou
   divisor_x: f32 = 1024.0
   divisor_y: f32 = 1024.0
   if !found {
-    if width > 1024 || height > 1024 || key == 0 {
+    if width > 1024 || height > 1024 || (width > 1022 && height > 1022) || key == 0 {
       // Scratch storage is overwritten, so queued users must finish first.
       if !gpu_flush(gpu) { return false }
       gpu_unpack(gpu)
@@ -261,6 +334,7 @@ pub fn gpu_glyph(gpu: *Gpu, key: u64, pixels: *const u8, width, height: i32, bou
       divisor_x = #cast(f32, width)
       divisor_y = #cast(f32, height)
       gpu.api.bind_texture(gl.Texture2d, texture)
+      gpu.bound_texture = texture
       gpu.api.tex_image_2d(gl.Texture2d, 0, #cast(i32, gl.R8), width, height, 0, gl.Red, gl.UnsignedByte, #cast(rawptr, pixels))
     } else {
       if gpu.atlas_x + width > 1024 {
@@ -272,6 +346,11 @@ pub fn gpu_glyph(gpu: *Gpu, key: u64, pixels: *const u8, width, height: i32, bou
         // Flush before overwriting texels still referenced by pending vertices.
         if !gpu_flush(gpu) { return false }
         gpu_atlas_reset(gpu)
+        if gpu.atlas_x + width > 1024 {
+          gpu.atlas_y += gpu.atlas_row
+          gpu.atlas_x = 0
+          gpu.atlas_row = 0
+        }
         probe = gpu_atlas_hash(key)
       }
       slot = GlyphSlot{ key: key, x: gpu.atlas_x, y: gpu.atlas_y, width: width, height: height }
@@ -279,6 +358,7 @@ pub fn gpu_glyph(gpu: *Gpu, key: u64, pixels: *const u8, width, height: i32, bou
       // A new atlas region cannot overlap a queued glyph. Uploading it does
       // not require flushing otherwise compatible vertices.
       gpu.api.bind_texture(gl.Texture2d, texture)
+      gpu.bound_texture = texture
       gpu.api.tex_sub_image_2d(gl.Texture2d, 0, slot.x, slot.y, width, height, gl.Red, gl.UnsignedByte, #cast(rawptr, pixels))
       gpu.slots[gpu.slot_count] = slot
       gpu.slot_count += 1
@@ -287,10 +367,6 @@ pub fn gpu_glyph(gpu: *Gpu, key: u64, pixels: *const u8, width, height: i32, bou
       if height > gpu.atlas_row {
         gpu.atlas_row = height
       }
-    }
-    if !healthy(&gpu.api) {
-      gpu.failed = true
-      return false
     }
   }
   // One-to-one masks need the same center sampling as popup copies: atlas
@@ -326,6 +402,7 @@ pub fn gpu_bind(gpu: *Gpu, framebuffer: u32, width, height: i32)bool {
   gpu.framebuffer = framebuffer
   gpu.width = width
   gpu.height = height
+  gpu.state_ready = false
   return true
 }
 pub fn gpu_target_create(gpu: *Gpu, texture, framebuffer: *u32, pixels: *const u8, width, height: i32)bool {
@@ -338,6 +415,9 @@ pub fn gpu_target_create(gpu: *Gpu, texture, framebuffer: *u32, pixels: *const u
   valid := healthy(&gpu.api)
   if framebuffer.* == 0 || !complete || !valid {
     gpu.delete_framebuffers(1, framebuffer)
+    if gpu.bound_texture == texture.* {
+      gpu.bound_texture = 0
+    }
     gpu.api.delete_textures(1, texture)
     framebuffer.* = 0
     texture.* = 0

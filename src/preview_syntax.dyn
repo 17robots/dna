@@ -20,11 +20,40 @@ struct PreviewSyntaxState {
   hover_count: usize,
   hover_language: [64]u8,
   hover_language_length: usize,
+  hover_diff: bool,
 }
 
-// Colored spans are drawn over the base text, like document highlighting.
-struct PreviewSpan { text: rawptr, dx, dy: f32, style: u8 }
-struct PreviewSpans { spans: [256]PreviewSpan, count: usize, hash: u64, line: f32, colored: bool }
+struct PreviewInk {
+  colors: []const u8,
+  palette: [11]u32,
+}
+fn preview_ink_at(data: rawptr, offset: usize) u32 {
+  state := #cast(*PreviewInk, data)
+  if offset >= state.colors.len { return state.palette[0] }
+  style := state.colors[offset]
+  if style > 10 {
+    style = 0
+  }
+  return state.palette[style]
+}
+fn preview_draw_colored(text: rawptr, x, y: f32, base: Rgb, colors: []const u8) bool {
+  if colors.len == 0 { return tint(text, base) && ttf.draw(text, x, y) }
+  state := PreviewInk{ colors: colors }
+  state.palette[0] = rgb_value(base)
+  is_tui := platform.tui_active()
+  for style in 1..7 {
+    encoded := rgb_value(syntax_color(#cast(u8, style)))
+    if is_tui && syntax_italic(#cast(u8, style)) {
+      encoded |= 0x01000000
+    }
+    state.palette[style] = encoded
+  }
+  state.palette[7] = rgb_value(theme().syntax_string)
+  state.palette[8] = rgb_value(theme().diagnostic_error)
+  state.palette[9] = rgb_value(theme().syntax_function)
+  state.palette[10] = rgb_value(theme().muted)
+  return ttf.draw_colored(text, x, y, preview_ink_at, #cast(rawptr, &state))
+}
 
 fn preview_hash(key: []const u8, bytes: []const u8) u64 {
   hash: u64 = 5381
@@ -155,67 +184,8 @@ fn preview_syntax_waiting(app: *const App) bool {
   return app.previews.picker.pending || app.previews.explorer.pending || app.previews.hover.pending
 }
 
-// base already holds bytes; colors is empty until highlighting is ready.
-fn preview_spans_update(typography: *Typography, spans: *PreviewSpans, base: rawptr, bytes: []const u8, colors: []const u8) {
-  hash := preview_hash("", bytes)
-  colored := colors.len == bytes.len && bytes.len > 0
-  if spans.hash == hash && spans.colored == colored && spans.line == typography.line { return }
-  spans.hash = hash
-  spans.colored = colored
-  spans.line = typography.line
-  spans.count = 0
-  if !colored { return }
-  at: usize = 0
-  for at < bytes.len && spans.count < 256 {
-    if bytes[at] == 9 || bytes[at] == 10 || bytes[at] == 13 {
-      at += 1
-      continue
-    }
-    style := colors[at]
-    end := at + 1
-    for end < bytes.len && colors[end] == style && bytes[end] != 9 && bytes[end] != 10 && bytes[end] != 13 {
-      end += 1
-    }
-    if style != 0 {
-      span := &spans.spans[spans.count]
-      if span.text == nil {
-        blank: [1]u8 = [0]
-        span.text = ttf.create(typography.engine, typography.font, &blank[0], 0)
-        if span.text == nil { return }
-      }
-      first := ttf.Substring{}
-      origin := ttf.Substring{}
-      if ttf.set(span.text, &bytes[at], end - at) && ttf.substring(base, #cast(i32, at), &first) && ttf.substring(span.text, 0, &origin) {
-        span.dx = #cast(f32, (first.x - origin.x))
-        span.dy = #cast(f32, (first.y - origin.y))
-        span.style = style
-        spans.count += 1
-      }
-    }
-    at = end
-  }
-}
-fn preview_spans_draw(spans: *PreviewSpans, x: f32, y: f32) {
-  for index in 0..spans.count {
-    span := &spans.spans[index]
-    if !tint(span.text, syntax_color(span.style)) || !ttf.draw(span.text, x + span.dx, y + span.dy) {
-      #panic("preview span draw")
-    }
-  }
-}
-fn preview_spans_release(spans: *PreviewSpans) {
-  for index in 0..256 {
-    if spans.spans[index].text != nil {
-      ttf.destroy(spans.spans[index].text)
-    }
-  }
-  spans.* = PreviewSpans{}
-}
-// Font changes and shutdown drop every preview text object; they are rebuilt lazily.
+// Font changes and shutdown drop the cached explorer preview text object.
 fn preview_text_release(typography: *Typography) {
-  preview_spans_release(&typography.picker_spans)
-  preview_spans_release(&typography.explorer_spans)
-  preview_spans_release(&typography.hover_spans)
   if typography.explorer_preview != nil {
     ttf.destroy(typography.explorer_preview)
     typography.explorer_preview = nil
@@ -325,6 +295,37 @@ fn hover_markdown(app: *App, text: []const u8, contents: *const json.Value) {
 fn hover_colors_draw(app: *App, typography: *Typography, x: f32, y: f32) {
   state := &app.previews
   text := app.prompt_state.message[..app.prompt_state.message_length]
+  if state.hover_diff && text.len > 0 && text.len <= 8192 {
+    diff_colors: [8192]u8
+    at: usize = 0
+    for at < text.len {
+      end := at
+      for end < text.len && text[end] != 10 {
+        end += 1
+      }
+      line := text[at..end]
+      style: u8 = 10
+      if line.len >= 2 && line[0] == '+' && line[1] == ' ' {
+        style = 7
+      } else if line.len >= 2 && line[0] == '-' && line[1] == ' ' {
+        style = 8
+      } else if (line.len >= 2 && line[0] == '@' && line[1] == '@') || (line.len >= 5 && buffer.equal(line[..5], "Hunk ")) || (line.len >= 6 && buffer.equal(line[..6], "Diff: ")) {
+        style = 9
+      }
+      finish := end
+      if finish < text.len {
+        finish += 1
+      }
+      for pos in at..finish {
+        diff_colors[pos] = style
+      }
+      at = finish
+    }
+    if !preview_draw_colored(typography.palette, x, y, theme().text, diff_colors[..text.len]) {
+      #panic("hover diff draw")
+    }
+    return
+  }
   colors: []const u8 = text[..0]
   if state.hover_count > 0 && text.len > 0 && text.len <= 8192 {
     name: []const u8 = state.hover_language[..state.hover_language_length]
@@ -351,6 +352,7 @@ fn hover_colors_draw(app: *App, typography: *Typography, x: f32, y: f32) {
       colors = preview_request(app, &state.hover, key[..key_length], name, true, masked[..text.len])
     }
   }
-  preview_spans_update(typography, &typography.hover_spans, typography.palette, text, colors)
-  preview_spans_draw(&typography.hover_spans, x, y)
+  if !preview_draw_colored(typography.palette, x, y, theme().text, colors) {
+    #panic("hover text draw")
+  }
 }

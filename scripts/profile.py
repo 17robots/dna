@@ -21,9 +21,9 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 # Every module, its source files under src/, and stubs for files that other
 # code calls into. Modules without files are part of the shared core today.
 SLOTS = {
-    'keymaps': {'helix': [], 'vim': ['vim.dyn']},
+    'keymaps': {'helix': [], 'vim': ['vim.dyn', 'vim_motions.dyn', 'vim_operators.dyn']},
     'frontends': {'gui': ['platform/gui.dyn', 'text/native.dyn'], 'tui': []},
-    'explorers': {'buffer': [], 'tree': ['tree_explorer.dyn']},
+    'explorers': {'buffer': [], 'tree': ['tree_explorer.dyn', 'tree_view.dyn']},
     'pickers': {'full': [], 'compact': ['picker_compact.dyn'], 'dropdown': ['picker_dropdown.dyn']},
 }
 REQUIRED = {'keymaps': 'helix', 'frontends': None, 'explorers': 'buffer', 'pickers': 'full'}

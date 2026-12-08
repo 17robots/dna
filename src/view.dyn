@@ -98,45 +98,7 @@ fn draw(renderer: rawptr, window: rawptr, app: *App, typography: *Typography) {
     status_height = typography.line
   }
 
-  if (search_prompt(app.prompt_state.panel) && app.search_state.explorer) || (app.prompt_state.panel == .Match && app.match_state.explorer) {
-    draw_explorer(renderer, app, typography, width, height)
-  }
-  if popup_shown(app) {
-    popup_begin(renderer, app)
-  }
-  if app.prompt_state.panel == .Terminal {
-    draw_terminal(renderer, app, typography, width, height, true, true)
-  } else if app.prompt_state.panel == .Directory {
-    draw_explorer(renderer, app, typography, width, height)
-  } else if key_menu_is(app.prompt_state.panel) || vim_menu_active(app) {
-    // Menus opened from the explorer overlay it instead of hiding it.
-    if (app.prompt_state.panel == .Goto && app.input_state.goto_explorer) || (app.prompt_state.panel == .Leader && app.input_state.leader_explorer) {
-      draw_explorer(renderer, app, typography, width, height)
-    }
-    draw_key_menu(renderer, app, typography, width, height, status_height)
-  } else if app.prompt_state.panel == .Hover {
-    draw_hover(renderer, app, typography, width, height)
-  } else if completion_visible(app) {
-    draw_completion(renderer, app, typography, width, height)
-  } else if app.prompt_state.panel == .Commands {
-    if app.explorer.commands {
-      draw_explorer(renderer, app, typography, width, height)
-    }
-    draw_command_palette(renderer, app, typography, width, height)
-  } else if app.prompt_state.panel == .ReplacePreview {
-    draw_replace_preview(renderer, app, typography, width, height, status_height)
-  } else if app.prompt_state.panel == .ProjectSearch {
-    draw_project_search(renderer, app, typography, width, height, status_height)
-  } else if app.prompt_state.panel == .Open || app.prompt_state.panel == .Buffers {
-    draw_picker(renderer, app, typography, width, height, status_height)
-  } else if app.prompt_state.panel == .Tree {
-    if !tree_docked(app) {
-      draw_tree(renderer, app, typography, width, height)
-    }
-  } else if app.prompt_state.panel != .None {
-    draw_dialog(renderer, app, typography, width, height, status_height)
-  }
-  popup_present(renderer, app)
+  overlay_draw(renderer, app, typography, width, height, status_height)
   composition_draw(renderer, window, app, typography, width, height)
   update_window_title(window, app, doc)
   if app.render_trace.enabled {
@@ -159,6 +121,24 @@ fn draw(renderer: rawptr, window: rawptr, app: *App, typography: *Typography) {
   app.view.animation.surfaces_ready = true
 }
 
+// Dynamic gutter width based on line count: 1 leading space + digits (min 2) +
+// 2 trailing cells for git gutter sign and spacing.
+fn gutter_width(app: *const App, doc: *const buffer.Document, cell: f32) f32 {
+  if !app.view.line_numbers { return 0.0 }
+  lines: usize = 1
+  if doc != nil && doc.line_count > 1 {
+    lines = doc.line_count
+  }
+  digits: usize = 1
+  for lines >= 10 {
+    lines /= 10
+    digits += 1
+  }
+  if digits < 2 {
+    digits = 2
+  }
+  return cell * #cast(f32, digits + 3)
+}
 fn draw_document(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32, focused: bool) {
   if app.documents.slots[app.documents.active].terminal.handle != nil {
     draw_terminal(renderer, app, typography, width, height, false, focused)
@@ -167,10 +147,7 @@ fn draw_document(renderer: rawptr, app: *App, typography: *Typography, width: i3
 
   margin := app.config.document_padding * typography.scale
   doc := app.documents.current
-  gutter: f32 = 0.0
-  if app.view.line_numbers {
-    gutter = typography.cell * 7.0
-  }
+  gutter := gutter_width(app, doc, typography.cell)
   origin := margin + gutter
   status_height: f32 = 0.0
   if app.view.status_line {
@@ -206,7 +183,13 @@ fn draw_document(renderer: rawptr, app: *App, typography: *Typography, width: i3
   if !app.view.insert {
     head = buffer.head(doc)
   }
-  caret_y := #cast(f32, (line_at(doc, head) - 1)) * typography.line
+  slot := app.documents.slots[app.documents.active]
+  fold_sync(slot, doc)
+  cur_doc_row := buffer.row_at(doc, head)
+  if fold_unfold_row(slot, cur_doc_row) {
+    app.view.revision += 1
+  }
+  caret_y := #cast(f32, fold_doc_to_visual(slot.folds, cur_doc_row)) * typography.line
   scroll_margin := app.config.scroll_margin * typography.line
   if scroll_margin > (camera_height - typography.line) * 0.5 {
     scroll_margin = (camera_height - typography.line) * 0.5
@@ -229,14 +212,18 @@ fn draw_document(renderer: rawptr, app: *App, typography: *Typography, width: i3
     horizontal_margin = camera_width * 0.4
   }
 
-  if caret_x - horizontal_margin < app.view.scroll_x {
-    app.view.scroll_x = caret_x - horizontal_margin
-  }
-  if caret_x + typography.cell + horizontal_margin > app.view.scroll_x + camera_width {
-    app.view.scroll_x = caret_x + typography.cell + horizontal_margin - camera_width
-  }
-  if app.view.scroll_x < 0.0 {
+  if app.config.soft_wrap {
     app.view.scroll_x = 0.0
+  } else {
+    if caret_x - horizontal_margin < app.view.scroll_x {
+      app.view.scroll_x = caret_x - horizontal_margin
+    }
+    if caret_x + typography.cell + horizontal_margin > app.view.scroll_x + camera_width {
+      app.view.scroll_x = caret_x + typography.cell + horizontal_margin - camera_width
+    }
+    if app.view.scroll_x < 0.0 {
+      app.view.scroll_x = 0.0
+    }
   }
 
   visual := &app.view.animation.file
@@ -246,9 +233,27 @@ fn draw_document(renderer: rawptr, app: *App, typography: *Typography, width: i3
   }
   scroll_x := visual.x.value
   scroll_y := visual.y.value
-  viewport := visible_viewport(doc, typography.line, visible_height, visual.y.value)
+  if app.config.soft_wrap {
+    scroll_x = 0.0
+  }
+  viewport := visible_viewport_folded(doc, slot.folds, typography.line, visible_height, visual.y.value)
 
-  shaped := line_layout_update(typography, &typography.pane.layout, doc, app.documents.slots[app.documents.active].identity, viewport)
+  wrap_px: i32 = 0
+  if app.config.soft_wrap {
+    wrap_px = #cast(i32, visible_width)
+    min_wrap := #cast(i32, (typography.cell * 4.0))
+    if wrap_px < min_wrap {
+      wrap_px = min_wrap
+    }
+  }
+  shaped := line_layout_update_ex(typography, &typography.pane.layout, doc, slot.identity, viewport, slot.folds, wrap_px)
+  if wrap_px > 0 {
+    wrapped := ttf.Substring{}
+    if layout_substring(&typography.pane.layout, doc, head, &wrapped) {
+      caret_x = text_caret_x(&wrapped, app.view.insert)
+      caret_y = viewport.y + #cast(f32, wrapped.y)
+    }
+  }
   if shaped > 0 {
     typography.document_updates += 1
   }
@@ -284,6 +289,33 @@ fn draw_document(renderer: rawptr, app: *App, typography: *Typography, width: i3
     }
   }
 
+  draw_indent_guides(renderer, app, doc, viewport, typography, origin, margin, scroll_x, scroll_y, #cast(f32, width))
+  if app.config.ruler > 0 && !platform.tui_active() {
+    rx := origin + #cast(f32, app.config.ruler) * typography.cell - scroll_x
+    if rx >= origin && rx < #cast(f32, width) {
+      guide_w := typography.scale
+      if guide_w < 1.0 {
+        guide_w = 1.0
+      }
+      base := theme().background
+      line_col := theme().border
+      guide := Rgb{
+        red: #cast(u8, (#cast(u32, base.red) * 78 + #cast(u32, line_col.red) * 22) / 100),
+        green: #cast(u8, (#cast(u32, base.green) * 78 + #cast(u32, line_col.green) * 22) / 100),
+        blue: #cast(u8, (#cast(u32, base.blue) * 78 + #cast(u32, line_col.blue) * 22) / 100),
+      }
+      ruler_rect := platform.Rect{ x: rx, y: margin, width: guide_w, height: #cast(f32, height) - margin }
+      if !paint(renderer, guide) || !platform.fill(renderer, &ruler_rect) {
+        #panic("ruler draw failed")
+      }
+    }
+  }
+  if focused {
+    draw_word_highlights(renderer, app, doc, &typography.pane.layout, viewport, typography, origin, margin, scroll_x, scroll_y, #cast(f32, width), head)
+    draw_search_highlights(renderer, app, doc, &typography.pane.layout, viewport, typography, origin, margin, scroll_x, scroll_y, #cast(f32, width))
+    draw_substitute_preview(renderer, app, doc, &typography.pane.layout, viewport, typography, origin, margin, scroll_x, scroll_y, #cast(f32, width), head)
+    draw_matching_brackets(renderer, doc, &typography.pane.layout, viewport, typography, origin, margin, scroll_x, scroll_y, #cast(f32, width), head, app.view.insert)
+  }
   draw_selection(renderer, doc, &typography.pane.layout, viewport, typography, origin, margin, scroll_x, scroll_y, #cast(f32, width))
   cursor_width := typography.cell
   if app.view.insert {
@@ -308,12 +340,11 @@ fn draw_document(renderer: rawptr, app: *App, typography: *Typography, width: i3
   if focused {
     draw_extra_cursors(renderer, doc, &typography.pane.layout, viewport, typography, origin, margin, scroll_x, scroll_y, app.view.insert)
   }
-  if platform.tui_active() {
-    line_layout_draw(&typography.pane.layout, theme().text, origin - scroll_x, margin + viewport.y - scroll_y)
-    _ = draw_syntax(renderer, app, typography, viewport, origin - scroll_x, margin + viewport.y - scroll_y, clipping_document)
-  } else if !draw_syntax(renderer, app, typography, viewport, origin - scroll_x, margin + viewport.y - scroll_y, clipping_document) {
+  if !draw_syntax(renderer, app, typography, viewport, origin - scroll_x, margin + viewport.y - scroll_y, clipping_document) {
     line_layout_draw(&typography.pane.layout, theme().text, origin - scroll_x, margin + viewport.y - scroll_y)
   }
+  draw_fold_badges(typography, &typography.pane.layout, slot.folds, origin - scroll_x, margin + viewport.y - scroll_y, #cast(f32, width))
+  draw_inlay_hints(typography, app, slot, &typography.pane.layout, origin - scroll_x, margin + viewport.y - scroll_y, #cast(f32, width))
   _ = draw_diagnostics(renderer, app, typography, viewport, origin - scroll_x, margin - scroll_y)
 
   ui_clip_reset(renderer)
@@ -337,6 +368,7 @@ fn draw_panes(renderer: rawptr, app: *App, typography: *Typography, width: i32, 
     }
   }
 
+  scope_update(app)
   pane_layout(app, 0, editor_area(app, width, height, typography.scale))
   for index in 0..15 {
     pane := &app.view.panes[index]
@@ -433,14 +465,6 @@ fn pane_text_font(typography: *Typography, font: rawptr) {
       cached.caret_document = nil
     }
     line_layout_font(&cached.layout, font)
-    for span in 0..128 {
-      item := &cached.spans[span]
-      item.geometry_ready = false
-      item.text_ready = false
-      if item.text != nil {
-        _ = ttf.set_font(item.text, font)
-      }
-    }
   }
   _ = ttf.set_font(typography.primary_document, font)
   _ = ttf.set_font(typography.primary_caret, font)
@@ -456,11 +480,6 @@ fn release_pane_cache(typography: *Typography, index: usize) {
     ttf.destroy(cached.caret)
   }
 
-  for span in 0..128 {
-    if cached.spans[span].text != nil {
-      ttf.destroy(cached.spans[span].text)
-    }
-  }
   line_layout_release(&cached.layout)
   if typography.pane == cached {
     typography.pane = nil

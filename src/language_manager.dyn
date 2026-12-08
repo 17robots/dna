@@ -39,9 +39,10 @@ const RowInstalled: usize = 1004
 const RowAvailable: usize = 1005
 const RowNoneInstalled: usize = 1006
 struct LanguageManager {
-  packages: [96]LanguagePackage,
+  storage: *mem.Arena,
+  packages: []LanguagePackage,
   count: usize,
-  entries: [96]LanguageEntry,
+  entries: []LanguageEntry,
   entry_count: usize,
   rows: [128]usize,
   process: rawptr,
@@ -52,10 +53,38 @@ struct LanguageManager {
   error: [4096]u8,
   error_length: usize,
 }
-fn language_manager_release(app: *App) {
+fn language_manager_ensure(app: *App) bool {
+  state := &app.language_manager
+  if state.packages.len != 0 { return true }
+  packages_bytes := 96 * #sizeof(LanguagePackage)
+  entries_bytes := 96 * #sizeof(LanguageEntry)
+  allocated := arena_owner.create(packages_bytes + entries_bytes + 128)
+  host.small_pages(allocated.data)
+  packages_raw := mem.push_bytes(allocated, packages_bytes)
+  entries_raw := mem.push_bytes(allocated, entries_bytes)
+  state.storage = allocated
+  state.packages = #slice(#cast(*LanguagePackage, &packages_raw[0]), 96)
+  state.entries = #slice(#cast(*LanguageEntry, &entries_raw[0]), 96)
+  return true
+}
+fn language_manager_close_job(app: *App) {
   if app.language_manager.process != nil {
     job_close(app.language_manager.process)
     app.language_manager.process = nil
+  }
+}
+fn language_manager_release(app: *App) {
+  language_manager_close_job(app)
+  if app.language_manager.storage != nil {
+    arena_owner.release(app.language_manager.storage)
+    app.language_manager.storage = nil
+    empty_packages: []LanguagePackage
+    empty_entries: []LanguageEntry
+    app.language_manager.packages = empty_packages
+    app.language_manager.entries = empty_entries
+    app.language_manager.count = 0
+    app.language_manager.entry_count = 0
+    app.language_manager.loaded = false
   }
 }
 fn language_manager_job(app: *App, verb: []const u8, name: []const u8) bool {
@@ -222,9 +251,9 @@ fn language_manager_refresh(app: *App) {
     language_manager_row(app, RowWorking, "Working… You can close this menu and keep editing.")
   } else {
     if language_manager_marked(app) > 0 {
-      language_manager_row(app, RowUpdate, "Update marked languages (u)")
+      language_manager_row(app, RowUpdate, "Update marked languages (U)")
     } else {
-      language_manager_row(app, RowUpdate, "Update everything installed (u)")
+      language_manager_row(app, RowUpdate, "Update all installed (U)")
     }
     language_manager_row(app, RowRefresh, "Refresh status (r)")
   }
@@ -313,6 +342,7 @@ fn language_catalog_field(line: []const u8, at: *usize) []const u8 {
   return line[start..end]
 }
 fn language_manager_catalog(app: *App, text: []const u8) bool {
+  if !language_manager_ensure(app) { return false }
   state := &app.language_manager
   // Marks belong to languages and survive reloading the catalogue.
   marked: [96][65]u8
@@ -441,7 +471,7 @@ fn language_manager_settle(state: *LanguageManager, package: usize) {
     }
   }
 }
-fn language_manager_action(app: *App, key: u32) {
+fn language_manager_action(app: *App, key: u32, all: bool) {
   state := &app.language_manager
   if state.process != nil { return }
   state.visual = false
@@ -453,12 +483,17 @@ fn language_manager_action(app: *App, key: u32) {
   }
   marked := language_manager_marked(app) > 0
   current := language_manager_selected(app)
+  if !marked && !all && current == NoPackage { return }
   language_manager_prepare(app, false)
   for index in 0..state.entry_count {
     entry := &state.entries[index]
     chosen := entry.marked
     if !marked {
-      chosen = key == KeyU || index == current
+      if all {
+        chosen = key == KeyU
+      } else {
+        chosen = index == current
+      }
     }
     if !chosen { continue }
     for part in 0..2 {
@@ -520,11 +555,11 @@ fn language_manager_select(app: *App) {
     return
   }
   if id == RowUpdate {
-    language_manager_action(app, KeyU)
+    language_manager_action(app, KeyU, true)
   } else if id == RowRefresh {
-    language_manager_action(app, KeyR)
+    language_manager_action(app, KeyR, false)
   } else if id < state.entry_count {
-    language_manager_action(app, KeyI)
+    language_manager_action(app, KeyI, false)
   }
 }
 fn language_manager_visual_start(app: *App) {
@@ -636,7 +671,7 @@ fn language_manager_key(app: *App, key: u32, modifiers: u16) bool {
   } else if key == KeyL {
     lsp_status(app)
   } else if key == KeyI || key == KeyX || key == KeyU || key == KeyR {
-    language_manager_action(app, key)
+    language_manager_action(app, key, key == KeyU && shift)
   } else if key == KeyReturn {
     language_manager_select(app)
   } else if key == KeyJ || key == KeyDown {
@@ -861,9 +896,9 @@ fn language_manager_details(app: *App, output: []u8, columns: usize) usize {
   if command.len == 0 {
     language_detail(output, &used, width, "Server", "none known")
     text_used = 0
-    add_text(text[..], &text_used, "[languages.")
+    add_text(text[..], &text_used, "languages.")
     add_text(text[..], &text_used, name)
-    add_text(text[..], &text_used, "] server = \"…\" in your config")
+    add_text(text[..], &text_used, ".server = \"…\" in config.dcf")
     language_detail(output, &used, width, "  add one", text[..text_used])
   } else {
     language_detail(output, &used, width, "Server", language_program(command))
@@ -875,9 +910,9 @@ fn language_manager_details(app: *App, output: []u8, columns: usize) usize {
     language_detail(output, &used, width, "  command", command)
     if configured.len > 0 {
       text_used = 0
-      add_text(text[..], &text_used, "your config ([languages.")
+      add_text(text[..], &text_used, "your config (languages.")
       add_text(text[..], &text_used, name)
-      add_text(text[..], &text_used, "])")
+      add_text(text[..], &text_used, ")")
       language_detail(output, &used, width, "  from", text[..text_used])
     } else if managed != nil && managed.installed {
       text_used = 0
@@ -925,7 +960,7 @@ fn language_manager_details(app: *App, output: []u8, columns: usize) usize {
       language_detail(output, &used, width, "  install", text[..text_used])
     }
   }
-  add_text(output, &used, "\ni install  x remove  u update\nR start server  l server log  r refresh")
+  add_text(output, &used, "\ni install  x remove  u update  U update all\nR start server  l server log  r refresh")
   return used
 }
 fn language_manager_tick(app: *App) bool {
@@ -975,7 +1010,7 @@ fn language_manager_tick(app: *App) bool {
       }
     }
   }
-  language_manager_release(app)
+  language_manager_close_job(app)
   state.loading = false
   if state.applying {
     language_manager_next(app)

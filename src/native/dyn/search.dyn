@@ -5,12 +5,19 @@ use "core/sync/atomic"
 #link("pcre2-8")
 
 struct SearchRow { path: [4096]u8, text: [256]u8, start, end, line, column: usize }
+struct SearchHit {
+  path_offset, path_length: u32,
+  text_offset, text_length: u32,
+  start, end, line, column: usize,
+}
 struct SearchWorker {
   thread, lock, wake: rawptr,
   generation: atomic.AtomicU64,
   stop: atomic.AtomicU32,
   root, query: [4096]u8,
-  rows: [1024]SearchRow,
+  rows: [1024]SearchHit,
+  pool: []u8,
+  pool_used: usize,
   count: usize,
   status: i32,
 }
@@ -24,6 +31,8 @@ struct SearchScan {
   literal: bool,
   query: *const u8,
   query_length: usize,
+  ignore: *PickerIgnore,
+  file_buf: []u8,
 }
 fn search_alloc(size: usize, kind: i32) *u8 {
   return #cast(*u8, dna_memory_alloc(size, #cast(u32, kind)))
@@ -62,6 +71,31 @@ fn search_cancelled(scan: *SearchScan) bool {
 fn search_callout(block: rawptr, data: rawptr) i32 {
   if search_cancelled(#cast(*SearchScan, data)) { return -37 }
   return 0
+}
+fn search_pool_append(worker: *SearchWorker, data: *const u8, length: usize, offset: *u32) bool {
+  need := worker.pool_used + length
+  if need > worker.pool.len {
+    capacity := worker.pool.len
+    if capacity < 4096 {
+      capacity = 4096
+    }
+    for capacity < need {
+      capacity *= 2
+    }
+    old: rawptr = nil
+    if worker.pool.len != 0 {
+      old = #cast(rawptr, &worker.pool[0])
+    }
+    grown := #cast(*u8, dna_memory_realloc(old, capacity, 1))
+    if grown == nil { return false }
+    worker.pool = #slice(grown, capacity)
+  }
+  offset.* = #cast(u32, worker.pool_used)
+  if length > 0 {
+    _ = copy(&worker.pool[worker.pool_used], data, length)
+    worker.pool_used += length
+  }
+  return true
 }
 fn search_copy_text(output: []u8, input: *const u8) {
   length := string_length(input)
@@ -117,13 +151,47 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     return
   }
   room := #cast(usize, stat.size) + 1
-  bytes := search_alloc(room, 1)
-  if bytes == nil {
-    scan.partial = true
-    _ = rec_close(fd)
-    return
+  bytes: *u8 = nil
+  owned_buf := false
+  if room <= 2097152 {
+    if room > scan.file_buf.len {
+      cap := scan.file_buf.len
+      if cap < 65536 {
+        cap = 65536
+      }
+      for cap < room {
+        cap *= 2
+      }
+      if cap > 2097152 {
+        cap = 2097152
+      }
+      old: rawptr = nil
+      if scan.file_buf.len != 0 {
+        old = #cast(rawptr, &scan.file_buf[0])
+      }
+      grown := #cast(*u8, dna_memory_realloc(old, cap, 1))
+      if grown == nil {
+        scan.partial = true
+        _ = rec_close(fd)
+        return
+      }
+      scan.file_buf = #slice(grown, cap)
+    }
+    bytes = &scan.file_buf[0]
+  } else {
+    bytes = search_alloc(room, 1)
+    if bytes == nil {
+      scan.partial = true
+      _ = rec_close(fd)
+      return
+    }
+    owned_buf = true
   }
-  defer search_free(#cast(rawptr, bytes))
+  defer {
+    if owned_buf {
+      search_free(#cast(rawptr, bytes))
+    }
+  }
   length: usize = 0
   for length < room {
     if search_cancelled(scan) {
@@ -164,13 +232,33 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
   line: usize = 1
   line_start: usize = 0
   match_options: u32 = 0
+  path_length := string_length(path)
+  if path_length >= 4096 {
+    path_length = 4095
+  }
+  path_stored: bool = false
+  path_offset: u32 = 0
   for at <= length && !search_cancelled(scan) {
     range: [2]usize
-    if scan.literal && match_options != 0 {
+    if scan.literal {
       found := search_literal_match(scan, bytes, length, at)
       if found == nil { break }
-      range[0] = #cast(usize, found) - #cast(usize, bytes)
-      range[1] = range[0] + scan.query_length
+      if match_options == 0 {
+        // First match in this file validates full-subject UTF-8 via PCRE2.
+        result := search_match(scan.code, bytes, length, at, 0, scan.data, scan.context)
+        if result == -1 { break }
+        if result < 0 {
+          scan.partial = true
+          break
+        }
+        match_options = 1073741824 // PCRE2_NO_UTF_CHECK
+        matched := #slice(search_range(scan.data), 2)
+        range[0] = matched[0]
+        range[1] = matched[1]
+      } else {
+        range[0] = #cast(usize, found) - #cast(usize, bytes)
+        range[1] = range[0] + scan.query_length
+      }
     } else {
       result := search_match(scan.code, bytes, length, at, match_options, scan.data, scan.context)
       if result == -1 { break }
@@ -192,8 +280,6 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
       }
       previous += 1
     }
-    row := SearchRow{ start: range[0], end: range[1], line: line, column: range[0] - line_start + 1 }
-    search_copy_text(row.path[..], path)
     end := line_start
     for end < length && #slice(bytes, room)[end] != 10 && end - line_start < 255 {
       end += 1
@@ -201,17 +287,44 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     for end < length && end > line_start && (#slice(bytes, room)[end] & 192) == 128 {
       end -= 1
     }
-    _ = copy(&row.text[0], &#slice(bytes, room)[line_start], end - line_start)
-    for i in 0..end - line_start {
-      if row.text[i] < 32 {
-        row.text[i] = 32
+    snippet: [256]u8
+    snippet_len := end - line_start
+    if snippet_len > 0 {
+      _ = copy(&snippet[0], &#slice(bytes, room)[line_start], snippet_len)
+      for i in 0..snippet_len {
+        if snippet[i] < 32 {
+          snippet[i] = 32
+        }
       }
     }
     dna_mutex_lock(scan.owner.lock)
     full := scan.owner.count == 1024
     if atomic.load_u64(&scan.owner.generation, atomic.SeqCst) == scan.generation && !full {
-      scan.owner.rows[scan.owner.count] = row
-      scan.owner.count += 1
+      stored_ok := true
+      if !path_stored {
+        stored_ok = search_pool_append(scan.owner, path, path_length, &path_offset)
+        path_stored = stored_ok
+      }
+      text_offset: u32 = 0
+      if stored_ok && !search_pool_append(scan.owner, &snippet[0], snippet_len, &text_offset) {
+        stored_ok = false
+      }
+      if stored_ok {
+        scan.owner.rows[scan.owner.count] = SearchHit{
+          path_offset: path_offset,
+          path_length: #cast(u32, path_length),
+          text_offset: text_offset,
+          text_length: #cast(u32, snippet_len),
+          start: range[0],
+          end: range[1],
+          line: line,
+          column: range[0] - line_start + 1,
+        }
+        scan.owner.count += 1
+      } else {
+        scan.partial = true
+        full = true
+      }
     }
     dna_mutex_unlock(scan.owner.lock)
     if full {
@@ -273,7 +386,18 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
     scan.partial = true
     return
   }
+  saved_ignore_count: usize = 0
+  saved_ignore_used: usize = 0
+  if scan.ignore != nil {
+    saved_ignore_count = scan.ignore.count
+    saved_ignore_used = scan.ignore.used
+  }
+  picker_ignore_load_at(&scan.ignore, search_dirfd(directory), #slice(prefix, string_length(prefix)))
   defer {
+    if scan.ignore != nil {
+      scan.ignore.count = saved_ignore_count
+      scan.ignore.used = saved_ignore_used
+    }
     _ = install_closedir(directory)
   }
   for !search_cancelled(scan) {
@@ -308,13 +432,32 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
       path[length] = 47
     }
     _ = copy(&path[length + separator], name, name_length + 1)
-    stat := InstallStat{}
     parent := search_dirfd(directory)
-    if install_fstatat(parent, name, &stat, 256) != 0 {
-      scan.partial = true
+    is_dir := false
+    is_reg := false
+    // Use dirent d_type (DT_DIR=4, DT_REG=8, DT_LNK=10) to avoid fstatat on every entry.
+    if entry.kind == 4 {
+      is_dir = true
+    } else if entry.kind == 8 {
+      is_reg = true
+    } else if entry.kind == 10 {
+      continue
+    } else {
+      stat := InstallStat{}
+      if install_fstatat(parent, name, &stat, 256) != 0 {
+        scan.partial = true
+        continue
+      }
+      if (stat.mode & 61440) == 16384 {
+        is_dir = true
+      } else if (stat.mode & 61440) == 32768 {
+        is_reg = true
+      }
+    }
+    if picker_ignored(scan.ignore, #slice(&path[0], length + separator + name_length), #slice(name, name_length), is_dir) {
       continue
     }
-    if (stat.mode & 61440) == 16384 {
+    if is_dir {
       if depth == 16 {
         scan.partial = true
         continue
@@ -325,7 +468,7 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
       } else {
         scan.partial = true
       }
-    } else if (stat.mode & 61440) == 32768 {
+    } else if is_reg {
       search_file(scan, parent, name, &path[0])
     }
     dna_mutex_lock(scan.owner.lock)
@@ -380,6 +523,14 @@ fn search_worker(opaque: rawptr) i32 {
         } else {
           scan.partial = true
         }
+        if scan.ignore != nil {
+          dna_memory_free(#cast(rawptr, scan.ignore))
+          scan.ignore = nil
+        }
+        if scan.file_buf.len != 0 {
+          search_free(#cast(rawptr, &scan.file_buf[0]))
+          scan.file_buf = scan.file_buf[..0]
+        }
       } else {
         scan.partial = true
       }
@@ -400,6 +551,10 @@ fn search_worker(opaque: rawptr) i32 {
   return 0
 }
 fn search_release(search: *SearchWorker) {
+  if search.pool.len != 0 {
+    search_free(#cast(rawptr, &search.pool[0]))
+    search.pool = search.pool[..0]
+  }
   if search.wake != nil {
     dna_condition_destroy(search.wake)
   }
@@ -430,6 +585,7 @@ pub fn dna_search_submit(search: *SearchWorker, root: *const u8, query: *const u
   search_copy_text(search.root[..], root)
   search_copy_text(search.query[..], query)
   search.count = 0
+  search.pool_used = 0
   search.status = 1
   _ = atomic.fetch_add_u64(&search.generation, 1, atomic.SeqCst)
   dna_condition_signal(search.wake)
@@ -451,7 +607,27 @@ pub fn dna_search_row(search: *SearchWorker, index: usize, row: *SearchRow) i32 
   dna_mutex_lock(search.lock)
   ok := index < search.count
   if ok {
-    row.* = search.rows[index]
+    hit := &search.rows[index]
+    row.start = hit.start
+    row.end = hit.end
+    row.line = hit.line
+    row.column = hit.column
+    plen := #cast(usize, hit.path_length)
+    if plen > 4095 {
+      plen = 4095
+    }
+    if plen > 0 {
+      _ = copy(&row.path[0], &search.pool[hit.path_offset], plen)
+    }
+    row.path[plen] = 0
+    tlen := #cast(usize, hit.text_length)
+    if tlen > 255 {
+      tlen = 255
+    }
+    if tlen > 0 {
+      _ = copy(&row.text[0], &search.pool[hit.text_offset], tlen)
+    }
+    row.text[tlen] = 0
   }
   dna_mutex_unlock(search.lock)
   if ok { return 1 }

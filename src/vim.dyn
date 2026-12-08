@@ -80,13 +80,18 @@ struct VimState {
 struct VimReplaced { inserted: u8, original: [4]u8, original_length: u8 }
 
 fn vim_reset(app: *App) {
-  app.vim = VimState{}
+  vim_state(app).* = VimState{}
 }
 fn vim_idle(app: *const App) bool {
-  return app.vim.mode == .Normal && app.vim.operator == 0 && app.vim.pending == 0 && app.vim.count == 0 && !app.vim.register_set && !app.view.insert
+  vim := vim_state_const(app)
+  inserting := app.view.insert
+  if target_is_explorer(app) {
+    inserting = app.explorer.insert
+  }
+  return vim.mode == .Normal && vim.operator == 0 && vim.pending == 0 && vim.count == 0 && !vim.register_set && !inserting
 }
 fn vim_visual(app: *const App) bool {
-  return app.vim.mode != .Normal
+  return vim_state_const(app).mode != .Normal
 }
 
 // ---------------------------------------------------------------------------
@@ -115,1214 +120,6 @@ fn vim_character(app: *const App, key: u32, modifiers: u16) u32 {
   return key
 }
 // ---------------------------------------------------------------------------
-// Positions
-
-fn vim_head(app: *App) usize {
-  if vim_visual(app) { return app.vim.head }
-  return buffer.head(vim_doc(app))
-}
-
-// Put the normal-mode cursor on a character and forget the goal column.
-fn vim_place(app: *App, position: usize) {
-  doc := vim_doc(app)
-  doc.secondary.count = 0
-  buffer.select_to(doc, vim_clamp(doc, position), false)
-  app.vim.goal_valid = false
-}
-// Rebuild the document selection from the visual endpoints.
-fn vim_select(app: *App) {
-  doc := vim_doc(app)
-  doc.secondary.count = 0
-  low := app.vim.anchor
-  high := app.vim.head
-  if low > high {
-    low = app.vim.head
-    high = app.vim.anchor
-  }
-  if app.vim.mode == .VisualBlock {
-    vim_select_block(app)
-    return
-  }
-  if app.vim.mode == .VisualLine {
-    low = buffer.line_start(doc, low)
-    high = buffer.line_end(doc, high)
-    if high < doc.length {
-      high += 1
-    }
-  } else {
-    high = buffer.next(doc, high)
-    if high > doc.length {
-      high = doc.length
-    }
-  }
-  if app.vim.head < app.vim.anchor {
-    doc.anchor = high
-    doc.cursor = low
-  } else {
-    doc.anchor = low
-    doc.cursor = high
-  }
-}
-// Block selection: one selection per row between the two columns; the head
-// row is the primary. DNA keeps up to 32 selections.
-fn vim_select_block(app: *App) {
-  doc := vim_doc(app)
-  first_row := buffer.row_at(doc, app.vim.anchor)
-  last_row := buffer.row_at(doc, app.vim.head)
-  if first_row > last_row {
-    first_row = buffer.row_at(doc, app.vim.head)
-    last_row = buffer.row_at(doc, app.vim.anchor)
-  }
-  if last_row - first_row > 31 {
-    last_row = first_row + 31
-  }
-  left := vim_column(doc, app.vim.anchor)
-  right := vim_column(doc, app.vim.head)
-  if left > right {
-    left = vim_column(doc, app.vim.head)
-    right = vim_column(doc, app.vim.anchor)
-  }
-  head_row := buffer.row_at(doc, app.vim.head)
-  doc.secondary.count = 0
-  for row in first_row..=last_row {
-    low := vim_at_column(doc, row, left)
-    high := vim_at_column(doc, row, right)
-    if high < vim_text_end(doc, low) {
-      high = buffer.next(doc, high)
-    }
-    if row == head_row {
-      doc.anchor = low
-      doc.cursor = high
-    } else if doc.secondary.count < 31 {
-      doc.secondary.ranges[doc.secondary.count] = buffer.Selection{ anchor: low, cursor: high }
-      doc.secondary.count += 1
-    }
-  }
-}
-fn vim_enter_visual(app: *App, mode: VimMode) {
-  if app.vim.mode == .Normal {
-    app.vim.anchor = buffer.head(vim_doc(app))
-    app.vim.head = app.vim.anchor
-  }
-  if app.vim.mode == mode {
-    vim_leave_visual(app)
-    return
-  }
-  app.vim.mode = mode
-  vim_select(app)
-}
-fn vim_leave_visual(app: *App) {
-  if !vim_visual(app) { return }
-  app.vim.last_mode = app.vim.mode
-  app.vim.last_anchor = app.vim.anchor
-  app.vim.last_head = app.vim.head
-  app.vim.last_valid = true
-  head := app.vim.head
-  app.vim.mode = .Normal
-  vim_place(app, head)
-}
-
-// ---------------------------------------------------------------------------
-// Motions
-
-struct VimMotion { target: usize, linewise: bool, inclusive: bool, valid: bool, vertical: bool }
-
-fn vim_class(doc: *const buffer.Document, at: usize, big: bool) u8 {
-  if at >= doc.length { return 0 }
-  byte := buffer.byte_at(doc, at)
-  if byte == ' ' || byte == 9 || byte == 10 || byte == 13 { return 0 }
-  if big || byte >= 128 || byte == '_' || (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') {
-    return 1
-  }
-  return 2
-}
-// w / W: start of the next word; an empty line counts as a word.
-fn vim_word_forward(doc: *const buffer.Document, position: usize, big: bool) usize {
-  if position >= doc.length { return doc.length }
-  at := position
-  kind := vim_class(doc, at, big)
-  if kind != 0 {
-    for at < doc.length && vim_class(doc, at, big) == kind {
-      at = buffer.next(doc, at)
-    }
-  }
-  for at < doc.length && vim_class(doc, at, big) == 0 {
-    if buffer.byte_at(doc, at) == 10 && at + 1 < doc.length && buffer.byte_at(doc, at + 1) == 10 {
-      return at + 1
-    }
-    at = buffer.next(doc, at)
-  }
-  return at
-}
-// e / E: end of the current or next word.
-fn vim_word_end(doc: *const buffer.Document, position: usize, big: bool) usize {
-  at := buffer.next(doc, position)
-  for at < doc.length && vim_class(doc, at, big) == 0 {
-    at = buffer.next(doc, at)
-  }
-  if at >= doc.length { return position }
-  kind := vim_class(doc, at, big)
-  for {
-    following := buffer.next(doc, at)
-    if following >= doc.length || vim_class(doc, following, big) != kind { break }
-    at = following
-  }
-  return at
-}
-// b / B: start of the current or previous word.
-fn vim_word_back(doc: *const buffer.Document, position: usize, big: bool) usize {
-  if position == 0 { return 0 }
-  at := buffer.previous(doc, position)
-  for at > 0 && vim_class(doc, at, big) == 0 {
-    if buffer.byte_at(doc, at) == 10 && buffer.byte_at(doc, at - 1) == 10 { return at }
-    at = buffer.previous(doc, at)
-  }
-  kind := vim_class(doc, at, big)
-  if kind == 0 { return at }
-  for at > 0 {
-    before := buffer.previous(doc, at)
-    if vim_class(doc, before, big) != kind { break }
-    at = before
-  }
-  return at
-}
-// ge / gE: end of the previous word.
-fn vim_word_end_back(doc: *const buffer.Document, position: usize, big: bool) usize {
-  at := position
-  kind := vim_class(doc, at, big)
-  if kind != 0 {
-    for at > 0 && vim_class(doc, buffer.previous(doc, at), big) == kind {
-      at = buffer.previous(doc, at)
-    }
-  }
-  if at == 0 { return 0 }
-  at = buffer.previous(doc, at)
-  for at > 0 && vim_class(doc, at, big) == 0 {
-    at = buffer.previous(doc, at)
-  }
-  return at
-}
-// { / }: the next empty line before or after the paragraph.
-fn vim_paragraph(doc: *const buffer.Document, position: usize, forward: bool, count: usize) usize {
-  row := buffer.row_at(doc, position)
-  last := vim_last_row(doc)
-  for step in 0..count {
-    if forward {
-      for row < last && vim_line_empty(doc, buffer.row_start(doc, row)) {
-        row += 1
-      }
-      for row < last && !vim_line_empty(doc, buffer.row_start(doc, row)) {
-        row += 1
-      }
-      if row == last && !vim_line_empty(doc, buffer.row_start(doc, row)) { return doc.length }
-    } else {
-      for row > 0 && vim_line_empty(doc, buffer.row_start(doc, row)) {
-        row -= 1
-      }
-      for row > 0 && !vim_line_empty(doc, buffer.row_start(doc, row)) {
-        row -= 1
-      }
-    }
-  }
-  return buffer.row_start(doc, row)
-}
-fn vim_bracket_pair(byte: u8) u8 {
-  pairs: []const u8 = "()[]{}"
-  for index in 0..pairs.len {
-    if pairs[index] == byte { return pairs[index ^ 1] }
-  }
-  return 0
-}
-// %: the bracket at or after the cursor on its line, and its partner.
-fn vim_match(doc: *const buffer.Document, position: usize) VimMotion {
-  ending := vim_text_end(doc, position)
-  at := position
-  for at < ending && vim_bracket_pair(buffer.byte_at(doc, at)) == 0 {
-    at += 1
-  }
-  if at >= ending { return VimMotion{} }
-  open := buffer.byte_at(doc, at)
-  close := vim_bracket_pair(open)
-  forward := open == '(' || open == '[' || open == '{'
-  depth: usize = 0
-  scan := at
-  for {
-    byte := buffer.byte_at(doc, scan)
-    if byte == open {
-      depth += 1
-    } else if byte == close {
-      depth -= 1
-      if depth == 0 { return VimMotion{ target: scan, inclusive: true, valid: true } }
-    }
-    if forward {
-      scan += 1
-      if scan >= doc.length { return VimMotion{} }
-    } else {
-      if scan == 0 { return VimMotion{} }
-      scan -= 1
-    }
-  }
-  return VimMotion{}
-}
-// f t F T within the line. Repeating t with ; skips an adjacent match.
-fn vim_find(doc: *const buffer.Document, position: usize, kind: u32, text: []const u8, count: usize, repeat: bool) VimMotion {
-  if text.len == 0 { return VimMotion{} }
-  forward := kind == 'f' || kind == 't'
-  till := kind == 't' || kind == 'T'
-  beginning := buffer.line_start(doc, position)
-  ending := vim_text_end(doc, position)
-  at := position
-  if repeat && till {
-    if forward && buffer.next(doc, at) < ending {
-      at = buffer.next(doc, at)
-    } else if !forward && at > beginning {
-      at = buffer.previous(doc, at)
-    }
-  }
-  found: usize = 0
-  for found < count {
-    if forward {
-      at = buffer.next(doc, at)
-      if at >= ending { return VimMotion{} }
-    } else {
-      if at <= beginning { return VimMotion{} }
-      at = buffer.previous(doc, at)
-    }
-    if at + text.len <= doc.length && buffer.equal(buffer.range(doc, at, at + text.len), text) {
-      found += 1
-    }
-  }
-  if till {
-    if forward {
-      at = buffer.previous(doc, at)
-    } else {
-      at = buffer.next(doc, at)
-    }
-  }
-  return VimMotion{ target: at, inclusive: forward, valid: true }
-}
-// Rows on screen for H, M and L.
-fn vim_screen_row(app: *App, typography: *Typography, which: u32, count: usize) usize {
-  doc := vim_doc(app)
-  rows := view_rows(app, typography)
-  first := #cast(usize, (app.view.scroll_y / typography.line))
-  margin := #cast(usize, app.config.scroll_margin)
-  if margin * 2 >= rows {
-    margin = 0
-  }
-  row := first + rows / 2
-  if which == 'H' {
-    row = first + margin
-    if count > margin + 1 {
-      row = first + count - 1
-    }
-  } else if which == 'L' {
-    row = first + rows - 1 - margin
-    if count > margin + 1 && count <= rows {
-      row = first + rows - count
-    }
-  }
-  if row > vim_last_row(doc) {
-    row = vim_last_row(doc)
-  }
-  return row
-}
-// Run a search motion on a copy of the selection and report where it lands.
-fn vim_search_target(app: *App, backwards: bool) VimMotion {
-  doc := vim_doc(app)
-  saved_anchor := doc.anchor
-  saved_cursor := doc.cursor
-  saved_secondary := doc.secondary.count
-  doc.secondary.count = 0
-  before := buffer.start(doc)
-  search_repeat(app, backwards, false)
-  target := buffer.start(doc)
-  doc.anchor = saved_anchor
-  doc.cursor = saved_cursor
-  doc.secondary.count = saved_secondary
-  return VimMotion{ target: target, valid: target != before }
-}
-
-// Motion for a character (or special key) from the head position.
-// has_count distinguishes G (last line) from 3G (line 3).
-fn vim_motion(app: *App, typography: *Typography, character: u32, key: u32, count: usize, has_count: bool, prefix_g: bool, operating: bool) VimMotion {
-  doc := vim_doc(app)
-  head := vim_head(app)
-  row := buffer.row_at(doc, head)
-  // gg and G are jumps: Ctrl-o returns to where they started.
-  if !operating && doc == app.documents.current && ((prefix_g && character == 'g') || (!prefix_g && character == 'G')) {
-    jump_push(app)
-  }
-  if prefix_g {
-    case character {
-      'g' => {
-        target_row: usize = 0
-        if has_count {
-          target_row = count - 1
-        }
-        if target_row > vim_last_row(doc) {
-          target_row = vim_last_row(doc)
-        }
-        return VimMotion{ target: vim_first_nonblank(doc, target_row), linewise: true, valid: true }
-      }
-      'e', 'E' => {
-        at := head
-        for step in 0..count {
-          at = vim_word_end_back(doc, at, character == 'E')
-        }
-        return VimMotion{ target: at, inclusive: true, valid: true }
-      }
-      '_' => {
-        last_row := row + count - 1
-        if last_row > vim_last_row(doc) {
-          last_row = vim_last_row(doc)
-        }
-        beginning := buffer.row_start(doc, last_row)
-        at := vim_text_end(doc, beginning)
-        for at > beginning && (buffer.byte_at(doc, at - 1) == ' ' || buffer.byte_at(doc, at - 1) == 9) {
-          at -= 1
-        }
-        if at > beginning {
-          at = buffer.previous(doc, at)
-        }
-        return VimMotion{ target: at, inclusive: true, valid: true }
-      }
-      'j', 'k' => {
-        return vim_motion(app, typography, character, key, count, has_count, false, operating)
-      }
-      '0' => { return VimMotion{ target: buffer.line_start(doc, head), valid: true } }
-      _ => {}
-    }
-    return VimMotion{}
-  }
-  if character == 'h' || key == KeyLeft || key == KeyBackspace {
-    at := head
-    beginning := buffer.line_start(doc, head)
-    for step in 0..count {
-      if at <= beginning { break }
-      at = buffer.previous(doc, at)
-    }
-    return VimMotion{ target: at, valid: at != head }
-  }
-  if character == 'l' || key == KeyRight {
-    at := head
-    ending := vim_text_end(doc, head)
-    for step in 0..count {
-      following := buffer.next(doc, at)
-      // Operators may reach the line end (dl on the last character).
-      if following > ending || (!operating && following >= ending) { break }
-      at = following
-    }
-    return VimMotion{ target: at, valid: at != head || operating }
-  }
-  if character == 'j' || character == 'k' || key == KeyDown || key == KeyUp || key == KeyReturn || character == '+' || character == '-' || character == '_' {
-    down := character == 'j' || key == KeyDown || key == KeyReturn || character == '+'
-    steps := count
-    if character == '_' {
-      down = true
-      steps = count - 1
-    }
-    target_row := row
-    if down {
-      target_row = row + steps
-      if target_row > vim_last_row(doc) {
-        target_row = vim_last_row(doc)
-      }
-    } else if steps > row {
-      target_row = 0
-    } else {
-      target_row = row - steps
-    }
-    if target_row == row && steps > 0 { return VimMotion{} }
-    if key == KeyReturn || character == '+' || character == '-' || character == '_' {
-      return VimMotion{ target: vim_first_nonblank(doc, target_row), linewise: true, valid: true }
-    }
-    if !app.vim.goal_valid {
-      app.vim.goal = vim_column(doc, head)
-      app.vim.goal_valid = true
-    }
-    return VimMotion{ target: vim_at_column(doc, target_row, app.vim.goal), linewise: true, valid: true, vertical: true }
-  }
-  if character == '0' || key == KeyHome {
-    return VimMotion{ target: buffer.line_start(doc, head), valid: true }
-  }
-  if character == '^' { return VimMotion{ target: buffer.line_nonblank(doc, head), valid: true } }
-  if character == '$' || key == KeyEnd {
-    last_row := row + count - 1
-    if last_row > vim_last_row(doc) {
-      last_row = vim_last_row(doc)
-    }
-    ending := vim_text_end(doc, buffer.row_start(doc, last_row))
-    target := ending
-    if ending > buffer.row_start(doc, last_row) {
-      target = buffer.previous(doc, ending)
-    }
-    app.vim.goal = VimLineEnd
-    app.vim.goal_valid = true
-    return VimMotion{ target: target, inclusive: true, valid: true, vertical: true }
-  }
-  case character {
-    '|' => { return VimMotion{ target: vim_at_column(doc, row, count - 1), valid: true } }
-    'w', 'W' => {
-      at := head
-      for step in 0..count {
-        at = vim_word_forward(doc, at, character == 'W')
-      }
-      return VimMotion{ target: at, valid: true }
-    }
-    'b', 'B' => {
-      at := head
-      for step in 0..count {
-        at = vim_word_back(doc, at, character == 'B')
-      }
-      return VimMotion{ target: at, valid: true }
-    }
-    'e', 'E' => {
-      at := head
-      for step in 0..count {
-        at = vim_word_end(doc, at, character == 'E')
-      }
-      return VimMotion{ target: at, inclusive: true, valid: true }
-    }
-    'G' => {
-      target_row := vim_last_row(doc)
-      if has_count && count - 1 <= vim_last_row(doc) {
-        target_row = count - 1
-      }
-      return VimMotion{ target: vim_first_nonblank(doc, target_row), linewise: true, valid: true }
-    }
-    'H', 'M', 'L' => {
-      screen_row := vim_screen_row(app, typography, character, count)
-      return VimMotion{ target: vim_first_nonblank(doc, screen_row), linewise: true, valid: true }
-    }
-    _ => {}
-  }
-  if character == '}' || character == '{' {
-    return VimMotion{ target: vim_paragraph(doc, head, character == '}', count), valid: true }
-  }
-  case character {
-    '%' => {
-      if has_count {
-        if count > 100 { return VimMotion{} }
-        percent_row := (count * doc.line_count + 99) / 100
-        if percent_row > 0 {
-          percent_row -= 1
-        }
-        return VimMotion{ target: vim_first_nonblank(doc, percent_row), linewise: true, valid: true }
-      }
-      return vim_match(doc, head)
-    }
-    ';', ',' => {
-      if app.vim.find_kind == 0 { return VimMotion{} }
-      kind := app.vim.find_kind
-      if character == ',' {
-        case kind {
-          'f' => {
-            kind = 'F'
-          }
-          'F' => {
-            kind = 'f'
-          }
-          't' => {
-            kind = 'T'
-          }
-          _ => {
-            kind = 't'
-          }
-        }
-      }
-      return vim_find(doc, head, kind, app.vim.find_text[..app.vim.find_length], count, true)
-    }
-    'n', 'N' => { return vim_search_target(app, character == 'N') }
-    _ => {}
-  }
-  return VimMotion{}
-}
-
-// ---------------------------------------------------------------------------
-// Registers
-
-struct VimText { text: []const u8, linewise: bool, system: rawptr }
-
-fn vim_register_slot(app: *App) *Clipboard {
-  if app.vim.register >= 1 && app.vim.register <= 26 {
-    return &app.register_state.named[app.vim.register - 1]
-  }
-  return &app.register_state.clipboard
-}
-// Store yanked or deleted text. The unnamed register is the system clipboard.
-fn vim_store(app: *App, text: []const u8, linewise_in: bool) {
-  linewise := linewise_in
-  if app.vim.register == VimBlackHole || text.len == 0 { return }
-  slot := vim_register_slot(app)
-  // "A appends. Lines added to characters make the register linewise with
-  // the old text as its own line, as in Vim.
-  old: []const u8 = ""
-  separator: []const u8 = ""
-  if app.vim.register_append && slot != &app.register_state.clipboard && slot.owned {
-    old = slot.text
-    if linewise && !slot.linewise && old.len > 0 {
-      separator = "\n"
-    }
-    if !linewise && slot.linewise {
-      linewise = true
-      separator = ""
-      if text.len > 0 && text[text.len - 1] != 10 {
-        // The appended characters become a line of their own.
-        total := old.len + text.len + 1
-        allocated := arena_owner.create(total + 1)
-        storage := mem.push_bytes(allocated, total + 1)
-        _ = buffer.copy_bytes(&storage[0], &old[0], old.len)
-        _ = buffer.copy_bytes(&storage[old.len], &text[0], text.len)
-        storage[total - 1] = 10
-        storage[total] = 0
-        vim_store_owned(app, slot, allocated, storage[..total], true)
-        return
-      }
-    }
-  }
-  total := old.len + separator.len + text.len
-  allocated := arena_owner.create(total + 1)
-  storage := mem.push_bytes(allocated, total + 1)
-  if old.len > 0 {
-    _ = buffer.copy_bytes(&storage[0], &old[0], old.len)
-  }
-  if separator.len > 0 {
-    storage[old.len] = 10
-  }
-  _ = buffer.copy_bytes(&storage[old.len + separator.len], &text[0], text.len)
-  storage[total] = 0
-  vim_store_owned(app, slot, allocated, storage[..total], linewise)
-}
-fn vim_store_owned(app: *App, slot: *Clipboard, allocated_in: *mem.Arena, storage: []u8, linewise: bool) {
-  allocated := allocated_in
-  text := storage
-  if slot.owned {
-    arena_owner.release(slot.arena)
-    slot.arena = nil
-  }
-  slot.arena = allocated
-  allocated = nil
-  slot.owned = true
-  slot.text = storage[..text.len]
-  slot.count = 1
-  slot.starts[0] = 0
-  slot.lengths[0] = text.len
-  slot.linewise = linewise
-  if slot == &app.register_state.clipboard && !platform.clipboard_set(&storage[0]) {
-    notice(app, "Clipboard copy failed.")
-  }
-}
-// Text to put. The system clipboard wins when another program changed it;
-// text ending in a newline then counts as whole lines, like Vim's "+.
-fn vim_fetch(app: *App) VimText {
-  slot := vim_register_slot(app)
-  if slot != &app.register_state.clipboard {
-    return VimText{ text: slot.text, linewise: slot.linewise }
-  }
-  incoming := platform.clipboard_get()
-  if incoming == nil { return VimText{ text: slot.text, linewise: slot.linewise } }
-  length := c.string_length(incoming, buffer.Capacity + 1)
-  if length == 0 {
-    // No system clipboard (or it is empty): the stored text stands.
-    platform.free(#cast(rawptr, incoming))
-    return VimText{ text: slot.text, linewise: slot.linewise }
-  }
-  system := #slice(incoming, length)
-  if slot.owned && buffer.equal(system, slot.text) {
-    return VimText{ text: system, linewise: slot.linewise, system: #cast(rawptr, incoming) }
-  }
-  return VimText{ text: system, linewise: length > 0 && system[length - 1] == 10, system: #cast(rawptr, incoming) }
-}
-fn vim_fetch_release(fetched: *VimText) {
-  if fetched.system != nil {
-    platform.free(fetched.system)
-    fetched.system = nil
-  }
-}
-fn vim_register_done(app: *App) {
-  app.vim.register = 0
-  app.vim.register_set = false
-  app.vim.register_append = false
-}
-
-// ---------------------------------------------------------------------------
-// Edits
-
-fn vim_insert_at(doc: *buffer.Document, position: usize, text: []const u8) bool {
-  vim_set_range(doc, position, position)
-  return buffer.replace(doc, text)
-}
-// Byte range of a linewise operation over the rows holding first..last;
-// includes the final newline, or the newline before when at the end.
-fn vim_line_range(doc: *const buffer.Document, first: usize, last: usize, low: *usize, high: *usize) {
-  low.* = buffer.line_start(doc, first)
-  high.* = buffer.line_end(doc, last)
-  if high.* < doc.length {
-    high.* += 1
-  } else if low.* > 0 {
-    low.* -= 1
-  }
-}
-fn vim_start_insert(app: *App, position: usize, count: usize, lines: bool) {
-  doc := vim_doc(app)
-  vim_set_range(doc, position, position)
-  app.view.insert = true
-  app.view.extend = false
-  app.vim.insert_count = count
-  app.vim.insert_start = position
-  app.vim.insert_lines = lines
-  app.vim.changed = true
-}
-
-// Apply an operator to low..end (end inclusive when inclusive), or to the
-// rows from low to end when linewise.
-fn vim_operate(app: *App, operator: u32, low: usize, end: usize, linewise: bool, inclusive: bool) {
-  doc := vim_doc(app)
-  first := low
-  last := end
-  if first > last {
-    first = end
-    last = low
-  }
-  range_low := first
-  range_high := last
-  if linewise {
-    vim_line_range(doc, first, last, &range_low, &range_high)
-  } else if inclusive && range_high < doc.length {
-    range_high = buffer.next(doc, range_high)
-  }
-  text := buffer.range(doc, range_low, range_high)
-  if operator == 'y' {
-    if linewise && text.len > 0 && text[text.len - 1] != 10 {
-      // The last line without a newline still yanks as a whole line.
-      first_line := buffer.line_start(doc, first)
-      vim_store(app, buffer.range(doc, first_line, range_high), true)
-    } else if linewise {
-      vim_store(app, buffer.range(doc, buffer.line_start(doc, first), range_high), true)
-    } else {
-      vim_store(app, text, false)
-    }
-    if linewise {
-      if buffer.row_at(doc, first) < buffer.row_at(doc, buffer.head(doc)) {
-        vim_place(app, vim_first_nonblank(doc, buffer.row_at(doc, first)))
-      } else {
-        vim_place(app, buffer.head(doc))
-      }
-    } else {
-      vim_place(app, first)
-    }
-    vim_register_done(app)
-    return
-  }
-  buffer.checkpoint(doc)
-  app.vim.changed = true
-  case operator {
-    'd', 'c' => {
-      if linewise {
-        vim_store(app, buffer.range(doc, buffer.line_start(doc, first), range_high), true)
-      } else {
-        vim_store(app, text, false)
-      }
-      vim_register_done(app)
-      if operator == 'c' && linewise {
-        // cc keeps the first line's indentation and the final line break.
-        keep := buffer.line_nonblank(doc, first)
-        if vim_line_empty(doc, first) {
-          keep = buffer.line_start(doc, first)
-        }
-        vim_set_range(doc, keep, vim_text_end(doc, last))
-        _ = buffer.replace(doc, "")
-        vim_start_insert(app, keep, 1, false)
-        return
-      }
-      vim_set_range(doc, range_low, range_high)
-      _ = buffer.replace(doc, "")
-      if operator == 'c' {
-        vim_start_insert(app, range_low, 1, false)
-        return
-      }
-      buffer.checkpoint(doc)
-      if linewise {
-        vim_place(app, buffer.line_nonblank(doc, buffer.boundary(doc, range_low)))
-        if range_low > 0 && range_low >= doc.length {
-          // The last lines went: the cursor goes up to the new last line.
-          vim_place(app, vim_first_nonblank(doc, vim_last_row(doc)))
-        }
-      } else {
-        vim_place(app, range_low)
-      }
-      return
-    }
-    '>', '<' => {
-      vim_set_range(doc, buffer.line_start(doc, first), buffer.line_end(doc, last))
-      _ = buffer.indent_lines_by(doc, operator == '<', 1, indent_width(app), use_tabs(app))
-      buffer.checkpoint(doc)
-      vim_place(app, buffer.line_nonblank(doc, buffer.line_start(doc, first)))
-      return
-    }
-    'Q' => {
-      vim_format_lines(app, first, last)
-      return
-    }
-    _ => {}
-  }
-  // Case operators: ~ toggles, u lowers, U raises.
-  mode: u8 = 0
-  if operator == 'u' {
-    mode = 1
-  } else if operator == 'U' {
-    mode = 2
-  }
-  vim_set_range(doc, range_low, range_high)
-  buffer.change_case(doc, mode)
-  vim_place(app, range_low)
-}
-
-// gq: rewrap the lines first..last (positions) to VimFormatWidth columns.
-// Blank lines separate paragraphs. Each paragraph keeps its first line's
-// indentation and comment leader ("// ", "# ", ...) on every line.
-const VimFormatWidth: usize = 79
-fn vim_format_lines(app: *App, first: usize, last: usize) {
-  doc := vim_doc(app)
-  low := buffer.line_start(doc, first)
-  high := vim_text_end(doc, last)
-  if high <= low { return }
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  source := mem.push_bytes(app.scratch, high - low)
-  buffer.copy_range(doc, low, high, source)
-  output := mem.push_bytes(app.scratch, (high - low) * 2 + 4096)
-  used: usize = 0
-  leader := comment_token(app)
-  at: usize = 0
-  for at < source.len {
-    // One paragraph: consecutive non-blank lines with the first line's prefix.
-    line_end := at
-    for line_end < source.len && source[line_end] != 10 {
-      line_end += 1
-    }
-    if vim_format_blank(source[at..line_end]) {
-      add_text(output, &used, source[at..line_end])
-      if line_end < source.len {
-        add_text(output, &used, "\n")
-      }
-      at = line_end + 1
-      continue
-    }
-    prefix_length := vim_format_prefix(source[at..line_end], leader)
-    prefix: [256]u8
-    if prefix_length > 255 {
-      prefix_length = 255
-    }
-    _ = copy_text(prefix[..], source[at..at + prefix_length])
-    column: usize = 0
-    for at < source.len {
-      line_end = at
-      for line_end < source.len && source[line_end] != 10 {
-        line_end += 1
-      }
-      line := source[at..line_end]
-      if vim_format_blank(line) { break }
-      // A different indentation or comment leader starts a new paragraph,
-      // so code is never folded into a comment or the reverse.
-      if !buffer.equal(vim_format_kind(line, leader), vim_format_kind(prefix[..prefix_length], leader)) {
-        break
-      }
-      word := vim_format_prefix(line, leader)
-      for word < line.len {
-        for word < line.len && (line[word] == ' ' || line[word] == 9) {
-          word += 1
-        }
-        word_end := word
-        for word_end < line.len && line[word_end] != ' ' && line[word_end] != 9 {
-          word_end += 1
-        }
-        if word_end == word { break }
-        if column > 0 && column + 1 + (word_end - word) > VimFormatWidth {
-          add_text(output, &used, "\n")
-          column = 0
-        }
-        if column == 0 {
-          add_text(output, &used, prefix[..prefix_length])
-          column = prefix_length
-        } else {
-          add_text(output, &used, " ")
-          column += 1
-        }
-        add_text(output, &used, line[word..word_end])
-        column += word_end - word
-        word = word_end
-      }
-      at = line_end + 1
-    }
-    if at <= source.len {
-      add_text(output, &used, "\n")
-    }
-  }
-  // The text ends where the range did: drop a newline added after the last line.
-  if used > 0 && output[used - 1] == 10 && source[source.len - 1] != 10 {
-    used -= 1
-  }
-  buffer.checkpoint(doc)
-  vim_set_range(doc, low, high)
-  if !buffer.replace(doc, output[..used]) {
-    status_error(app, "Formatting exceeds document capacity.")
-    return
-  }
-  buffer.checkpoint(doc)
-  app.vim.changed = true
-  last_line := low + used
-  vim_place(app, buffer.line_nonblank(doc, buffer.line_start(doc, last_line)))
-}
-// Indentation plus the comment leader, without the spaces after it.
-fn vim_format_kind(line: []const u8, leader: []const u8) []const u8 {
-  at: usize = 0
-  for at < line.len && (line[at] == ' ' || line[at] == 9) {
-    at += 1
-  }
-  if leader.len > 0 && at + leader.len <= line.len && buffer.equal(line[at..at + leader.len], leader) {
-    at += leader.len
-  }
-  return line[..at]
-}
-fn vim_format_blank(line: []const u8) bool {
-  for byte in line {
-    if byte != ' ' && byte != 9 && byte != 13 { return false }
-  }
-  return true
-}
-// Indentation plus a comment leader and the spaces after it.
-fn vim_format_prefix(line: []const u8, leader: []const u8) usize {
-  at: usize = 0
-  for at < line.len && (line[at] == ' ' || line[at] == 9) {
-    at += 1
-  }
-  if leader.len > 0 && at + leader.len <= line.len && buffer.equal(line[at..at + leader.len], leader) {
-    at += leader.len
-    for at < line.len && line[at] == ' ' {
-      at += 1
-    }
-  }
-  return at
-}
-// p / P. Lines go below or above the cursor line; characters after or at
-// the cursor. The cursor ends on the last pasted character, or the first
-// non-blank of the first pasted line.
-fn vim_put(app: *App, after: bool, count: usize) {
-  doc := vim_doc(app)
-  fetched := vim_fetch(app)
-  defer vim_fetch_release(&fetched)
-  vim_register_done(app)
-  if fetched.text.len == 0 { return }
-  body := fetched.text
-  size := body.len * count
-  if fetched.linewise && body[body.len - 1] != 10 {
-    size += count
-  }
-  reserved := arena_owner.create(size + 2)
-  defer arena_owner.release(reserved)
-  storage := mem.push_bytes(reserved, size + 2)
-  used: usize = 0
-  for copy in 0..count {
-    _ = buffer.copy_bytes(&storage[used], &body[0], body.len)
-    used += body.len
-    if fetched.linewise && body[body.len - 1] != 10 {
-      storage[used] = 10
-      used += 1
-    }
-  }
-  head := buffer.head(doc)
-  buffer.checkpoint(doc)
-  app.vim.changed = true
-  if fetched.linewise {
-    position := buffer.line_start(doc, head)
-    inserted := storage[..used]
-    first_line := position
-    if after {
-      position = buffer.line_end(doc, head)
-      if position < doc.length {
-        position += 1
-        first_line = position
-      } else {
-        // After a last line without a newline: the newline goes first.
-        _ = buffer.move_bytes(&storage[1], &storage[0], used - 1)
-        storage[0] = 10
-        first_line = position + 1
-      }
-    }
-    if !vim_insert_at(doc, position, inserted) {
-      notice(app, "Paste exceeds document capacity.")
-      return
-    }
-    buffer.checkpoint(doc)
-    vim_place(app, buffer.line_nonblank(doc, first_line))
-    return
-  }
-  position := head
-  if after && !vim_line_empty(doc, head) {
-    position = buffer.next(doc, head)
-  }
-  if !vim_insert_at(doc, position, storage[..used]) {
-    notice(app, "Paste exceeds document capacity.")
-    return
-  }
-  buffer.checkpoint(doc)
-  vim_place(app, buffer.previous(doc, position + used))
-}
-// r{char}: replace count characters with the character.
-fn vim_replace_characters(app: *App, character: u32, count: usize) {
-  doc := vim_doc(app)
-  head := buffer.head(doc)
-  ending := vim_text_end(doc, head)
-  high := head
-  for step in 0..count {
-    if high >= ending { return }
-    high = buffer.next(doc, high)
-  }
-  encoded: [4]u8
-  length := vim_encode(character, encoded[..])
-  if character == 13 || character == 10 {
-    encoded[0] = 10
-    length = 1
-  }
-  reserved := arena_owner.create(length * count + 1)
-  defer arena_owner.release(reserved)
-  payload := mem.push_bytes(reserved, length * count + 1)
-  used: usize = 0
-  repeats := count
-  if length == 1 && encoded[0] == 10 {
-    repeats = 1
-  }
-  for _ in 0..repeats {
-    buffer.copy(payload[used..], encoded[..length])
-    used += length
-  }
-  buffer.checkpoint(doc)
-  vim_set_range(doc, head, high)
-  _ = buffer.replace(doc, payload[..used])
-  buffer.checkpoint(doc)
-  app.vim.changed = true
-  if encoded[0] == 10 && length == 1 {
-    vim_place(app, head + 1)
-  } else {
-    vim_place(app, buffer.previous(doc, head + used))
-  }
-}
-// J: join count lines (at least two) with single spaces.
-fn vim_join(app: *App, count: usize) {
-  doc := vim_doc(app)
-  head := buffer.head(doc)
-  row := buffer.row_at(doc, head)
-  last_row := row + count - 1
-  if count < 2 {
-    last_row = row + 1
-  }
-  if last_row > vim_last_row(doc) {
-    last_row = vim_last_row(doc)
-  }
-  if last_row == row { return }
-  // The cursor ends where the last line was joined: before its text,
-  // which the join keeps after stripping the indentation.
-  last_start := buffer.row_start(doc, last_row)
-  tail := vim_text_end(doc, last_start) - buffer.line_nonblank(doc, last_start)
-  if vim_line_empty(doc, last_start) {
-    tail = 0
-  }
-  buffer.checkpoint(doc)
-  vim_set_range(doc, buffer.row_start(doc, row), last_start)
-  buffer.join_lines(doc)
-  buffer.checkpoint(doc)
-  app.vim.changed = true
-  ending := vim_text_end(doc, buffer.row_start(doc, row))
-  joined := ending - tail
-  if tail > 0 && joined > buffer.row_start(doc, row) {
-    joined -= 1
-  }
-  vim_place(app, joined)
-}
-// gJ: join count lines (at least two) without touching their whitespace.
-// The cursor ends where the last line's text was joined on.
-fn vim_join_raw(app: *App, count: usize) {
-  doc := vim_doc(app)
-  row := buffer.row_at(doc, buffer.head(doc))
-  last_row := row + count - 1
-  if count < 2 {
-    last_row = row + 1
-  }
-  if last_row > vim_last_row(doc) {
-    last_row = vim_last_row(doc)
-  }
-  if last_row == row { return }
-  last_start := buffer.row_start(doc, last_row)
-  tail := vim_text_end(doc, last_start) - last_start
-  buffer.checkpoint(doc)
-  current := last_row
-  for current > row {
-    start := buffer.row_start(doc, current)
-    low := vim_text_end(doc, buffer.row_start(doc, current - 1))
-    vim_set_range(doc, low, start)
-    _ = buffer.replace(doc, "")
-    current -= 1
-  }
-  buffer.checkpoint(doc)
-  app.vim.changed = true
-  vim_place(app, vim_text_end(doc, buffer.row_start(doc, row)) - tail)
-}
-// ~: toggle the case of count characters and move past them.
-fn vim_toggle_case(app: *App, count: usize) {
-  doc := vim_doc(app)
-  head := buffer.head(doc)
-  ending := vim_text_end(doc, head)
-  high := head
-  for step in 0..count {
-    if high >= ending { break }
-    high = buffer.next(doc, high)
-  }
-  if high == head { return }
-  vim_set_range(doc, head, high)
-  buffer.change_case(doc, 0)
-  app.vim.changed = true
-  vim_place(app, high)
-}
-// Ctrl-a / Ctrl-x: add to the number at or after the cursor on its line,
-// leaving the cursor on its last digit.
-fn vim_increment(app: *App, amount: usize, decrease: bool) {
-  doc := vim_doc(app)
-  if doc != app.documents.current { return }
-  head := buffer.head(doc)
-  doc.secondary.count = 0
-  doc.anchor = head
-  doc.cursor = buffer.next(doc, head)
-  revision := doc.revision
-  increment_selections(app, amount, decrease)
-  if doc.revision != revision {
-    app.vim.changed = true
-    vim_place(app, buffer.previous(doc, doc.cursor))
-  } else {
-    vim_place(app, head)
-  }
-}
-// o / O: open a line with the current indentation and start inserting.
-fn vim_open_line(app: *App, above: bool, count: usize) {
-  doc := vim_doc(app)
-  head := buffer.head(doc)
-  beginning := buffer.line_start(doc, head)
-  indent_end := beginning
-  for indent_end < doc.length && (buffer.byte_at(doc, indent_end) == ' ' || buffer.byte_at(doc, indent_end) == 9) {
-    indent_end += 1
-  }
-  indent: [256]u8
-  indent_length := indent_end - beginning
-  if indent_length > 255 {
-    indent_length = 255
-  }
-  _ = buffer.copy_bytes(&indent[1], buffer.pointer(doc, beginning, beginning + indent_length), indent_length)
-  indent[0] = 10
-  buffer.checkpoint(doc)
-  position: usize = 0
-  if above {
-    // indent + newline at the line start; insert after the indentation.
-    indent[indent_length + 1] = 10
-    if !vim_insert_at(doc, beginning, indent[1..indent_length + 2]) { return }
-    position = beginning + indent_length
-  } else {
-    ending := buffer.line_end(doc, head)
-    if !vim_insert_at(doc, ending, indent[..indent_length + 1]) { return }
-    position = ending + indent_length + 1
-  }
-  vim_start_insert(app, position, count, true)
-}
-// Escape from insert: repeat the inserted text for 3ihi or 3o.
-// Replace mode typing: overwrite the character under the cursor, or append
-// at a line end, remembering what was replaced.
-fn vim_replace_text(app: *App, text: []const u8) {
-  doc := vim_doc(app)
-  if doc.secondary.count != 0 || doc.anchor != doc.cursor {
-    changed(app, text)
-    return
-  }
-  at := doc.cursor
-  ending := vim_text_end(doc, at)
-  record := VimReplaced{ inserted: #cast(u8, text.len) }
-  high := at
-  if at < ending {
-    high = buffer.next(doc, at)
-    if high - at > 4 || text.len > 255 {
-      high = at
-    } else {
-      buffer.copy_range(doc, at, high, record.original[..])
-      record.original_length = #cast(u8, high - at)
-    }
-  }
-  vim_set_range(doc, at, high)
-  if !buffer.replace(doc, text) { return }
-  doc.anchor = at + text.len
-  doc.cursor = doc.anchor
-  if app.vim.replaced_count < app.vim.replaced.len {
-    app.vim.replaced[app.vim.replaced_count] = record
-    app.vim.replaced_count += 1
-  }
-}
-// Backspace in Replace mode restores the last replaced character; before
-// any typing it only moves left, as in Vim.
-fn vim_replace_backspace(app: *App) {
-  doc := vim_doc(app)
-  if app.vim.replaced_count == 0 || doc.anchor != doc.cursor {
-    if doc.cursor > buffer.line_start(doc, doc.cursor) {
-      position := buffer.previous(doc, doc.cursor)
-      doc.anchor = position
-      doc.cursor = position
-    }
-    return
-  }
-  app.vim.replaced_count -= 1
-  record := app.vim.replaced[app.vim.replaced_count]
-  at := doc.cursor
-  inserted := #cast(usize, record.inserted)
-  if inserted > at { return }
-  vim_set_range(doc, at - inserted, at)
-  if !buffer.replace(doc, record.original[..record.original_length]) { return }
-  doc.anchor = at - inserted
-  doc.cursor = doc.anchor
-}
-fn vim_insert_finish(app: *App) {
-  app.vim.replacing = false
-  app.vim.replaced_count = 0
-  doc := vim_doc(app)
-  count := app.vim.insert_count
-  app.vim.insert_count = 0
-  if count < 2 || doc.secondary.count != 0 { return }
-  start := app.vim.insert_start
-  if doc.cursor < start || doc.anchor != doc.cursor { return }
-  // 3o repeats the whole opened line, indentation included.
-  if app.vim.insert_lines {
-    start = buffer.line_start(doc, start)
-  }
-  typed := doc.cursor - start
-  if typed > 65536 || (typed == 0 && !app.vim.insert_lines) { return }
-  piece := typed
-  if app.vim.insert_lines {
-    piece = typed + 1
-  }
-  reserved := arena_owner.create(piece * (count - 1) + 1)
-  defer arena_owner.release(reserved)
-  payload := mem.push_bytes(reserved, piece * (count - 1) + 1)
-  used: usize = 0
-  for copy in 1..count {
-    if app.vim.insert_lines {
-      payload[used] = 10
-      used += 1
-    }
-    if typed > 0 {
-      _ = buffer.copy_bytes(&payload[used], buffer.pointer(doc, start, start + typed), typed)
-    }
-    used += typed
-  }
-  _ = vim_insert_at(doc, doc.cursor, payload[..used])
-}
-
-// ---------------------------------------------------------------------------
 // `.` repeat recording
 
 fn vim_record_event(recording: *VimRecording, key: u32, modifiers: u16, character: u32, text: []const u8) {
@@ -1342,136 +139,136 @@ fn vim_record_event(recording: *VimRecording, key: u32, modifiers: u16, characte
 // Called for every key event: a key that starts a command from rest opens a
 // fresh recording.
 fn vim_record_key(app: *App, key: u32, modifiers: u16) {
-  if !app.config.vim_keys || app.vim.replaying || app.prompt_state.panel != .None { return }
-  if !app.vim.recording && vim_idle(app) {
-    app.vim.recording = true
-    app.vim.changed = false
-    app.vim.candidate.count = 0
-    app.vim.candidate.text_used = 0
-    app.vim.candidate.overflow = false
-    app.vim.visual_cut = 0
+  if !app.config.vim_keys || vim_state(app).replaying || (app.prompt_state.panel != .None && !target_is_explorer(app)) { return }
+  if !vim_state(app).recording && vim_idle(app) {
+    vim_state(app).recording = true
+    vim_state(app).changed = false
+    vim_state(app).candidate.count = 0
+    vim_state(app).candidate.text_used = 0
+    vim_state(app).candidate.overflow = false
+    vim_state(app).visual_cut = 0
   }
-  if app.vim.recording {
-    vim_record_event(&app.vim.candidate, key, modifiers, vim_character(app, key, modifiers), "")
+  if vim_state(app).recording {
+    vim_record_event(&vim_state(app).candidate, key, modifiers, vim_character(app, key, modifiers), "")
   }
 }
 fn vim_record_text(app: *App, text: []const u8) {
-  if app.config.vim_keys && app.vim.recording && !app.vim.replaying {
-    vim_record_event(&app.vim.candidate, 0, 0, 0, text)
+  if app.config.vim_keys && vim_state(app).recording && !vim_state(app).replaying {
+    vim_record_event(&vim_state(app).candidate, 0, 0, 0, text)
   }
 }
 // After each key: a command that finished keeps its recording as the change
 // for `.` when it edited text.
 fn vim_settle(app: *App) {
-  if !app.config.vim_keys || app.vim.replaying || !app.vim.recording { return }
+  if !app.config.vim_keys || vim_state(app).replaying || !vim_state(app).recording { return }
   if !vim_idle(app) { return }
-  app.vim.recording = false
-  if !app.vim.changed || app.vim.candidate.overflow || app.vim.candidate.count == 0 { return }
+  vim_state(app).recording = false
+  if !vim_state(app).changed || vim_state(app).candidate.overflow || vim_state(app).candidate.count == 0 { return }
   // Leading count digits become the default count; `.` with a count overrides it.
   skip: usize = 0
   count: usize = 0
-  for skip < app.vim.candidate.count {
-    event := &app.vim.candidate.events[skip]
+  for skip < vim_state(app).candidate.count {
+    event := &vim_state(app).candidate.events[skip]
     if event.text_length != 0 || event.character < '0' || event.character > '9' || (event.character == '0' && skip == 0) {
       break
     }
     count = count * 10 + (event.character - '0')
     skip += 1
   }
-  app.vim.dot_visual = false
-  if app.vim.visual_cut > 0 {
+  vim_state(app).dot_visual = false
+  if vim_state(app).visual_cut > 0 {
     // Replay from the change key on, over a region rebuilt at the cursor.
-    if app.vim.visual_mode == .VisualBlock { return }
-    skip = app.vim.visual_cut - 1
+    if vim_state(app).visual_mode == .VisualBlock { return }
+    skip = vim_state(app).visual_cut - 1
     count = 0
-    app.vim.dot_visual = true
-    app.vim.dot_visual_mode = app.vim.visual_mode
-    app.vim.dot_visual_lines = app.vim.visual_lines
-    app.vim.dot_visual_chars = app.vim.visual_chars
+    vim_state(app).dot_visual = true
+    vim_state(app).dot_visual_mode = vim_state(app).visual_mode
+    vim_state(app).dot_visual_lines = vim_state(app).visual_lines
+    vim_state(app).dot_visual_chars = vim_state(app).visual_chars
   }
-  dot := &app.vim.dot
+  dot := &vim_state(app).dot
   dot.count = 0
   dot.text_used = 0
   dot.overflow = false
-  for index in skip..app.vim.candidate.count {
-    event := app.vim.candidate.events[index]
-    text := app.vim.candidate.text[event.text_start..event.text_start + event.text_length]
+  for index in skip..vim_state(app).candidate.count {
+    event := vim_state(app).candidate.events[index]
+    text := vim_state(app).candidate.text[event.text_start..event.text_start + event.text_length]
     vim_record_event(dot, event.key, event.modifiers, event.character, text)
   }
-  app.vim.dot_count = count
+  vim_state(app).dot_count = count
 }
 // Remember the visual region's size each time a visual-mode key runs; the
 // last one before visual mode ends is the change `.` repeats.
 fn vim_visual_note(app: *App) {
-  if !app.vim.recording || app.vim.replaying || app.vim.candidate.count == 0 { return }
+  if !vim_state(app).recording || vim_state(app).replaying || vim_state(app).candidate.count == 0 { return }
   doc := vim_doc(app)
-  low := app.vim.anchor
-  high := app.vim.head
+  low := vim_state(app).anchor
+  high := vim_state(app).head
   if low > high {
-    low = app.vim.head
-    high = app.vim.anchor
+    low = vim_state(app).head
+    high = vim_state(app).anchor
   }
-  app.vim.visual_cut = app.vim.candidate.count
-  app.vim.visual_mode = app.vim.mode
-  app.vim.visual_lines = buffer.row_at(doc, high) - buffer.row_at(doc, low) + 1
+  vim_state(app).visual_cut = vim_state(app).candidate.count
+  vim_state(app).visual_mode = vim_state(app).mode
+  vim_state(app).visual_lines = buffer.row_at(doc, high) - buffer.row_at(doc, low) + 1
   // Charwise on one line: characters covered; across lines: the end column.
-  if app.vim.visual_lines == 1 {
+  if vim_state(app).visual_lines == 1 {
     chars: usize = 1
     at := low
     for at < high {
       at = buffer.next(doc, at)
       chars += 1
     }
-    app.vim.visual_chars = chars
+    vim_state(app).visual_chars = chars
   } else {
-    app.vim.visual_chars = high - buffer.line_start(doc, high) + 1
+    vim_state(app).visual_chars = high - buffer.line_start(doc, high) + 1
   }
 }
 // Select, from the cursor, a region the size of the last visual change.
 fn vim_visual_region(app: *App) {
   doc := vim_doc(app)
   anchor := vim_head(app)
-  row := buffer.row_at(doc, anchor) + app.vim.dot_visual_lines - 1
+  row := buffer.row_at(doc, anchor) + vim_state(app).dot_visual_lines - 1
   if row >= doc.line_count {
     row = doc.line_count - 1
   }
   head := anchor
-  if app.vim.dot_visual_mode == .VisualLine {
+  if vim_state(app).dot_visual_mode == .VisualLine {
     head = buffer.row_start(doc, row)
-  } else if app.vim.dot_visual_lines == 1 {
-    for step in 1..app.vim.dot_visual_chars {
+  } else if vim_state(app).dot_visual_lines == 1 {
+    for step in 1..vim_state(app).dot_visual_chars {
       next := buffer.next(doc, head)
       if next >= buffer.line_end(doc, anchor) { break }
       head = next
     }
   } else {
     start := buffer.row_start(doc, row)
-    head = start + app.vim.dot_visual_chars - 1
+    head = start + vim_state(app).dot_visual_chars - 1
     if head >= buffer.line_end(doc, start) {
       head = buffer.line_end(doc, start)
     }
     head = vim_clamp(doc, head)
   }
-  app.vim.mode = app.vim.dot_visual_mode
-  app.vim.anchor = anchor
-  app.vim.head = head
+  vim_state(app).mode = vim_state(app).dot_visual_mode
+  vim_state(app).anchor = anchor
+  vim_state(app).head = head
   vim_select(app)
 }
 fn vim_repeat(app: *App, typography: *Typography) {
-  app.vim.recording = false
-  count := app.vim.count
-  app.vim.count = 0
+  vim_state(app).recording = false
+  count := vim_state(app).count
+  vim_state(app).count = 0
   if count == 0 {
-    count = app.vim.dot_count
+    count = vim_state(app).dot_count
   }
-  dot := &app.vim.dot
+  dot := &vim_state(app).dot
   if dot.count == 0 { return }
   saved_character := app.input_state.character
-  if app.vim.dot_visual {
+  if vim_state(app).dot_visual {
     vim_visual_region(app)
   }
-  app.vim.replaying = true
-  app.vim.count = count
+  vim_state(app).replaying = true
+  vim_state(app).count = count
   for index in 0..dot.count {
     event := dot.events[index]
     if event.key != 0 {
@@ -1481,10 +278,10 @@ fn vim_repeat(app: *App, typography: *Typography) {
       text_input(app, dot.text[event.text_start..event.text_start + event.text_length])
     }
   }
-  app.vim.replaying = false
+  vim_state(app).replaying = false
   app.input_state.character = saved_character
   // Insert-ending escape is part of the recording; stay in normal mode.
-  app.vim.count = 0
+  vim_state(app).count = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,11 +289,11 @@ fn vim_repeat(app: *App, typography: *Typography) {
 
 // Escape in normal or visual mode: drop pending state and leave visual.
 fn vim_escape(app: *App) {
-  app.vim.count = 0
-  app.vim.operator = 0
-  app.vim.operator_count = 0
-  app.vim.operator_g = false
-  app.vim.pending = 0
+  vim_state(app).count = 0
+  vim_state(app).operator = 0
+  vim_state(app).operator_count = 0
+  vim_state(app).operator_g = false
+  vim_state(app).pending = 0
   vim_register_done(app)
   if vim_visual(app) {
     vim_leave_visual(app)
@@ -1508,7 +305,7 @@ fn vim_after_search(app: *App) {
   doc := vim_doc(app)
   target := buffer.start(doc)
   if vim_visual(app) {
-    app.vim.head = target
+    vim_state(app).head = target
     vim_select(app)
   } else {
     vim_place(app, target)
@@ -1521,15 +318,15 @@ fn vim_after_search(app: *App) {
 // Guides observe pending Vim state; they never become Helix prompt panels.
 fn vim_menu_prefix(app: *const App) u32 {
   if !app.config.vim_keys || app.view.insert || app.prompt_state.panel != .None { return 0 }
-  pending := app.vim.pending
+  pending := vim_state_const(app).pending
   if pending == 'g' || pending == 'z' || pending == 'Z' || pending == 'i' || pending == 'a' {
     return pending
   }
   return 0
 }
 fn vim_menu_context(app: *const App) u32 {
-  if app.vim.operator != 0 { return 2 }
-  if app.vim.mode != .Normal { return 1 }
+  if vim_state_const(app).operator != 0 { return 2 }
+  if vim_state_const(app).mode != .Normal { return 1 }
   return 0
 }
 
@@ -1539,19 +336,31 @@ fn vim_key(app: *App, typography: *Typography, key: u32, modifiers: u16) bool {
   // The captured count belongs only to a live operator. Clear it on every
   // completion/cancellation path, while retaining it across pending prefixes.
   defer {
-    if app.vim.operator == 0 {
-      app.vim.operator_count = 0
-      app.vim.operator_g = false
+    if vim_state(app).operator == 0 {
+      vim_state(app).operator_count = 0
+      vim_state(app).operator_g = false
     }
   }
-  if app.view.insert { return vim_insert_key(app, key, modifiers) }
+  if active_target(app).insert.* { return vim_insert_key(app, key, modifiers) }
   doc := vim_doc(app)
   if (modifiers & ModCtrl) != 0 { return vim_control(app, typography, key) }
+  if (modifiers & ModAlt) != 0 && (key == KeyUp || key == KeyDown) {
+    if (modifiers & ModShift) != 0 {
+      duplicate_lines(app, key == KeyDown)
+    } else {
+      move_lines(app, key == KeyDown)
+    }
+    if vim_visual(app) {
+      vim_state(app).anchor = doc.anchor
+      vim_state(app).head = buffer.head(doc)
+    }
+    return true
+  }
   character := vim_character(app, key, modifiers)
-  if key == KeyDelete && app.vim.pending == 0 {
+  if key == KeyDelete && vim_state(app).pending == 0 {
     character = 'x'
   }
-  if app.vim.pending != 0 {
+  if vim_state(app).pending != 0 {
     vim_pending(app, typography, character, key)
     return true
   }
@@ -1559,18 +368,18 @@ fn vim_key(app: *App, typography: *Typography, key: u32, modifiers: u16) bool {
   if character == 0 && key != KeyLeft && key != KeyRight && key != KeyUp && key != KeyDown && key != KeyHome && key != KeyEnd && key != KeyReturn && key != KeyBackspace {
     return key != KeyTab && key < 1073741881
   }
-  if (character >= '1' && character <= '9') || (character == '0' && app.vim.count > 0) {
-    if app.vim.count < 100000 {
-      app.vim.count = app.vim.count * 10 + (character - '0')
+  if (character >= '1' && character <= '9') || (character == '0' && vim_state(app).count > 0) {
+    if vim_state(app).count < 100000 {
+      vim_state(app).count = vim_state(app).count * 10 + (character - '0')
     }
     return true
   }
   if character == ' ' && vim_idle(app) { return false }
   if character == ':' {
-    app.vim.count = 0
+    vim_state(app).count = 0
     // As in Vim, : from visual mode records the area and starts the command
     // line with its range, so :s covers every selected line.
-    if vim_visual(app) && app.vim.operator == 0 {
+    if vim_visual(app) && vim_state(app).operator == 0 {
       vim_leave_visual(app)
       panel(app, .Commands)
       app.prompt_state.length = copy_text(app.prompt_state.text[..], "'<,'>")
@@ -1578,7 +387,7 @@ fn vim_key(app: *App, typography: *Typography, key: u32, modifiers: u16) bool {
     }
     return false
   }
-  if app.vim.operator != 0 {
+  if vim_state(app).operator != 0 {
     vim_operator_key(app, typography, character, key)
     return true
   }
@@ -1590,16 +399,20 @@ fn vim_key(app: *App, typography: *Typography, key: u32, modifiers: u16) bool {
   return true
 }
 fn vim_take_count(app: *App) usize {
-  count := app.vim.count
-  app.vim.count = 0
+  count := vim_state(app).count
+  vim_state(app).count = 0
   if count == 0 { return 1 }
   return count
 }
 // Insert mode: Ctrl-w and Ctrl-u delete backward like Vim; other keys are
 // DNA's insert keys.
 fn vim_insert_key(app: *App, key: u32, modifiers: u16) bool {
-  if app.vim.replacing && key == KeyBackspace && (modifiers & ModCtrlAlt) == 0 {
+  if vim_state(app).replacing && key == KeyBackspace && (modifiers & ModCtrlAlt) == 0 {
     vim_replace_backspace(app)
+    return true
+  }
+  if (modifiers & ModCtrl) != 0 && (modifiers & ModAlt) == 0 && (key == KeyT || key == KeyD) {
+    insert_shift_line(app, key == KeyD)
     return true
   }
   if (modifiers & ModCtrl) == 0 || (key != KeyW && key != KeyU) { return false }
@@ -1645,11 +458,11 @@ fn vim_control(app: *App, typography: *Typography, key: u32) bool {
     return true
   }
   if key == KeyD || key == KeyU || key == KeyF || key == KeyB {
-    app.input_state.repeat_count = app.vim.count
-    app.vim.count = 0
+    app.input_state.repeat_count = vim_state(app).count
+    vim_state(app).count = 0
     page_motion(app, typography, key == KeyD || key == KeyF, key == KeyD || key == KeyU)
     if vim_visual(app) {
-      app.vim.head = doc.cursor
+      vim_state(app).head = doc.cursor
       vim_select(app)
     } else {
       vim_place(app, doc.cursor)
@@ -1678,29 +491,29 @@ fn vim_control(app: *App, typography: *Typography, key: u32) bool {
 }
 // Keys that complete a pending prefix.
 fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
-  pending := app.vim.pending
-  app.vim.pending = 0
+  pending := vim_state(app).pending
+  vim_state(app).pending = 0
   doc := vim_doc(app)
   if character == 0 && !(pending == 'r' && key == KeyReturn) {
     // Escape or a non-character key cancels the prefix.
-    app.vim.operator = 0
-    app.vim.count = 0
+    vim_state(app).operator = 0
+    vim_state(app).count = 0
     return
   }
   case pending {
     '"' => {
-      app.vim.register_append = false
+      vim_state(app).register_append = false
       if character >= 'a' && character <= 'z' {
-        app.vim.register = #cast(usize, (character - 'a')) + 1
+        vim_state(app).register = #cast(usize, (character - 'a')) + 1
       } else if character >= 'A' && character <= 'Z' {
-        app.vim.register = #cast(usize, (character - 'A')) + 1
-        app.vim.register_append = true
+        vim_state(app).register = #cast(usize, (character - 'A')) + 1
+        vim_state(app).register_append = true
       } else if character == '_' {
-        app.vim.register = VimBlackHole
+        vim_state(app).register = VimBlackHole
       } else {
-        app.vim.register = 0
+        vim_state(app).register = 0
       }
-      app.vim.register_set = true
+      vim_state(app).register_set = true
       return
     }
     'r' => {
@@ -1716,7 +529,7 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
         low := buffer.start(doc)
         buffer.checkpoint(doc)
         _ = buffer.replace_characters(doc, encoded[..length])
-        app.vim.changed = true
+        vim_state(app).changed = true
         vim_leave_visual(app)
         vim_place(app, vim_clamp(doc, low))
         return
@@ -1725,13 +538,13 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
       return
     }
     'f', 't', 'F', 'T' => {
-      app.vim.find_kind = pending
-      app.vim.find_length = vim_encode(character, app.vim.find_text[..])
+      vim_state(app).find_kind = pending
+      vim_state(app).find_length = vim_encode(character, vim_state(app).find_text[..])
       count := vim_take_count(app)
-      if app.vim.operator != 0 && app.vim.operator_count > 0 {
-        count *= app.vim.operator_count
+      if vim_state(app).operator != 0 && vim_state(app).operator_count > 0 {
+        count *= vim_state(app).operator_count
       }
-      movement := vim_find(doc, vim_head(app), pending, app.vim.find_text[..app.vim.find_length], count, false)
+      movement := vim_find(doc, vim_head(app), pending, vim_state(app).find_text[..vim_state(app).find_length], count, false)
       vim_finish_motion(app, movement)
       return
     }
@@ -1744,7 +557,7 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
       } else if character >= 'A' && character <= 'Z' {
         vim_file_mark_set(app, character - 'A')
       }
-      app.vim.count = 0
+      vim_state(app).count = 0
       return
     }
     '`', 39 => {
@@ -1764,7 +577,7 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
         movement.valid = vim_last_jump(app, &movement.target)
       } else if character >= 'A' && character <= 'Z' {
         if !vim_file_mark_target(app, character - 'A', &movement.target) {
-          app.vim.operator = 0
+          vim_state(app).operator = 0
           return
         }
         doc = vim_doc(app)
@@ -1774,7 +587,7 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
         movement.target = buffer.line_nonblank(doc, movement.target)
         movement.linewise = true
       }
-      if movement.valid && app.vim.operator == 0 && !vim_visual(app) {
+      if movement.valid && vim_state(app).operator == 0 && !vim_visual(app) {
         jump_push(app)
       }
       vim_finish_motion(app, movement)
@@ -1789,7 +602,7 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
       return
     }
     '@' => {
-      slot := app.vim.last_macro
+      slot := vim_state(app).last_macro
       if character >= 'a' && character <= 'z' {
         slot = #cast(usize, (character - 'a')) + 1
       } else if character >= 'A' && character <= 'Z' {
@@ -1798,7 +611,7 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
         slot = VimRepeatEx
       } else if character != '@' { return }
       if slot == 0 { return }
-      app.vim.last_macro = slot
+      vim_state(app).last_macro = slot
       if slot == VimRepeatEx {
         vim_repeat_ex(app, typography, vim_take_count(app))
         return
@@ -1819,9 +632,24 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
         'b', '-' => {
           view_key(app, typography, KeyB)
         }
+        'c' => {
+          fold_close(app)
+        }
+        'o' => {
+          fold_open(app)
+        }
+        'a' => {
+          fold_toggle(app)
+        }
+        'M' => {
+          fold_all(app)
+        }
+        'R' => {
+          unfold_all(app)
+        }
         _ => {}
       }
-      if app.explorer.vim_borrowed {
+      if target_is_explorer(app) {
         app.prompt_state.panel = .Directory
       } else {
         app.prompt_state.panel = .None
@@ -1829,7 +657,7 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
       return
     }
     'Z' => {
-      if app.explorer.vim_borrowed {
+      if target_is_explorer(app) {
         if character == 'Z' {
           explorer_preview(app)
         } else if character == 'Q' {
@@ -1859,54 +687,54 @@ fn vim_pending(app: *App, typography: *Typography, character: u32, key: u32) {
 fn vim_g_key(app: *App, typography: *Typography, character: u32, key: u32) {
   // Draft rows have no owning file slot or language server. Editing g motions
   // still run, but file/buffer/LSP actions must not escape the borrowed draft.
-  if app.explorer.vim_borrowed && (character == 'd' || character == 'D' || character == 'y' || character == 'r' || character == 'i' || character == 't' || character == 'T') {
-    app.vim.count = 0
+  if target_is_explorer(app) && (character == 'd' || character == 'D' || character == 'y' || character == 'r' || character == 'i' || character == 't' || character == 'T') {
+    vim_state(app).count = 0
     return
   }
   // g& repeats the last :s on every line with its flags: :%s//~/&.
-  if character == '&' && app.vim.operator == 0 && !vim_visual(app) {
-    app.vim.count = 0
+  if character == '&' && vim_state(app).operator == 0 && !vim_visual(app) {
+    vim_state(app).count = 0
     _ = vim_ex_command(app, typography, "%s//~/&")
     return
   }
   if character == 'q' {
-    if app.vim.operator == 'Q' {
+    if vim_state(app).operator == 'Q' {
       vim_line_operator(app, 'Q')
       return
     }
-    if app.vim.operator == 0 && vim_visual(app) {
+    if vim_state(app).operator == 0 && vim_visual(app) {
       vim_visual_operator(app, 'Q')
       return
     }
-    app.vim.operator = 'Q'
-    app.vim.operator_g = true
-    app.vim.operator_count = vim_take_count(app)
+    vim_state(app).operator = 'Q'
+    vim_state(app).operator_g = true
+    vim_state(app).operator_count = vim_take_count(app)
     buffer.checkpoint(vim_doc(app))
     return
   }
   if character == '~' || character == 'u' || character == 'U' {
-    if app.vim.operator == character && app.vim.operator_g {
+    if vim_state(app).operator == character && vim_state(app).operator_g {
       // g~~ / guu / gUU: the whole line.
       vim_line_operator(app, character)
       return
     }
-    if app.vim.operator == 0 && vim_visual(app) {
+    if vim_state(app).operator == 0 && vim_visual(app) {
       vim_visual_operator(app, character)
       return
     }
-    app.vim.operator = character
-    app.vim.operator_g = true
-    app.vim.operator_count = vim_take_count(app)
+    vim_state(app).operator = character
+    vim_state(app).operator_g = true
+    vim_state(app).operator_count = vim_take_count(app)
     return
   }
-  if app.vim.operator == 0 && !vim_visual(app) {
+  if vim_state(app).operator == 0 && !vim_visual(app) {
     case character {
       'v' => {
-        if app.vim.last_valid {
-          app.vim.mode = app.vim.last_mode
-          app.vim.anchor = vim_clamp(vim_doc(app), app.vim.last_anchor)
-          app.vim.head = vim_clamp(vim_doc(app), app.vim.last_head)
-          app.vim.recording = false
+        if vim_state(app).last_valid {
+          vim_state(app).mode = vim_state(app).last_mode
+          vim_state(app).anchor = vim_clamp(vim_doc(app), vim_state(app).last_anchor)
+          vim_state(app).head = vim_clamp(vim_doc(app), vim_state(app).last_head)
+          vim_state(app).recording = false
           vim_select(app)
         }
         return
@@ -1931,14 +759,14 @@ fn vim_g_key(app: *App, typography: *Typography, character: u32, key: u32) {
       _ => {}
     }
   }
-  typed := app.vim.count > 0 || app.vim.operator_count > 0
-  count := app.vim.operator_count
+  typed := vim_state(app).count > 0 || vim_state(app).operator_count > 0
+  count := vim_state(app).operator_count
   if count == 0 {
     count = 1
   }
   count *= vim_take_count(app)
-  movement := vim_motion(app, typography, character, key, count, typed, true, app.vim.operator != 0)
-  if app.vim.operator != 0 {
+  movement := vim_motion(app, typography, character, key, count, typed, true, vim_state(app).operator != 0)
+  if vim_state(app).operator != 0 {
     vim_apply_motion(app, movement)
     return
   }
@@ -1964,12 +792,14 @@ fn vim_marks_show(app: *App) {
     buffer.copy_range(doc, low, high, line[..])
     add_text(output, &used, line[..high - low])
   }
-  for index in 0..26 {
-    mark := &app.vim_session.file_marks[index]
-    if !mark.set { continue }
-    vim_marks_row(output, &used, [#cast(u8, 'A' + index)], mark.row, mark.column)
-    shown: [4096]u8
-    add_text(output, &used, display_path(app, mark.path[..mark.path_length], shown[..]))
+  if app.vim_session.file_marks.len == 26 {
+    for index in 0..26 {
+      mark := &app.vim_session.file_marks[index]
+      if !mark.set { continue }
+      vim_marks_row(output, &used, [#cast(u8, 'A' + index)], mark.row, mark.column)
+      shown: [4096]u8
+      add_text(output, &used, display_path(app, mark.path[..mark.path_length], shown[..]))
+    }
   }
   app.prompt_state.message_length = used
   app.prompt_state.panel = .Message
@@ -1996,6 +826,7 @@ fn vim_file_mark_set(app: *App, index: usize) {
     status_error(app, "File marks need a file; save the buffer first.")
     return
   }
+  if !vim_file_marks_ensure(app) { return }
   doc := vim_doc(app)
   head := vim_head(app)
   mark := &app.vim_session.file_marks[index]
@@ -2007,6 +838,10 @@ fn vim_file_mark_set(app: *App, index: usize) {
 // The position of file mark index, opening its file first when it is not
 // the current one. False (with a message) when there is nowhere to go.
 fn vim_file_mark_target(app: *App, index: usize, target: *usize) bool {
+  if app.vim_session.file_marks.len != 26 {
+    status_error(app, "E20: Mark not set")
+    return false
+  }
   mark := &app.vim_session.file_marks[index]
   if !mark.set {
     status_error(app, "E20: Mark not set")
@@ -2014,7 +849,7 @@ fn vim_file_mark_target(app: *App, index: usize, target: *usize) bool {
   }
   path := mark.path[..mark.path_length]
   if !buffer.equal(files.name(app.documents.file), path) {
-    if app.vim.operator != 0 {
+    if vim_state(app).operator != 0 {
       status_error(app, "E20: Mark not set")
       return false
     }
@@ -2051,41 +886,41 @@ fn vim_last_jump(app: *App, target: *usize) bool {
 fn vim_finish_motion(app: *App, movement: VimMotion) {
   if !movement.valid {
     macro_fail(app)
-    if app.vim.operator != 0 {
-      app.vim.operator = 0
-      app.vim.operator_g = false
+    if vim_state(app).operator != 0 {
+      vim_state(app).operator = 0
+      vim_state(app).operator_g = false
     }
     return
   }
-  if app.vim.operator != 0 {
+  if vim_state(app).operator != 0 {
     vim_apply_motion(app, movement)
     return
   }
-  goal := app.vim.goal
-  goal_valid := app.vim.goal_valid
+  goal := vim_state(app).goal
+  goal_valid := vim_state(app).goal_valid
   doc := vim_doc(app)
   if vim_visual(app) {
     target := movement.target
-    if app.vim.mode != .VisualBlock {
+    if vim_state(app).mode != .VisualBlock {
       target = vim_clamp(doc, target)
     }
-    app.vim.head = target
+    vim_state(app).head = target
     vim_select(app)
-    app.vim.goal_valid = false
+    vim_state(app).goal_valid = false
   } else {
     vim_place(app, movement.target)
   }
   if movement.vertical {
-    app.vim.goal = goal
-    app.vim.goal_valid = goal_valid
+    vim_state(app).goal = goal
+    vim_state(app).goal_valid = goal_valid
   }
 }
 // Apply the pending operator over a motion, with Vim's exclusive-motion
 // adjustments. The caller turns cw into ce first.
 fn vim_apply_motion(app: *App, movement: VimMotion) {
-  operator := app.vim.operator
-  app.vim.operator = 0
-  app.vim.operator_g = false
+  operator := vim_state(app).operator
+  vim_state(app).operator = 0
+  vim_state(app).operator_g = false
   if !movement.valid {
     vim_register_done(app)
     return
@@ -2123,13 +958,13 @@ fn vim_apply_motion(app: *App, movement: VimMotion) {
 // dd cc yy >> << g~~ guu gUU: count whole lines.
 fn vim_line_operator(app: *App, operator: u32) {
   doc := vim_doc(app)
-  count := app.vim.operator_count
+  count := vim_state(app).operator_count
   if count == 0 {
     count = 1
   }
   count *= vim_take_count(app)
-  app.vim.operator = 0
-  app.vim.operator_g = false
+  vim_state(app).operator = 0
+  vim_state(app).operator_g = false
   head := buffer.head(doc)
   row := buffer.row_at(doc, head)
   last_row := row + count - 1
@@ -2153,13 +988,13 @@ fn vim_text_object(app: *App, character: u32, around: bool) {
   } else if character == '>' {
     key = '<'
   }
-  count := app.vim.operator_count
+  count := vim_state(app).operator_count
   if count == 0 {
     count = 1
   }
   count *= vim_take_count(app)
   if key == 0 {
-    app.vim.operator = 0
+    vim_state(app).operator = 0
     return
   }
   selection := buffer.Selection{ anchor: buffer.head(doc), cursor: buffer.next(doc, buffer.head(doc)) }
@@ -2168,13 +1003,13 @@ fn vim_text_object(app: *App, character: u32, around: bool) {
   }
   span := buffer.text_object_with_syntax(doc, selection, key, around, count, match_syntax(app, app.prompt_state.panel == .Directory))
   if !span.found || span.high < span.low {
-    app.vim.operator = 0
+    vim_state(app).operator = 0
     return
   }
   if span.high == span.low {
-    operator := app.vim.operator
-    app.vim.operator = 0
-    app.vim.operator_g = false
+    operator := vim_state(app).operator
+    vim_state(app).operator = 0
+    vim_state(app).operator_g = false
     if !vim_visual(app) && operator == 'c' {
       buffer.checkpoint(doc)
       vim_register_done(app)
@@ -2184,17 +1019,17 @@ fn vim_text_object(app: *App, character: u32, around: bool) {
   }
   linewise := key == 'p'
   if vim_visual(app) {
-    if linewise && app.vim.mode == .Visual {
-      app.vim.mode = .VisualLine
+    if linewise && vim_state(app).mode == .Visual {
+      vim_state(app).mode = .VisualLine
     }
-    app.vim.anchor = span.low
-    app.vim.head = buffer.previous(doc, span.high)
+    vim_state(app).anchor = span.low
+    vim_state(app).head = buffer.previous(doc, span.high)
     vim_select(app)
     return
   }
-  operator := app.vim.operator
-  app.vim.operator = 0
-  app.vim.operator_g = false
+  operator := vim_state(app).operator
+  vim_state(app).operator = 0
+  vim_state(app).operator_g = false
   vim_operate(app, operator, span.low, buffer.previous(doc, span.high), linewise, true)
 }
 fn vim_is_operator(character: u32) bool {
@@ -2203,8 +1038,8 @@ fn vim_is_operator(character: u32) bool {
 // A key while an operator waits for its motion.
 fn vim_operator_key(app: *App, typography: *Typography, character: u32, key: u32) {
   // dd, yy, >>; for case operators both guu and gugu; gqq.
-  if character == app.vim.operator || (app.vim.operator == 'Q' && character == 'q') {
-    if app.vim.operator == 'Q' {
+  if character == vim_state(app).operator || (vim_state(app).operator == 'Q' && character == 'q') {
+    if vim_state(app).operator == 'Q' {
       vim_line_operator(app, 'Q')
       return
     }
@@ -2212,22 +1047,22 @@ fn vim_operator_key(app: *App, typography: *Typography, character: u32, key: u32
     return
   }
   if character == 'i' || character == 'a' || character == 'f' || character == 't' || character == 'F' || character == 'T' || character == 'g' || character == '`' || character == 39 {
-    app.vim.pending = character
+    vim_state(app).pending = character
     return
   }
   if character == '"' {
-    app.vim.pending = '"'
+    vim_state(app).pending = '"'
     return
   }
-  count := app.vim.operator_count
+  count := vim_state(app).operator_count
   if count == 0 {
     count = 1
   }
-  has_count := app.vim.operator_count > 0 || app.vim.count > 0
+  has_count := vim_state(app).operator_count > 0 || vim_state(app).count > 0
   count *= vim_take_count(app)
   doc := vim_doc(app)
   // cw on a word changes to its end, like ce.
-  if app.vim.operator == 'c' && (character == 'w' || character == 'W') && vim_class(doc, buffer.head(doc), character == 'W') != 0 {
+  if vim_state(app).operator == 'c' && (character == 'w' || character == 'W') && vim_class(doc, buffer.head(doc), character == 'W') != 0 {
     at := buffer.head(doc)
     big := character == 'W'
     kind := vim_class(doc, at, big)
@@ -2246,7 +1081,7 @@ fn vim_operator_key(app: *App, typography: *Typography, character: u32, key: u32
 fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, doc: *buffer.Document) {
   // & repeats the last :s on this line without its flags.
   if character == '&' {
-    app.vim.count = 0
+    vim_state(app).count = 0
     _ = vim_ex_command(app, typography, "s")
     return
   }
@@ -2257,15 +1092,15 @@ fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, 
       macro_stop(app)
       return
     }
-    app.vim.pending = character
+    vim_state(app).pending = character
     return
   }
   if vim_is_operator(character) {
-    app.vim.operator = character
-    app.vim.operator_g = false
-    app.vim.operator_count = vim_take_count(app)
-    if app.vim.count == 0 && app.vim.operator_count == 1 {
-      app.vim.operator_count = 0
+    vim_state(app).operator = character
+    vim_state(app).operator_g = false
+    vim_state(app).operator_count = vim_take_count(app)
+    if vim_state(app).count == 0 && vim_state(app).operator_count == 1 {
+      vim_state(app).operator_count = 0
     }
     return
   }
@@ -2289,8 +1124,8 @@ fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, 
       count := vim_take_count(app)
       buffer.checkpoint(doc)
       vim_start_insert(app, head, count, false)
-      app.vim.replacing = true
-      app.vim.replaced_count = 0
+      vim_state(app).replacing = true
+      vim_state(app).replaced_count = 0
       return
     }
     'o', 'O' => {
@@ -2300,7 +1135,7 @@ fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, 
     'x', 'X', 's', 'D', 'C', 'S', 'Y' => {
       count := vim_take_count(app)
       if character == 'S' || character == 'Y' {
-        app.vim.operator_count = count
+        vim_state(app).operator_count = count
         if character == 'S' {
           vim_line_operator(app, 'c')
         } else {
@@ -2309,17 +1144,17 @@ fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, 
         return
       }
       if character == 'D' || character == 'C' {
-        app.vim.operator = 'd'
+        vim_state(app).operator = 'd'
         if character == 'C' {
-          app.vim.operator = 'c'
+          vim_state(app).operator = 'c'
         }
         vim_apply_motion(app, vim_motion(app, typography, '$', 0, count, false, false, true))
         return
       }
       if vim_line_empty(doc, head) && character != 's' { return }
-      app.vim.operator = 'd'
+      vim_state(app).operator = 'd'
       if character == 's' {
-        app.vim.operator = 'c'
+        vim_state(app).operator = 'c'
       }
       motion_key: u32 = 'l'
       if character == 'X' {
@@ -2353,19 +1188,19 @@ fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, 
       return
     }
     'v' => {
-      app.vim.count = 0
+      vim_state(app).count = 0
       vim_enter_visual(app, .Visual)
       return
     }
     'V' => {
-      app.vim.count = 0
+      vim_state(app).count = 0
       vim_enter_visual(app, .VisualLine)
       return
     }
     '/', '?' => {
-      app.vim.count = 0
+      vim_state(app).count = 0
       app.input_state.search_backwards = character == '?'
-      if app.explorer.vim_borrowed {
+      if target_is_explorer(app) {
         search_open(app, .Search, true)
       } else {
         run_command(app, typography, .Search)
@@ -2373,7 +1208,7 @@ fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, 
       return
     }
     '*', '#' => {
-      app.vim.count = 0
+      vim_state(app).count = 0
       span := buffer.text_object(doc, buffer.Selection{ anchor: head, cursor: buffer.next(doc, head) }, 'w', false, 1)
       if !span.found { return }
       vim_set_range(doc, span.low, span.high)
@@ -2383,31 +1218,31 @@ fn vim_normal_key(app: *App, typography: *Typography, character: u32, key: u32, 
       return
     }
     'K' => {
-      app.vim.count = 0
-      if app.explorer.vim_borrowed { return }
+      vim_state(app).count = 0
+      if target_is_explorer(app) { return }
       run_command(app, typography, .LspHover)
       return
     }
     _ => {}
   }
   // G and % tell 1G (line one) from G (last line) by whether a count was typed.
-  typed := app.vim.count > 0
+  typed := vim_state(app).count > 0
   count := vim_take_count(app)
   movement := vim_motion(app, typography, character, key, count, typed, false, false)
   vim_finish_motion(app, movement)
 }
 fn vim_visual_operator(app: *App, operator: u32) {
   doc := vim_doc(app)
-  linewise := app.vim.mode == .VisualLine
-  if app.vim.mode == .VisualBlock {
+  linewise := vim_state(app).mode == .VisualLine
+  if vim_state(app).mode == .VisualBlock {
     vim_block_operator(app, operator)
     return
   }
-  low := app.vim.anchor
-  high := app.vim.head
+  low := vim_state(app).anchor
+  high := vim_state(app).head
   if low > high {
-    low = app.vim.head
-    high = app.vim.anchor
+    low = vim_state(app).head
+    high = vim_state(app).anchor
   }
   vim_leave_visual(app)
   count := vim_take_count(app)
@@ -2416,7 +1251,7 @@ fn vim_visual_operator(app: *App, operator: u32) {
     buffer.checkpoint(doc)
     _ = buffer.indent_lines_by(doc, operator == '<', count, indent_width(app), use_tabs(app))
     buffer.checkpoint(doc)
-    app.vim.changed = true
+    vim_state(app).changed = true
     vim_place(app, buffer.line_nonblank(doc, low))
     return
   }
@@ -2440,13 +1275,13 @@ fn vim_first_selection(doc: *const buffer.Document) usize {
 // Block operations use DNA's multiple selections, one per row.
 fn vim_block_operator(app: *App, operator: u32) {
   doc := vim_doc(app)
-  app.vim.last_mode = app.vim.mode
-  app.vim.last_anchor = app.vim.anchor
-  app.vim.last_head = app.vim.head
-  app.vim.last_valid = true
-  app.vim.mode = .Normal
-  if app.vim.register <= 26 {
-    app.register_state.selected = app.vim.register
+  vim_state(app).last_mode = vim_state(app).mode
+  vim_state(app).last_anchor = vim_state(app).anchor
+  vim_state(app).last_head = vim_state(app).head
+  vim_state(app).last_valid = true
+  vim_state(app).mode = .Normal
+  if vim_state(app).register <= 26 {
+    app.register_state.selected = vim_state(app).register
   }
   vim_register_done(app)
   corner := vim_first_selection(doc)
@@ -2456,12 +1291,12 @@ fn vim_block_operator(app: *App, operator: u32) {
     return
   }
   buffer.checkpoint(doc)
-  app.vim.changed = true
+  vim_state(app).changed = true
   if operator == 'd' || operator == 'c' {
     _ = clipboard_copy(app)
     _ = buffer.replace_all(doc, "")
     if operator == 'c' {
-      app.view.insert = true
+      active_target(app).insert.* = true
       return
     }
     buffer.checkpoint(doc)
@@ -2495,14 +1330,14 @@ fn vim_visual_key(app: *App, typography: *Typography, character: u32, key: u32) 
       return
     }
     'o', 'O' => {
-      swap := app.vim.anchor
-      app.vim.anchor = app.vim.head
-      app.vim.head = swap
+      swap := vim_state(app).anchor
+      vim_state(app).anchor = vim_state(app).head
+      vim_state(app).head = swap
       vim_select(app)
       return
     }
     'i', 'a', '"', 'f', 't', 'F', 'T', 'g', 'r', 'z', '`', 39 => {
-      app.vim.pending = character
+      vim_state(app).pending = character
       return
     }
     'd', 'x', 'c', 's', 'y', '>', '<', '~', 'u', 'U' => {
@@ -2517,8 +1352,8 @@ fn vim_visual_key(app: *App, typography: *Typography, character: u32, key: u32) 
     }
     'D', 'X', 'Y', 'C', 'S', 'R' => {
       // Whole lines, whatever the visual kind.
-      if app.vim.mode != .VisualBlock {
-        app.vim.mode = .VisualLine
+      if vim_state(app).mode != .VisualBlock {
+        vim_state(app).mode = .VisualLine
       }
       operator: u32 = 'd'
       if character == 'Y' {
@@ -2530,11 +1365,11 @@ fn vim_visual_key(app: *App, typography: *Typography, character: u32, key: u32) 
       return
     }
     'J' => {
-      low := app.vim.anchor
-      high := app.vim.head
+      low := vim_state(app).anchor
+      high := vim_state(app).head
       if low > high {
-        low = app.vim.head
-        high = app.vim.anchor
+        low = vim_state(app).head
+        high = vim_state(app).anchor
       }
       lines := buffer.row_at(doc, high) - buffer.row_at(doc, low) + 1
       vim_leave_visual(app)
@@ -2548,32 +1383,32 @@ fn vim_visual_key(app: *App, typography: *Typography, character: u32, key: u32) 
     }
     _ => {}
   }
-  if (character == 'I' || character == 'A') && app.vim.mode == .VisualBlock {
-    app.vim.mode = .Normal
+  if (character == 'I' || character == 'A') && vim_state(app).mode == .VisualBlock {
+    vim_state(app).mode = .Normal
     buffer.checkpoint(doc)
     buffer.insert_positions(doc, character == 'A')
-    app.view.insert = true
-    app.vim.changed = true
+    active_target(app).insert.* = true
+    vim_state(app).changed = true
     return
   }
   if character == '*' || character == '#' {
     search_selection(app, false)
     search_repeat(app, character == '#', false)
     target := buffer.start(doc)
-    app.vim.head = target
+    vim_state(app).head = target
     vim_select(app)
     return
   }
   if character == '/' || character == '?' {
     app.input_state.search_backwards = character == '?'
-    if app.explorer.vim_borrowed {
+    if target_is_explorer(app) {
       search_open(app, .Search, true)
     } else {
       run_command(app, typography, .Search)
     }
     return
   }
-  typed := app.vim.count > 0
+  typed := vim_state(app).count > 0
   count := vim_take_count(app)
   movement := vim_motion(app, typography, character, key, count, typed, false, false)
   vim_finish_motion(app, movement)
@@ -2593,12 +1428,12 @@ fn vim_visual_put(app: *App, swap: bool) {
   payload := mem.push_bytes(reserved, fetched.text.len + 1)
   _ = buffer.copy_bytes(&payload[0], &fetched.text[0], fetched.text.len)
   replacement := payload[..fetched.text.len]
-  linewise := app.vim.mode == .VisualLine
-  low := app.vim.anchor
-  high := app.vim.head
+  linewise := vim_state(app).mode == .VisualLine
+  low := vim_state(app).anchor
+  high := vim_state(app).head
   if low > high {
-    low = app.vim.head
-    high = app.vim.anchor
+    low = vim_state(app).head
+    high = vim_state(app).anchor
   }
   vim_leave_visual(app)
   range_low := low
@@ -2614,7 +1449,7 @@ fn vim_visual_put(app: *App, swap: bool) {
   vim_set_range(doc, range_low, range_high)
   _ = buffer.replace(doc, replacement)
   buffer.checkpoint(doc)
-  app.vim.changed = true
+  vim_state(app).changed = true
   vim_place(app, range_low)
 }
 
@@ -2622,14 +1457,14 @@ fn vim_visual_put(app: *App, swap: bool) {
 // Hooks for custom key bindings (config.dyn); the stub keymap answers for
 // builds without Vim.
 fn vim_binding_blocked(app: *const App) bool {
-  return app.vim.operator != 0 || app.vim.pending != 0
+  return vim_state_const(app).operator != 0 || vim_state_const(app).pending != 0
 }
 fn vim_replaying(app: *const App) bool {
-  return app.vim.replaying
+  return vim_state_const(app).replaying
 }
 // Forget the last key recorded for . (a binding took it).
 fn vim_unrecord_key(app: *App) {
-  if app.vim.recording && app.vim.candidate.count > 0 {
-    app.vim.candidate.count -= 1
+  if vim_state(app).recording && vim_state(app).candidate.count > 0 {
+    vim_state(app).candidate.count -= 1
   }
 }

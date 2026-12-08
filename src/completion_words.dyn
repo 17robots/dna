@@ -7,10 +7,11 @@ fn completion_words(app: *App) {
   doc := app.documents.current
   if doc.cursor != doc.anchor || doc.secondary.count != 0 { return }
   beginning := completion_prefix_start(doc, doc.cursor)
-  prefix := buffer.range(doc, beginning, doc.cursor)
-  if prefix.len == 0 || prefix.len > 128 { return }
-  words: [128][]const u8
-  count: usize = 0
+  prefix_len := doc.cursor - beginning
+  if prefix_len == 0 || prefix_len > 128 { return }
+  prefix_buf: [128]u8
+  buffer.copy_range(doc, beginning, doc.cursor, prefix_buf[..prefix_len])
+  prefix := prefix_buf[..prefix_len]
   low: usize = 0
   if doc.cursor > 32768 {
     low = doc.cursor - 32768
@@ -19,57 +20,78 @@ fn completion_words(app: *App) {
   if high > doc.length {
     high = doc.length
   }
-  at := low
+  win_len := high - low
+  if win_len == 0 { return }
+  window_buf: [65536]u8
+  buffer.copy_range(doc, low, high, window_buf[..win_len])
+  win := window_buf[..win_len]
+  word_starts: [128]usize
+  word_lens: [128]usize
+  count: usize = 0
+  total_bytes: usize = 0
+  at: usize = 0
   // Never interpret a truncated token or UTF-8 sequence as a new word.
-  if at > 0 {
-    for at < high && completion_word_byte(buffer.byte_at(doc, at)) {
+  if low > 0 {
+    for at < win_len && completion_word_byte(win[at]) {
       at += 1
     }
   }
-  for at < high && count < 128 {
-    for at < high && !completion_word_byte(buffer.byte_at(doc, at)) {
+  for at < win_len && count < 128 {
+    for at < win_len && !completion_word_byte(win[at]) {
       at += 1
     }
     start := at
-    for at < high && completion_word_byte(buffer.byte_at(doc, at)) {
+    for at < win_len && completion_word_byte(win[at]) {
       at += 1
     }
-    if at == high && high < doc.length && completion_word_byte(buffer.byte_at(doc, high)) { break }
+    if at == win_len && high < doc.length && completion_word_byte(buffer.byte_at(doc, high)) { break }
     size := at - start
-    if size <= prefix.len || size > 128 || (start <= beginning && at >= doc.cursor) { continue }
-    if buffer.byte_at(doc, start) >= '0' && buffer.byte_at(doc, start) <= '9' { continue }
-    word := buffer.range(doc, start, at)
-    if !buffer.equal(word[..prefix.len], prefix) { continue }
+    abs_start := low + start
+    abs_end := low + at
+    if size <= prefix_len || size > 128 || (abs_start <= beginning && abs_end >= doc.cursor) { continue }
+    if win[start] >= '0' && win[start] <= '9' { continue }
+    candidate := win[start..at]
+    if !buffer.equal(candidate[..prefix_len], prefix) { continue }
     duplicate: bool = false
     for previous in 0..count {
-      if buffer.equal(words[previous], word) {
+      prev_s := word_starts[previous]
+      prev_l := word_lens[previous]
+      if prev_l == size && buffer.equal(win[prev_s..prev_s + prev_l], candidate) {
         duplicate = true
         break
       }
     }
     if !duplicate {
-      words[count] = word
+      word_starts[count] = start
+      word_lens[count] = size
+      total_bytes += size
       count += 1
     }
   }
   if count == 0 { return }
-  allocated := arena_owner.create(262144)
-  output := mem.push_bytes(allocated, 32768)
-  used: usize = 0
-  escaped: [1024]u8
-  add_text(output, &used, "[")
+  // Build json.Value nodes directly without serializing JSON and reparsing it.
+  need := count * 3 * #sizeof(json.Value) + total_bytes + 512
+  allocated := arena_owner.create(need)
+  host.small_pages(allocated.data)
+  head: *json.Value = nil
+  tail: *json.Value = nil
   for index in 0..count {
-    if index > 0 {
-      add_text(output, &used, ",")
+    s := word_starts[index]
+    l := word_lens[index]
+    copied := mem.push_bytes(allocated, l)
+    _ = slice.copy(copied, win[s..s + l])
+    detail_field := mem.push<json.Value>(allocated)
+    detail_field.* = json.Value{ kind: .String, key: "detail", text: "word from file" }
+    label_field := mem.push<json.Value>(allocated)
+    label_field.* = json.Value{ kind: .String, key: "label", text: copied[..l], next: detail_field }
+    obj := mem.push<json.Value>(allocated)
+    obj.* = json.Value{ kind: .Object, first: label_field }
+    if head == nil {
+      head = obj
+    } else {
+      tail.next = obj
     }
-    add_text(output, &used, "{\"label\":")
-    add_text(output, &used, lsp_json_string(escaped[..], words[index]))
-    add_text(output, &used, ",\"detail\":\"word from file\"}")
-  }
-  add_text(output, &used, "]")
-  parsed := json.parse(allocated, output[..used]) catch {
-    arena_owner.release(allocated)
-    return
+    tail = obj
   }
   lsp_results_release(app)
   state := &app.lsp.results
@@ -90,7 +112,7 @@ fn completion_words(app: *App) {
   state.insert = true
   state.active = true
   state.incomplete = true
-  state.source = parsed.first
+  state.source = head
   completion_collect(state, doc)
   app.prompt_state.selected = 0
   app.prompt_state.panel = .LspResults

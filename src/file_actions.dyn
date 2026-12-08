@@ -8,9 +8,13 @@ fn directory_refresh(app: *App) {
   }
   previous_name: [512]u8
   previous_length: usize = 0
-  if app.directory_state.selected < app.directory_state.count {
+  if app.directory_state.selected < app.directory_state.count && app.directory_state.selected < app.directory_state.entries.len {
     previous := &app.directory_state.entries[app.directory_state.selected]
     previous_length = copy_text(previous_name[..], previous.name[..previous.length])
+  }
+  if !directory_entries_ensure(app) {
+    notice(app, "Out of memory.")
+    return
   }
   storage: [8192]u8
   opened := fs.open_directory(app.directory_state.path[..app.directory_state.length], storage[..]) catch {
@@ -56,31 +60,127 @@ fn joined(app: *const App, leaf: []const u8, output: []u8) []const u8 {
   if count != app.directory_state.length + separator + leaf.len { return output[..0] }
   return output[..count]
 }
-fn open_file(app: *App, path: []const u8) {
+struct PathLocation { path_len: usize, line: usize, column: usize, has_location: bool }
+fn parse_positive_uint(text: []const u8) usize {
+  if text.len == 0 || text.len > 8 { return 0 }
+  value: usize = 0
+  for byte in text {
+    if byte < '0' || byte > '9' { return 0 }
+    value = value * 10 + (byte - '0')
+  }
+  return value
+}
+// Parse trailing `:line` or `:line:col` when `raw` does not literally exist on disk.
+fn parse_path_location(raw: []const u8) PathLocation {
+  if raw.len < 3 { return PathLocation{ path_len: raw.len } }
+  literal := files.metadata(raw) catch fs.Metadata{}
+  if literal.mode != 0 { return PathLocation{ path_len: raw.len } }
+  last_colon := raw.len
+  for last_colon > 0 && raw[last_colon - 1] != ':' {
+    last_colon -= 1
+  }
+  if last_colon <= 1 || last_colon == raw.len { return PathLocation{ path_len: raw.len } }
+  first_num := parse_positive_uint(raw[last_colon..])
+  if first_num == 0 { return PathLocation{ path_len: raw.len } }
+  prefix := raw[..last_colon - 1]
+  // Check for optional `:line:col` (two trailing numeric segments).
+  prev_colon := prefix.len
+  for prev_colon > 0 && prefix[prev_colon - 1] != ':' {
+    prev_colon -= 1
+  }
+  if prev_colon > 1 && prev_colon < prefix.len {
+    line_num := parse_positive_uint(prefix[prev_colon..])
+    if line_num > 0 {
+      base := prefix[..prev_colon - 1]
+      if !(base.len == 1 && ((base[0] >= 'A' && base[0] <= 'Z') || (base[0] >= 'a' && base[0] <= 'z'))) {
+        return PathLocation{ path_len: base.len, line: line_num, column: first_num, has_location: true }
+      }
+    }
+  }
+  if prefix.len == 1 && ((prefix[0] >= 'A' && prefix[0] <= 'Z') || (prefix[0] >= 'a' && prefix[0] <= 'z')) {
+    return PathLocation{ path_len: raw.len }
+  }
+  return PathLocation{ path_len: prefix.len, line: first_num, column: 1, has_location: true }
+}
+fn open_file_jump(doc: *buffer.Document, line: usize, column: usize) {
+  if doc == nil || line == 0 { return }
+  row := line - 1
+  if row >= doc.line_count {
+    row = doc.line_count - 1
+  }
+  pos := buffer.row_start(doc, row)
+  ending := buffer.line_end(doc, pos)
+  col: usize = 1
+  for col < column && pos < ending {
+    next_pos := buffer.next(doc, pos)
+    if next_pos <= pos || next_pos > ending { break }
+    pos = next_pos
+    col += 1
+  }
+  buffer.move_to(doc, pos, false)
+}
+fn open_file(app: *App, raw_path: []const u8) {
+  loc := parse_path_location(raw_path)
+  path := raw_path[..loc.path_len]
   normalized: [4096]u8
   resolved := files.resolve(path, normalized[..])
   if resolved.len == 0 {
     notice(app, "Invalid path or missing parent directory.")
     return
   }
+  info := files.metadata(resolved) catch fs.Metadata{}
+  followed_symlink := false
+  target_storage: [4096]u8
+  if info.mode != 0 && fs.is_symbolic_link(info) {
+    target := files.resolve_target(resolved, target_storage[..])
+    if target.len == 0 {
+      notice(app, "Cannot open symlink: target does not exist or is unreadable.")
+      return
+    }
+    resolved = target
+    info = files.metadata(resolved) catch fs.Metadata{}
+    followed_symlink = true
+  }
   for index in 0..app.documents.slots.len {
     if app.documents.slots[index].document != nil && buffer.equal(files.name(&app.documents.slots[index].file), resolved) {
+      if (index != app.documents.active || loc.has_location) && app.documents.count > 0 && app.documents.current != nil && app.documents.slots[app.documents.active].terminal.handle == nil && (app.documents.file.length > 0 || app.documents.current.length > 0) {
+        jump_push(app)
+      }
       activate(app, index)
+      if loc.has_location {
+        open_file_jump(app.documents.current, loc.line, loc.column)
+      }
       return
     }
   }
   previous := app.documents.active
   reuse := app.documents.slots[app.documents.active].terminal.handle == nil && app.documents.file.length == 0 && app.documents.current.length == 0 && !buffer.dirty_cached(app.documents.current)
+  if !reuse && app.documents.count > 0 && app.documents.current != nil && app.documents.slots[app.documents.active].terminal.handle == nil && (app.documents.file.length > 0 || app.documents.current.length > 0) {
+    jump_push(app)
+  }
   if !reuse && !new_buffer(app) { return }
-  error := files.open(app.documents.file, app.documents.current, resolved)
-  if error.len > 0 {
-    if !reuse {
-      failed := app.documents.active
-      activate(app, previous)
-      close_slot(app, failed)
+  is_new := info.mode == 0 && !followed_symlink
+  if is_new {
+    if !files.create_named(app.documents.file, app.documents.current, resolved) {
+      if !reuse {
+        failed := app.documents.active
+        activate(app, previous)
+        close_slot(app, failed)
+      }
+      notice(app, "Cannot create new named buffer.")
+      return
     }
-    notice(app, error)
-    return
+  } else {
+    error := files.open(app.documents.file, app.documents.current, resolved)
+    if error.len > 0 {
+      if !reuse {
+        failed := app.documents.active
+        activate(app, previous)
+        close_slot(app, failed)
+      }
+      notice(app, error)
+      return
+    }
   }
   document_lifecycle_changed(app, app.documents.active)
   syntax_reset(app.documents.slots[app.documents.active])
@@ -98,6 +198,14 @@ fn open_file(app: *App, path: []const u8) {
   if at > 0 {
     app.directory_state.length = copy_text(app.directory_state.path[..], app.documents.file.path[..at])
   }
+  if loc.has_location {
+    open_file_jump(app.documents.current, loc.line, loc.column)
+  }
+  if is_new {
+    status_note(app, "New file.")
+  } else if followed_symlink {
+    status_note(app, "Opened symlink target.")
+  }
   plugin_event(app, "buffer-opened")
 }
 fn save_file(app: *App, path: []const u8) {
@@ -108,11 +216,8 @@ fn save_file(app: *App, path: []const u8) {
   }
   destination := FileConfig{}
   file := save_file_config(app, path, &destination)
-  if file.has_language && file.language.format_on_save {
+  if file.format_on_save {
     format_start(app, true, path)
-    if app.formatting.process == nil {
-      save_cancel(app)
-    }
     return
   }
   save_file_ready(app, path)
@@ -132,6 +237,7 @@ fn save_file_ready(app: *App, path: []const u8) {
     notice(app, "Save cleanup exceeds file capacity. Nothing changed.")
     return
   }
+  same_path := buffer.equal(resolved, files.name(app.documents.file))
   if app.documents.current.length >= buffer.LargeFile {
     save_background(app, resolved)
     return
@@ -142,7 +248,7 @@ fn save_file_ready(app: *App, path: []const u8) {
     notice(app, error)
     return
   }
-  save_completed(app, app.documents.active)
+  save_completed(app, app.documents.active, !same_path)
 }
 // Large documents write on a worker from a snapshot; editing continues, and
 // save_tick finishes the save when the worker is done.
@@ -156,6 +262,7 @@ struct SaveTask {
 fn save_task_run(task: *SaveTask) isize {
   files.save_write(&task.job)
   atomic.store_u32(&task.done, 1, atomic.SeqCst)
+  notify_raw()
   return 0
 }
 fn save_background(app: *App, path: []const u8) {
@@ -214,6 +321,7 @@ fn save_join(app: *App) {
     return
   }
   slot := app.documents.slots[index]
+  path_changed := !task.job.same
   error := files.save_finish(&task.job, &slot.file, slot.document)
   if error.len > 0 {
     save_cancel(app)
@@ -221,7 +329,7 @@ fn save_join(app: *App) {
     return
   }
   notice(app, "Saved.")
-  save_completed(app, index)
+  save_completed(app, index, path_changed)
 }
 // Wait for a background save, for shutdown.
 fn save_wait(app: *App) {
@@ -229,12 +337,42 @@ fn save_wait(app: *App) {
     save_join(app)
   }
 }
-fn save_completed(app: *App, index: usize) {
+fn copy_buffer_path(app: *App, relative: bool) {
+  path := files.name(app.documents.file)
+  if path.len == 0 {
+    status_error(app, "Buffer has no file path.")
+    return
+  }
+  shown: [4096]u8
+  target := path
+  if relative {
+    target = display_path(app, path, shown[..])
+  }
+  if target.len == 0 {
+    status_error(app, "Buffer has no file path.")
+    return
+  }
+  _ = clipboard_store_text(app, target)
+  note: [512]u8
+  used := copy_text(note[..], "Copied: ")
+  add_text(note[..], &used, target)
+  status_note(app, note[..used])
+}
+fn save_completed(app: *App, index: usize, path_changed: bool) {
   document_lifecycle_changed(app, index)
   slot := app.documents.slots[index]
-  slot_syntax_release(slot)
-  slot.syntax_checked = false
-  slot.syntax_revision = 0
+  if path_changed {
+    slot.git_outside = false
+    if slot.filetype_length == 0 || slot.inferred_filetype {
+      if slot.inferred_filetype {
+        slot.filetype_length = 0
+        slot.inferred_filetype = false
+      }
+      slot_syntax_release(slot)
+      slot.syntax_checked = false
+      slot.syntax_revision = 0
+    }
+  }
   buffer.checkpoint(slot.document)
   app.prompt_state.panel = .None
   status_written(app, index)

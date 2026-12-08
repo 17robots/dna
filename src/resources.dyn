@@ -1,15 +1,67 @@
-enum ResourceKind { None, Themes, Layouts, Settings, Recovery, TaskOutput, Languages }
+enum ResourceKind { None, Themes, Layouts, Settings, Recovery, TaskOutput, Languages, VcsStatus, Diagnostics, Jumps }
+
+struct PickerTarget {
+  slot: usize,
+  identity: u64,
+  line: usize,
+  column: usize,
+  jump_logical: usize,
+}
 
 struct ResourceState {
   kind: ResourceKind,
   fonts: bool,
-  font_list: [65536]u8,
+  font_list_arena: *mem.Arena,
+  font_list: []u8,
   font_list_length: usize,
+  vcs_root: []u8,
+  vcs_root_length: usize,
+  vcs_kind: VcsKind,
+  vcs_job: rawptr,
+  targets: []PickerTarget,
+  target_count: usize,
+  filtered_targets: []PickerTarget,
+  filtered_count: usize,
+}
+fn resource_list_ensure(app: *App) bool {
+  if app.resource_state.font_list_arena != nil { return true }
+  target_bytes := 128 * #sizeof(PickerTarget)
+  arena := arena_owner.try_create(65536 + 4096 + target_bytes * 2 + 128)
+  if arena == nil { return false }
+  host.small_pages(arena.data)
+  app.resource_state.font_list_arena = arena
+  app.resource_state.font_list = mem.push_bytes(arena, 65536)
+  app.resource_state.vcs_root = mem.push_bytes(arena, 4096)
+  raw_targets := mem.push_bytes(arena, target_bytes)
+  raw_filtered := mem.push_bytes(arena, target_bytes)
+  app.resource_state.targets = #slice(#cast(*PickerTarget, &raw_targets[0]), 128)
+  app.resource_state.filtered_targets = #slice(#cast(*PickerTarget, &raw_filtered[0]), 128)
+  return true
+}
+fn resource_release(app: *App) {
+  if app.resource_state.vcs_job != nil {
+    job_close(app.resource_state.vcs_job)
+    app.resource_state.vcs_job = nil
+  }
+  if app.resource_state.font_list_arena != nil {
+    arena_owner.release(app.resource_state.font_list_arena)
+    app.resource_state.font_list_arena = nil
+  }
+  app.resource_state.font_list = app.resource_state.font_list[..0]
+  app.resource_state.font_list_length = 0
+  app.resource_state.vcs_root = app.resource_state.vcs_root[..0]
+  app.resource_state.vcs_root_length = 0
+  app.resource_state.vcs_kind = .None
+  app.resource_state.targets = app.resource_state.targets[..0]
+  app.resource_state.target_count = 0
+  app.resource_state.filtered_targets = app.resource_state.filtered_targets[..0]
+  app.resource_state.filtered_count = 0
 }
 
 // Theme/layout discovery shares the existing filtered picker. The list owns its
 // strings and never keeps pointers into temporary directory entries.
 fn resource_picker(app: *App, kind: ResourceKind) {
+  if !resource_list_ensure(app) { return }
   app.resource_state.kind = kind
   app.resource_state.fonts = false
   app.resource_state.font_list_length = 0
@@ -88,6 +140,37 @@ fn resource_select(app: *App, typography: *Typography) {
     }
     .TaskOutput => { task_open_location(app, task_location(chosen[..length])) }
     .Recovery => { _ = session_restore(app, chosen[..length]) }
+    .VcsStatus => {
+      full: [4096]u8
+      full_len := vcs_join_path(app, chosen[..length], full[..])
+      if full_len > 0 {
+        open_file(app, full[..full_len])
+      }
+    }
+    .Diagnostics => {
+      if app.completion.selected < app.resource_state.filtered_count {
+        target := app.resource_state.filtered_targets[app.completion.selected]
+        if target.slot < app.documents.slots.len && app.documents.slots[target.slot].document != nil && app.documents.slots[target.slot].identity == target.identity {
+          jump_push(app)
+          activate(app, target.slot)
+          doc := app.documents.current
+          point := diagnostic_offset(doc, target.line, target.column)
+          if point.valid {
+            buffer.select_to(doc, point.value, false)
+          } else {
+            open_file_jump(doc, target.line + 1, target.column + 1)
+          }
+          app.prompt_state.panel = .None
+        }
+      }
+    }
+    .Jumps => {
+      if app.completion.selected < app.resource_state.filtered_count {
+        target := app.resource_state.filtered_targets[app.completion.selected]
+        _ = jump_go(app, target.jump_logical)
+        app.prompt_state.panel = .None
+      }
+    }
     .None, .Settings, .Languages => {
       if setting_inspect(app, typography, chosen[..length]) { return }
       open_file(app, app.configuration.path[..app.configuration.path_length])
@@ -101,7 +184,253 @@ fn resource_select(app: *App, typography: *Typography) {
         }
         position += 1
       }
-      notice(app, "Setting is not present yet. Add it to config.toml, save, then :config-reload. See config.example.toml for values.")
+      notice(app, "Setting is not present yet. Add it to config.dcf, save, then :config-reload. See config.example.dcf for values.")
     }
+  }
+}
+
+fn diagnostics_append_slot(app: *App, slot_index: usize) {
+  slot := app.documents.slots[slot_index]
+  doc := slot.document
+  if doc == nil || slot.terminal.handle != nil { return }
+  diags := &slot.diagnostics
+  if diags.count == 0 || diags.revision != doc.revision { return }
+  path := files.name(&slot.file)
+  leaf := path_leaf_start(path)
+  name: []const u8 = "Untitled"
+  if path.len > leaf {
+    name = path[leaf..]
+  }
+  for i in 0..diags.count {
+    if app.resource_state.target_count >= 128 { return }
+    item := &diags.items[i]
+    tag: []const u8 = "[H] "
+    if item.severity == 1 {
+      tag = "[E] "
+    } else if item.severity == 2 {
+      tag = "[W] "
+    } else if item.severity == 3 {
+      tag = "[I] "
+    }
+    row_text: [512]u8
+    used := copy_text(row_text[..], tag)
+    add_text(row_text[..], &used, name)
+    add_text(row_text[..], &used, ":")
+    add_number(row_text[..], &used, item.line + 1)
+    add_text(row_text[..], &used, ":")
+    add_number(row_text[..], &used, item.character + 1)
+    add_text(row_text[..], &used, "  ")
+    msg_take := item.length
+    if used + msg_take + 2 > 500 {
+      if 500 > used + 2 {
+        msg_take = 500 - used - 2
+      } else {
+        msg_take = 0
+      }
+    }
+    add_text(row_text[..], &used, item.text[..msg_take])
+    if app.resource_state.font_list_length + used + 2 >= app.resource_state.font_list.len { return }
+    add_text(app.resource_state.font_list[..], &app.resource_state.font_list_length, row_text[..used])
+    add_text(app.resource_state.font_list[..], &app.resource_state.font_list_length, "\n")
+    app.resource_state.targets[app.resource_state.target_count] = PickerTarget{
+      slot: slot_index,
+      identity: slot.identity,
+      line: item.line,
+      column: item.character,
+      jump_logical: 0,
+    }
+    app.resource_state.target_count += 1
+  }
+}
+
+// Workspace-wide live diagnostics picker (Space D / :diagnostics), hosted in
+// SurfacePicker so it is fuzzy-filterable, live-previewed, and repositionable.
+fn diagnostics_picker_open(app: *App) {
+  if !resource_list_ensure(app) { return }
+  app.resource_state.font_list_length = 0
+  app.resource_state.target_count = 0
+  app.resource_state.filtered_count = 0
+  if app.documents.count > 0 {
+    diagnostics_append_slot(app, app.documents.active)
+    for idx in 0..app.documents.slots.len {
+      if idx != app.documents.active {
+        diagnostics_append_slot(app, idx)
+      }
+    }
+  }
+  if app.resource_state.target_count == 0 {
+    notice(app, "No current diagnostics.")
+    return
+  }
+  app.resource_state.kind = .Diagnostics
+  app.resource_state.fonts = false
+  panel(app, .Open)
+}
+
+// Interactive jump list picker (Space j / :jumps), hosted in SurfacePicker so it
+// is fuzzy-filterable, live-previewed, and repositionable.
+fn jumps_picker_open(app: *App) {
+  if app.jumps.count == 0 {
+    status_note(app, "Jump list is empty.")
+    return
+  }
+  if !resource_list_ensure(app) { return }
+  app.resource_state.font_list_length = 0
+  app.resource_state.target_count = 0
+  app.resource_state.filtered_count = 0
+  remaining := app.jumps.count
+  for remaining > 0 && app.resource_state.target_count < 128 {
+    remaining -= 1
+    entry := jump_entry(app, remaining)
+    slot_idx := app.jumps.slots[entry]
+    if slot_idx >= app.documents.slots.len { continue }
+    slot := app.documents.slots[slot_idx]
+    if slot.document == nil || slot.identity != app.jumps.identities[entry] || slot.terminal.handle != nil {
+      continue
+    }
+    doc := slot.document
+    pos := doc.marks[JumpMarkBase + entry]
+    if pos > doc.length {
+      pos = doc.length
+    }
+    row := buffer.row_at(doc, pos)
+    path := files.name(&slot.file)
+    leaf := path_leaf_start(path)
+    name: []const u8 = "Untitled"
+    if path.len > leaf {
+      name = path[leaf..]
+    }
+    row_text: [512]u8
+    used: usize = 0
+    if remaining == app.jumps.at {
+      add_text(row_text[..], &used, "* ")
+    } else {
+      add_text(row_text[..], &used, "  ")
+    }
+    add_text(row_text[..], &used, name)
+    add_text(row_text[..], &used, ":")
+    add_number(row_text[..], &used, row + 1)
+    add_text(row_text[..], &used, "  ")
+    low := buffer.row_start(doc, row)
+    high := buffer.line_end(doc, low)
+    snippet: [80]u8
+    take := high - low
+    if take > 80 {
+      take = 80
+    }
+    if take > 0 {
+      buffer.copy_range(doc, low, low + take, snippet[..take])
+      sstart: usize = 0
+      for sstart < take && (snippet[sstart] == ' ' || snippet[sstart] == 9) {
+        sstart += 1
+      }
+      send := take
+      for send > sstart && (snippet[send - 1] == 13 || snippet[send - 1] == 10 || snippet[send - 1] == ' ') {
+        send -= 1
+      }
+      if send > sstart {
+        add_text(row_text[..], &used, snippet[sstart..send])
+      }
+    }
+    if app.resource_state.font_list_length + used + 2 >= app.resource_state.font_list.len { break }
+    add_text(app.resource_state.font_list[..], &app.resource_state.font_list_length, row_text[..used])
+    add_text(app.resource_state.font_list[..], &app.resource_state.font_list_length, "\n")
+    app.resource_state.targets[app.resource_state.target_count] = PickerTarget{
+      slot: slot_idx,
+      identity: slot.identity,
+      line: row,
+      column: 0,
+      jump_logical: remaining,
+    }
+    app.resource_state.target_count += 1
+  }
+  if app.resource_state.target_count == 0 {
+    status_note(app, "Jump list is empty.")
+    return
+  }
+  app.resource_state.kind = .Jumps
+  app.resource_state.fonts = false
+  panel(app, .Open)
+}
+
+fn picker_target_refresh(app: *App) {
+  app.completion.count = 0
+  app.completion.selected = 0
+  app.completion.chosen = false
+  app.completion.prefix_length = 0
+  app.resource_state.filtered_count = 0
+  query := app.prompt_state.text[..app.prompt_state.length]
+  if query.len == 0 {
+    at: usize = 0
+    row_idx: usize = 0
+    for at < app.resource_state.font_list_length && row_idx < app.resource_state.target_count && app.completion.count < 128 {
+      end := at
+      for end < app.resource_state.font_list_length && app.resource_state.font_list[end] != 10 {
+        end += 1
+      }
+      line := app.resource_state.font_list[at..end]
+      at = end + 1
+      if line.len > 0 && line.len < 512 {
+        entry := &app.completion.entries[app.completion.count]
+        entry.length = copy_text(entry.name[..], line)
+        app.resource_state.filtered_targets[app.completion.count] = app.resource_state.targets[row_idx]
+        app.completion.count += 1
+        app.resource_state.filtered_count = app.completion.count
+      }
+      row_idx += 1
+    }
+    return
+  }
+  top_start: [128]usize
+  top_end: [128]usize
+  top_idx: [128]usize
+  top_scores: [128]i32
+  top_count: usize = 0
+  at: usize = 0
+  row_idx: usize = 0
+  for at < app.resource_state.font_list_length && row_idx < app.resource_state.target_count {
+    end := at
+    for end < app.resource_state.font_list_length && app.resource_state.font_list[end] != 10 {
+      end += 1
+    }
+    line := app.resource_state.font_list[at..end]
+    next_at := end + 1
+    if line.len > 0 && line.len < 512 {
+      score := fuzzy.score(line, query)
+      if score != fuzzy.NoMatch {
+        if fuzzy.substring_match(line, query) {
+          score += 10000
+        }
+        if top_count < 128 || score > top_scores[127] {
+          pos := top_count
+          if pos == 128 {
+            pos = 127
+          } else {
+            top_count += 1
+          }
+          for pos > 0 && score > top_scores[pos - 1] {
+            top_scores[pos] = top_scores[pos - 1]
+            top_start[pos] = top_start[pos - 1]
+            top_end[pos] = top_end[pos - 1]
+            top_idx[pos] = top_idx[pos - 1]
+            pos -= 1
+          }
+          top_scores[pos] = score
+          top_start[pos] = at
+          top_end[pos] = end
+          top_idx[pos] = row_idx
+        }
+      }
+    }
+    at = next_at
+    row_idx += 1
+  }
+  for idx in 0..top_count {
+    line := app.resource_state.font_list[top_start[idx]..top_end[idx]]
+    entry := &app.completion.entries[app.completion.count]
+    entry.length = copy_text(entry.name[..], line)
+    app.resource_state.filtered_targets[app.completion.count] = app.resource_state.targets[top_idx[idx]]
+    app.completion.count += 1
+    app.resource_state.filtered_count = app.completion.count
   }
 }

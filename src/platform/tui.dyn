@@ -56,6 +56,9 @@ struct Tui {
   bar_column: i32,
   bar_row: i32,
   bar_block: bool,
+  last_bar_column: i32,
+  last_bar_row: i32,
+  last_bar_block: bool,
   // Modifiers held during the last mouse report, for Shift-click and friends.
   mouse_modifiers: u16,
   // A bracketed paste in progress and the text gathered so far; finished,
@@ -603,12 +606,19 @@ fn layout_next(text: *const TuiText, step: *LayoutStep) bool {
     }
     if step.offset >= bytes.len { return false }
   }
-  width: usize = 1
-  step.character = decode(bytes, step.offset, &width)
-  step.bytes = width
-  step.width = display_width(step.character)
-  if step.character == 9 || step.character == 10 || step.character == 13 {
+  first := bytes[step.offset]
+  if first >= 32 && first < 127 {
+    step.character = first
+    step.bytes = 1
     step.width = 1
+  } else {
+    width: usize = 1
+    step.character = decode(bytes, step.offset, &width)
+    step.bytes = width
+    step.width = display_width(step.character)
+    if step.character == 9 || step.character == 10 || step.character == 13 {
+      step.width = 1
+    }
   }
   wrap_columns := text.wrap / #cast(i32, CellWidth)
   if wrap_columns > 0 && step.column > 0 && step.column + step.width > wrap_columns && step.character != 10 {
@@ -634,6 +644,28 @@ pub fn tui_text_draw(handle: rawptr, x: f32, y: f32) {
     put_character(column, row, step.character, text.color, text.italic)
     if step.width == 2 {
       put_character(column + 1, row, 0, text.color, text.italic)
+    }
+  }
+}
+// Single-pass syntax-colored text drawing matching GUI ttf.draw_colored.
+// Bit 24 of ink() carries italic for terminal SGR 3.
+pub fn tui_text_draw_colored(handle: rawptr, x: f32, y: f32, ink: fn(rawptr, usize) u32, data: rawptr) {
+  text := #cast(*TuiText, handle)
+  origin_column := floor_cell(x + #cast(f32, state.origin_x) + CellWidth * 0.5, CellWidth)
+  origin_row := floor_cell(y + #cast(f32, state.origin_y) + CellHeight * 0.5, CellHeight)
+  step := LayoutStep{}
+  for layout_next(text, &step) {
+    if step.character == 10 || step.character == 13 || step.character == 9 || step.character == 32 || step.width == 0 {
+      continue
+    }
+    encoded := ink(data, step.offset)
+    color := encoded & 0xFFFFFF
+    italic := ((encoded >> 24) & 1) != 0
+    column := origin_column + step.column
+    row := origin_row + step.row
+    put_character(column, row, step.character, color, italic)
+    if step.width == 2 {
+      put_character(column + 1, row, 0, color, italic)
     }
   }
 }
@@ -848,8 +880,25 @@ pub fn tui_present() {
     tui_measure()
     state.full_redraw = true
   }
+  // Skip writing empty sync/cursor frames when neither the grid nor cursor changed.
+  if !state.full_redraw && state.bar_column == state.last_bar_column && state.bar_row == state.last_bar_row && state.bar_block == state.last_bar_block {
+    any_dirty := false
+    if state.columns > 0 {
+      row_bytes := #cast(usize, state.columns) * #sizeof(Cell)
+      for row in 0..state.rows {
+        row_base := #cast(usize, row) * MaxColumns
+        if !slice.equal(#slice(#cast(*const u8, &grid[row_base]), row_bytes), #slice(#cast(*const u8, &shown[row_base]), row_bytes)) {
+          any_dirty = true
+          break
+        }
+      }
+    }
+    if !any_dirty { return }
+  }
   output_used = 0
-  emit("\x1b[?25l")
+  // DEC synchronized output (mode 2026) prevents partial-frame tearing in
+  // modern terminals; terminals that do not implement it ignore the sequence.
+  emit("\x1b[?2026h\x1b[?25l")
   // Start every frame from plain attributes so none leak from the last one.
   emit("\x1b[0m")
   if state.full_redraw {
@@ -962,6 +1011,10 @@ pub fn tui_present() {
       emit("H\x1b[6 q\x1b[?25h")
     }
   }
+  state.last_bar_column = state.bar_column
+  state.last_bar_row = state.bar_row
+  state.last_bar_block = state.bar_block
+  emit("\x1b[?2026l")
   if output_used > 0 {
     tty_write(&output[0], output_used)
   }

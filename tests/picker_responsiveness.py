@@ -15,7 +15,7 @@ use "./buffer"
 use platform "./platform"
 struct Entry {name:[512]u8,length:usize,directory:bool}
 enum Panel {None,Open,SaveAs}
-enum ResourceKind {None,Themes,Layouts,Settings,Recovery,TaskOutput,Languages}
+enum ResourceKind {None,Themes,Layouts,Settings,Recovery,TaskOutput,Languages,VcsStatus,Diagnostics,Jumps}
 struct Resource {kind:ResourceKind,fonts:bool}
 struct Prompt {panel:Panel,text:[4096]u8,length:usize}
 struct PickerState {worker:rawptr,generation,refresh_due:u64,pending,watching,watch_fallback:bool,index:*PickerIndex,arena:*mem.Arena,received_count:usize}
@@ -32,7 +32,10 @@ fn picker_native_changed(worker:rawptr)i32{return 0}
 fn picker_native_close(worker:rawptr){}
 fn language_manager_refresh(app:*App){}
 fn task_refresh(app:*App){}
+fn vcs_status_refresh(app:*App){}
+fn picker_target_refresh(app:*App){}
 fn font_refresh(app:*App){}
+fn picker_open_paths(app:*App,directory:[]const u8,out:[][]const u8)usize{return 0}
 fn lower(byte:u8)u8{return byte}
 fn contains(text:[]const u8,query:[]const u8)bool{if query.len>text.len{return false} for at in 0..(text.len-query.len+1){if buffer.equal(text[at..at+query.len],query){return true}}return false}
 fn copy_text(output:[]u8,text:[]const u8)usize{for at in 0..text.len{output[at]=text[at]}if text.len<output.len{output[text.len]=0}return text.len}

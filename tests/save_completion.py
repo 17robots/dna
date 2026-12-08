@@ -31,7 +31,7 @@ use files "./files"
 use arena_owner "./owner"
 use thread "./thread"
 struct SaveTask {arena:rawptr,worker:rawptr,identity:u64,job:files.SaveJob}
-struct Slot {identity:u64,document:*buffer.Document,file:files.State,syntax_checked:bool,syntax_revision:u64}
+struct Slot {identity:u64,document:*buffer.Document,file:files.State,syntax_checked:bool,syntax_revision:u64,git_outside:bool,filetype_length:usize,inferred_filetype:bool}
 struct SaveSequence {active:bool,waiting:bool}
 struct Documents {slots:[]*Slot,count:usize,active:usize,save_task:*SaveTask,saving:SaveSequence,quit_after_save:bool,closing_one:bool}
 enum Panel {None}
@@ -103,7 +103,7 @@ pub fn equal(a:[]const u8,b:[]const u8) bool {
 ''',
     "files": '''use buffer "../buffer"
 pub struct State {}
-pub struct SaveJob {}
+pub struct SaveJob {same:bool}
 pub finished:usize=0
 pub aborted:usize=0
 pub fn name(state:*State) []const u8 {return "example.txt"}

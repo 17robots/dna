@@ -63,6 +63,9 @@ with tempfile.TemporaryDirectory(prefix='dna-package-') as temporary:
     shutil.copytree(PREFIX/'share/dna', tree/'share/dna', dirs_exist_ok=True)
     for directory in ('themes', 'layouts'):
         shutil.copytree(ROOT/directory, tree/'share/dna'/directory)
+    shutil.copy2(ROOT/'config.example.dcf', tree/'share/dna/config.example.dcf')
+    shutil.copy2(ROOT/'config.schema.dcf', tree/'share/dna/config.schema.dcf')
+    shutil.copy2(ROOT/'theme.schema.dcf', tree/'share/dna/theme.schema.dcf')
     shutil.copy2(ROOT/'config.example.toml', tree/'share/dna/config.example.toml')
     shutil.copytree(ROOT/'packaging/linux/share/applications', tree/'share/applications')
     shutil.copy2(ROOT/'packaging/linux/dna-install-desktop', tree/'dna-install-desktop')
@@ -90,16 +93,19 @@ terminal configured by your desktop launcher. No root access is needed.
 - `:themes`, `:layouts`, `:settings`: discovery pickers.
 - `:session-save`, `:session-load`, `:recoveries`: workspace persistence.
 
-Copy `share/dna/config.example.toml` to `~/.config/dna/config.toml` to configure
-DNA. Place custom themes/layouts in sibling `themes`/`layouts` directories;
-examples are under `share/dna/`. `DNA_CONFIG` overrides the configuration path.
+Run `./dna --init-config` (or copy `share/dna/config.example.dcf` and
+`share/dna/config.schema.dcf` to `~/.config/dna/`) to configure DNA. Place
+custom themes/layouts in sibling `themes`/`layouts` directories; examples and
+`theme.schema.dcf` are under `share/dna/`. `DNA_CONFIG` overrides the
+configuration path; legacy `config.toml` files remain readable.
 
 `:languages` groups Installed and Available packages. Use i to install, x to
-uninstall, u to update, and / to filter. Space marks multiple packages; q (or c) clears
+uninstall, u to update the selected language (or marked languages), U to update
+all installed packages, and / to filter. Space marks multiple packages; q (or c) clears
 marks. Use gg/Home and G/End for the first/last package, including in visual
-mode. Use v then arrows or j/k to select a range. With no marks, u updates all
-installed packages. Packages live in ~/.config/dna/languages (or
-$XDG_CONFIG_HOME/dna/languages); DNA_LANGUAGE_DIR overrides this location.
+mode. Use v then arrows or j/k to select a range. Packages live in
+~/.config/dna/languages (or $XDG_CONFIG_HOME/dna/languages); DNA_LANGUAGE_DIR
+overrides this location.
 Grammar installation additionally needs curl, tar, sha256sum, timeout, awk,
 and a C compiler. These developer tools are not included in this archive.
 

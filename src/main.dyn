@@ -4,6 +4,7 @@ use "heap/mem"
 
 extern fn notifications_start "dna_notify_start"() i32
 extern fn notifications_stop "dna_notify_stop"()
+extern fn notify_raw "dna_notify_raw"()
 extern fn handoff_run "dna_handoff_run"()
 
 
@@ -81,12 +82,13 @@ fn editor_main() i32 {
   arguments := host.arguments(scratch) catch {
     #panic("arguments unavailable")
   }
-  // --tui and --gui choose the frontend for this launch; the first other
-  // argument is the file or project directory to open.
+  // --tui and --gui choose the frontend for this launch; remaining path
+  // arguments open as buffers (or a project directory if the first is a dir).
   flag_frontend := settings.Frontend.Auto
   target_seen := false
   literal_paths := false
   launch_directory := false
+  first_file_slot := #cast(usize, -1)
   for index in 1..arguments.len {
     argument := arguments[index]
     if !literal_paths && buffer.equal(argument, "--") {
@@ -95,10 +97,25 @@ fn editor_main() i32 {
       flag_frontend = .Tui
     } else if !literal_paths && buffer.equal(argument, "--gui") {
       flag_frontend = .Gui
-    } else if argument.len > 0 && !target_seen {
-      target_seen = true
-      launch_directory = launch_open(app, argument)
+    } else if argument.len > 0 {
+      if !target_seen {
+        target_seen = true
+        launch_directory = launch_open(app, argument)
+        if !launch_directory {
+          first_file_slot = app.documents.active
+        }
+      } else {
+        expanded: [4096]u8
+        extra := expand_home(argument, expanded[..])
+        open_file(app, extra)
+        if first_file_slot == #cast(usize, -1) {
+          first_file_slot = app.documents.active
+        }
+      }
     }
+  }
+  if first_file_slot != app.documents.active && first_file_slot < app.documents.slots.len && app.documents.slots[first_file_slot].document != nil && app.prompt_state.panel != .Message {
+    activate(app, first_file_slot)
   }
   launch_error: [512]u8
   launch_error_length: usize = 0
@@ -123,7 +140,15 @@ fn editor_main() i32 {
 
   notifications := notifications_start() != 0
   app.configuration.notifications = notifications
-  defer notifications_stop()
+  if notifications {
+    buffer.set_lazy_wake(notify_raw)
+    pattern.set_wake(notify_raw)
+  }
+  defer {
+    buffer.set_lazy_wake(nil)
+    pattern.set_wake(nil)
+    notifications_stop()
+  }
 
   title: [64]u8
   encoded_title := cstring.bounded(title[..], "DNA") catch {
@@ -170,25 +195,40 @@ fn editor_main() i32 {
   }
   defer ttf.quit()
 
+  startup_scale := platform.display_scale(window)
+  if startup_scale <= 0.0 {
+    startup_scale = 1.0
+  }
+  startup_points: f32 = 16.0
+  startup_line_height: f32 = 1.25
   font_path: [4096]u8
-  font_configured := load_configured_font_path(font_path[..])
+  font_configured := startup_font_preference(app, font_path[..], &startup_points, &startup_line_height)
   if !font_configured {
     _ = cstring.bounded(font_path[..], "/usr/share/fonts/TTF/ZedMonoNerdFontMono-Regular.ttf") catch {
       #panic("font path capacity")
     }
   }
-  font := ttf.open(&font_path[0], 16.0)
+  initial_pixels := startup_points * startup_scale
+  font := ttf.open(&font_path[0], initial_pixels)
+  if font == nil && font_configured {
+    // Configured font unreadable: fall back to system default so startup still succeeds.
+    font_configured = false
+    _ = cstring.bounded(font_path[..], "/usr/share/fonts/TTF/ZedMonoNerdFontMono-Regular.ttf") catch {
+      #panic("font path capacity")
+    }
+    font = ttf.open(&font_path[0], initial_pixels)
+  }
   if font == nil && !font_configured {
     fallback := cstring.bounded(font_path[..], "/usr/share/fonts/noto/NotoSansMono-Regular.ttf") catch nil
     if fallback != nil {
-      font = ttf.open(fallback, 16.0)
+      font = ttf.open(fallback, initial_pixels)
     }
   }
   if font == nil && !font_configured && default_system_font(&font_path[0], 4096) != 0 {
-    font = ttf.open(&font_path[0], 16.0)
+    font = ttf.open(&font_path[0], initial_pixels)
   }
   if font == nil {
-    return startup_failure("no monospace font found: install one, or set font in config.toml or DNA_FONT")
+    return startup_failure("no monospace font found: install one, or set font in config.dcf or DNA_FONT")
   }
   app.fonts.original_font_length = copy_text(app.fonts.original_font_path[..], font_path[..c.string_length(&font_path[0], 4096)])
   app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], app.fonts.original_font_path[..app.fonts.original_font_length])
@@ -235,16 +275,8 @@ fn editor_main() i32 {
     #panic("preview text")
   }
   defer ttf.destroy(preview_text)
-  syntax_text := ttf.create(engine, font, &empty[0], 0)
-  if syntax_text == nil || !ttf.whitespace_visible(syntax_text, true) || !ttf.wrap(syntax_text, 0) {
-    #panic("syntax text")
-  }
-  defer ttf.destroy(syntax_text)
-  typography := Typography{ line_height: 1.25, palette_wrap: -1, primary_caret: caret_text, engine: engine, primary_document: document, syntax_text: syntax_text, original_font: font, preview_text: preview_text, directory_text: directory_text, chrome: chrome, font: font, palette: palette, points: 16.0, scale: platform.display_scale(window) }
+  typography := Typography{ line_height: startup_line_height, palette_wrap: -1, primary_caret: caret_text, engine: engine, primary_document: document, original_font: font, preview_text: preview_text, directory_text: directory_text, chrome: chrome, font: font, palette: palette, points: startup_points, scale: startup_scale }
   typography.observer = app
-  if typography.scale <= 0.0 {
-    typography.scale = 1.0
-  }
   defer cleanup_config_fonts(&typography)
   defer ui_cache_release(&typography)
   defer release_background_services(app)
@@ -421,7 +453,7 @@ fn editor_main() i32 {
           render_request(app, RenderMouse)
         }
       } else if kind == 1027 {
-        if mouse_wheel(app, &event) {
+        if mouse_wheel(app, &typography, &event) {
           redraw = true
           render_request(app, RenderMouse)
         }
@@ -463,6 +495,9 @@ fn editor_main() i32 {
         }
       }
       if kind >= 512 && kind <= 540 {
+        if kind == 524 {
+          git_check_heads(app)
+        }
         // Moving to another monitor can change its refresh rate.
         display_refresh(app, window)
         scale := platform.display_scale(window)

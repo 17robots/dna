@@ -1,0 +1,396 @@
+// Per-buffer code folding (zc / zo / za / zM / zR and :fold / :unfold /
+// :fold-toggle / :fold-all / :unfold-all). Lazily allocated only when a buffer
+// actually creates a fold; zero cost when no folds exist.
+
+const FoldLimit: usize = 64
+
+struct FoldRange {
+  start_row: usize,
+  end_row: usize,
+}
+
+struct FoldState {
+  owner: *mem.Arena,
+  ranges: [64]FoldRange,
+  count: usize,
+  revision: u64,
+}
+
+fn fold_ensure(slot: *Slot) bool {
+  if slot.folds != nil { return true }
+  owner := arena_owner.try_create(#sizeof(FoldState) + 64)
+  if owner == nil { return false }
+  host.small_pages(owner.data)
+  slot.folds = mem.push<FoldState>(owner)
+  slot.folds.owner = owner
+  return true
+}
+
+fn fold_release(slot: *Slot) {
+  if slot.folds == nil { return }
+  owner := slot.folds.owner
+  slot.folds = nil
+  arena_owner.release(owner)
+}
+
+fn fold_active(slot: *const Slot) bool {
+  return slot != nil && slot.folds != nil && slot.folds.count > 0
+}
+
+// Keep folds valid across edits: edits strictly after a fold preserve it; any
+// fold touched by or below an edit is unfolded cleanly.
+fn fold_sync(slot: *Slot, doc: *const buffer.Document) {
+  if slot == nil || slot.folds == nil || doc == nil { return }
+  folds := slot.folds
+  if folds.count == 0 {
+    folds.revision = doc.revision
+    return
+  }
+  if folds.revision == doc.revision { return }
+  change := buffer.changes_since(doc, folds.revision)
+  if !change.found {
+    folds.count = 0
+    folds.revision = doc.revision
+    return
+  }
+  edit_row := buffer.row_at(doc, change.low)
+  kept: usize = 0
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if r.end_row < edit_row && r.end_row < doc.line_count {
+      folds.ranges[kept] = r
+      kept += 1
+    }
+  }
+  folds.count = kept
+  folds.revision = doc.revision
+}
+
+fn fold_hidden(folds: *const FoldState, row: usize) bool {
+  if folds == nil { return false }
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if row > r.start_row && row <= r.end_row { return true }
+    if r.start_row > row { break }
+  }
+  return false
+}
+
+fn fold_at_start(folds: *const FoldState, row: usize) usize {
+  if folds == nil { return 0 }
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if r.start_row == row && r.end_row > r.start_row { return r.end_row - r.start_row }
+    if r.start_row > row { break }
+  }
+  return 0
+}
+
+fn fold_doc_to_visual(folds: *const FoldState, doc_row: usize) usize {
+  if folds == nil || folds.count == 0 { return doc_row }
+  hidden: usize = 0
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if r.start_row >= doc_row { break }
+    if doc_row > r.end_row {
+      hidden += r.end_row - r.start_row
+    } else {
+      hidden += doc_row - r.start_row
+      break
+    }
+  }
+  return doc_row - hidden
+}
+
+fn fold_visual_to_doc(folds: *const FoldState, vis_row: usize, line_count: usize) usize {
+  if folds == nil || folds.count == 0 {
+    if vis_row >= line_count && line_count > 0 { return line_count - 1 }
+    return vis_row
+  }
+  doc_row := vis_row
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if r.start_row < doc_row {
+      doc_row += r.end_row - r.start_row
+    } else {
+      break
+    }
+  }
+  if doc_row >= line_count && line_count > 0 { return line_count - 1 }
+  return doc_row
+}
+
+// Auto-open any fold hiding doc_row so the cursor is never invisible.
+fn fold_unfold_row(slot: *Slot, doc_row: usize) bool {
+  if slot == nil || slot.folds == nil { return false }
+  folds := slot.folds
+  removed := false
+  kept: usize = 0
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if doc_row > r.start_row && doc_row <= r.end_row {
+      removed = true
+      continue
+    }
+    folds.ranges[kept] = r
+    kept += 1
+  }
+  folds.count = kept
+  return removed
+}
+
+fn fold_insert(slot: *Slot, doc: *const buffer.Document, start_row: usize, end_row: usize) bool {
+  if end_row <= start_row || end_row >= doc.line_count { return false }
+  if !fold_ensure(slot) { return false }
+  folds := slot.folds
+  fold_sync(slot, doc)
+  // Drop any existing folds strictly inside or overlapping [start_row, end_row].
+  kept: usize = 0
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if r.start_row >= start_row && r.end_row <= end_row { continue }
+    if start_row >= r.start_row && end_row <= r.end_row { return false }
+    if r.start_row <= end_row && r.end_row >= start_row { continue }
+    folds.ranges[kept] = r
+    kept += 1
+  }
+  folds.count = kept
+  if folds.count >= FoldLimit { return false }
+  pos := folds.count
+  for pos > 0 && folds.ranges[pos - 1].start_row > start_row {
+    folds.ranges[pos] = folds.ranges[pos - 1]
+    pos -= 1
+  }
+  folds.ranges[pos] = FoldRange{ start_row: start_row, end_row: end_row }
+  folds.count += 1
+  folds.revision = doc.revision
+  return true
+}
+
+// Determine the foldable block covering `row`: tries Tree-sitter function/type
+// objects first, then brace matching on `row`, then indentation blocks.
+fn fold_range_at(slot: *const Slot, doc: *const buffer.Document, row: usize) FoldRange {
+  if doc == nil || row >= doc.line_count { return FoldRange{} }
+  // 1. Check brace on `row` directly (`fn foo() { ... }`).
+  low := buffer.row_start(doc, row)
+  high := buffer.line_end(doc, low)
+  brace_pos := high
+  scan := high
+  for scan > low {
+    scan -= 1
+    ch := buffer.byte_at(doc, scan)
+    if ch == '{' || ch == '[' || ch == '(' {
+      brace_pos = scan
+      break
+    }
+  }
+  if brace_pos < high {
+    pair := find_matching_bracket(doc, brace_pos, false)
+    if pair.found && pair.open_pos == brace_pos {
+      end_row := buffer.row_at(doc, pair.close_pos)
+      if end_row > row { return FoldRange{ start_row: row, end_row: end_row } }
+    }
+  }
+  // 2. Indentation block starting on `row`.
+  cur_blank := false
+  cur_indent := scope_line_indent(doc, row, &cur_blank)
+  if !cur_blank && row + 1 < doc.line_count {
+    last_nonblank := row
+    probe := row + 1
+    limit := doc.line_count
+    if limit > row + 2000 {
+      limit = row + 2000
+    }
+    for probe < limit {
+      p_blank := false
+      p_indent := scope_line_indent(doc, probe, &p_blank)
+      if !p_blank {
+        if p_indent <= cur_indent { break }
+        last_nonblank = probe
+      }
+      probe += 1
+    }
+    if last_nonblank > row { return FoldRange{ start_row: row, end_row: last_nonblank } }
+  }
+  // 3. Tree-sitter enclosing function (kind 1) or type (kind 3).
+  if syntax_real(slot.syntax) {
+    rev := syntax_tree_revision(slot)
+    point := #cast(u32, buffer.line_nonblank(doc, low))
+    s1: u32 = 0
+    e1: u32 = 0
+    if syntax_object(slot.syntax, rev, point, point, 1, 1, &s1, &e1) != 0 {
+      sr := buffer.row_at(doc, s1)
+      er := buffer.row_at(doc, e1)
+      if er > sr { return FoldRange{ start_row: sr, end_row: er } }
+    }
+    if syntax_object(slot.syntax, rev, point, point, 3, 1, &s1, &e1) != 0 {
+      sr := buffer.row_at(doc, s1)
+      er := buffer.row_at(doc, e1)
+      if er > sr { return FoldRange{ start_row: sr, end_row: er } }
+    }
+  }
+  // 4. Scan upward to nearest enclosing indentation block.
+  if !cur_blank && cur_indent > 0 && row > 0 {
+    up := row - 1
+    steps: usize = 0
+    for steps < 300 {
+      ublank := false
+      uindent := scope_line_indent(doc, up, &ublank)
+      if !ublank && uindent < cur_indent { return fold_range_at(slot, doc, up) }
+      if up == 0 { break }
+      up -= 1
+      steps += 1
+    }
+  }
+  return FoldRange{}
+}
+
+fn fold_close(app: *App) {
+  if app.documents.count == 0 || app.documents.current == nil { return }
+  slot := app.documents.slots[app.documents.active]
+  if slot.terminal.handle != nil { return }
+  doc := slot.document
+  fold_sync(slot, doc)
+  row := buffer.row_at(doc, buffer.head(doc))
+  r := fold_range_at(slot, doc, row)
+  if r.end_row <= r.start_row {
+    status_note(app, "No foldable block at cursor.")
+    return
+  }
+  if fold_insert(slot, doc, r.start_row, r.end_row) {
+    // Move cursor to the fold header line so it stays visible.
+    if row > r.start_row {
+      buffer.move_to(doc, buffer.row_start(doc, r.start_row), false)
+    }
+    app.view.revision += 1
+    note: [64]u8
+    used := copy_text(note[..], "Folded ")
+    add_number(note[..], &used, r.end_row - r.start_row)
+    add_text(note[..], &used, " lines.")
+    status_note(app, note[..used])
+  }
+}
+
+fn fold_open(app: *App) {
+  if app.documents.count == 0 || app.documents.current == nil { return }
+  slot := app.documents.slots[app.documents.active]
+  if slot.folds == nil || slot.folds.count == 0 {
+    status_note(app, "No fold at cursor.")
+    return
+  }
+  doc := slot.document
+  fold_sync(slot, doc)
+  row := buffer.row_at(doc, buffer.head(doc))
+  folds := slot.folds
+  removed := false
+  kept: usize = 0
+  for i in 0..folds.count {
+    r := folds.ranges[i]
+    if row >= r.start_row && row <= r.end_row {
+      removed = true
+      continue
+    }
+    folds.ranges[kept] = r
+    kept += 1
+  }
+  folds.count = kept
+  if removed {
+    app.view.revision += 1
+    status_note(app, "Unfolded block.")
+  } else {
+    status_note(app, "No fold at cursor.")
+  }
+}
+
+fn fold_toggle(app: *App) {
+  if app.documents.count == 0 || app.documents.current == nil { return }
+  slot := app.documents.slots[app.documents.active]
+  doc := slot.document
+  fold_sync(slot, doc)
+  row := buffer.row_at(doc, buffer.head(doc))
+  if fold_at_start(slot.folds, row) > 0 || fold_hidden(slot.folds, row) {
+    fold_open(app)
+  } else {
+    fold_close(app)
+  }
+}
+
+fn fold_all(app: *App) {
+  if app.documents.count == 0 || app.documents.current == nil { return }
+  slot := app.documents.slots[app.documents.active]
+  if slot.terminal.handle != nil { return }
+  doc := slot.document
+  if !fold_ensure(slot) { return }
+  slot.folds.count = 0
+  slot.folds.revision = doc.revision
+  row: usize = 0
+  added: usize = 0
+  for row < doc.line_count && slot.folds.count < FoldLimit {
+    blank := false
+    indent := scope_line_indent(doc, row, &blank)
+    if !blank && indent == 0 {
+      r := fold_range_at(slot, doc, row)
+      if r.start_row == row && r.end_row > row {
+        if fold_insert(slot, doc, r.start_row, r.end_row) {
+          added += 1
+          row = r.end_row + 1
+          continue
+        }
+      }
+    }
+    row += 1
+  }
+  cur_row := buffer.row_at(doc, buffer.head(doc))
+  if fold_hidden(slot.folds, cur_row) {
+    for i in 0..slot.folds.count {
+      r := slot.folds.ranges[i]
+      if cur_row > r.start_row && cur_row <= r.end_row {
+        buffer.move_to(doc, buffer.row_start(doc, r.start_row), false)
+        break
+      }
+    }
+  }
+  app.view.revision += 1
+  note: [64]u8
+  used := copy_text(note[..], "Folded ")
+  add_number(note[..], &used, added)
+  add_text(note[..], &used, " blocks.")
+  status_note(app, note[..used])
+}
+
+fn unfold_all(app: *App) {
+  if app.documents.count == 0 || app.documents.current == nil { return }
+  slot := app.documents.slots[app.documents.active]
+  if slot.folds != nil {
+    slot.folds.count = 0
+  }
+  app.view.revision += 1
+  status_note(app, "Unfolded all blocks.")
+}
+
+// Draw subtle `[+N lines]` badges at the end of folded header lines.
+fn draw_fold_badges(typography: *Typography, arranged: *const LineLayout, folds: *const FoldState, x, y, right: f32) {
+  if folds == nil || folds.count == 0 { return }
+  for index in 0..arranged.count {
+    hidden := fold_at_start(folds, arranged.doc_rows[index])
+    if hidden == 0 { continue }
+    entry := &arranged.lines[arranged.rows[index]]
+    tw: i32 = 0
+    th: i32 = 0
+    if entry.text != nil {
+      _ = ttf.size(entry.text, &tw, &th)
+    }
+    bx := x + #cast(f32, tw) + typography.cell
+    by := y + arranged.row_y[index]
+    if bx >= right { continue }
+    badge: [32]u8
+    used := copy_text(badge[..], "[+")
+    add_number(badge[..], &used, hidden)
+    if hidden == 1 {
+      add_text(badge[..], &used, " line]")
+    } else {
+      add_text(badge[..], &used, " lines]")
+    }
+    chrome_text(typography, badge[..used], bx, by, false)
+  }
+}

@@ -177,6 +177,7 @@ EDITOR = [
     'tests/syntax_objects.py',
     'tests/lsp_large.py',
     'tests/lsp_symbols.py',
+    'tests/ux_adjustments.py --binary build/dna-debug --binary build/dna-release',
     'tests/git_gutter.py',
     'tests/version.py --binary build/dna-debug --binary build/dna-release',
     'tests/version.py --binary build/dna-minimal --binary build/dna-terminal',
