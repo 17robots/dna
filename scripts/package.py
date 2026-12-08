@@ -93,10 +93,11 @@ terminal configured by your desktop launcher. No root access is needed.
 - `:themes`, `:layouts`, `:settings`: discovery pickers.
 - `:session-save`, `:session-load`, `:recoveries`: workspace persistence.
 
-Run `./dna --init-config` (or copy `share/dna/config.example.dcf` and
-`share/dna/config.schema.dcf` to `~/.config/dna/`) to configure DNA. Place
-custom themes/layouts in sibling `themes`/`layouts` directories; examples and
-`theme.schema.dcf` are under `share/dna/`. `DNA_CONFIG` overrides the
+Run `./dna --init-config` (or copy `share/dna/config.example.dcf` to
+`~/.config/dna/config.dcf`) to configure DNA; DNA installs its schemas in
+`~/.dna/schemas` so configs and themes start with `//@schema $dna/config` or
+`//@schema $dna/theme`. Place custom themes/layouts in sibling
+`themes`/`layouts` directories; examples and schemas are under `share/dna/`. `DNA_CONFIG` overrides the
 configuration path; legacy `config.toml` files remain readable.
 
 `:languages` groups Installed and Available packages. Use i to install, x to

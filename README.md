@@ -16,7 +16,7 @@ The preview package is for Linux x86-64 and needs **glibc 2.38 or newer**
 graphics libraries for the window frontend.
 
 ```sh
-mise use -g 'github:17robots/dna[prerelease=true,strip_components=1,bin_path=.]@0.1.0-preview.33'
+mise use -g 'github:17robots/dna[prerelease=true,strip_components=1,bin_path=.]@0.1.0-preview.34'
 dna path/to/file.dyn
 dna path/to/project
 ```
@@ -48,7 +48,8 @@ releases and the extracted package are covered in
 
 An unknown command reports `Not an editor command` instead of running the
 closest match. Settings live in `~/.config/dna/config.dcf` (validated by
-[config.schema.dcf](config.schema.dcf)); run `dna --init-config` or start from
+[config.schema.dcf](config.schema.dcf), installed for `dcf` as
+`//@schema $dna/config`); run `dna --init-config` or start from
 [config.example.dcf](config.example.dcf).
 
 ## Documentation

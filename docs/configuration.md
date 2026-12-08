@@ -3,9 +3,13 @@
 ## Settings and fonts
 
 Copy [config.example.dcf](../config.example.dcf) to `~/.config/dna/config.dcf`
-(or run `dna --init-config` or `:config` to scaffold a starter file with
-`config.schema.dcf` and `theme.schema.dcf` beside it without overwriting),
-validated by [config.schema.dcf](../config.schema.dcf) via `dcf check` and `dcf lsp`.
+(or run `dna --init-config` or `:config` to scaffold a starter file without
+overwriting), validated by [config.schema.dcf](../config.schema.dcf) via
+`dcf check` and `dcf lsp`. DNA installs its schemas in `~/.dna/schemas`, where
+dcf resolves the `$dna` prefix, so a config or theme anywhere only needs
+`//@schema $dna/config` or `//@schema $dna/theme` as its first line, with no
+schema file beside it. `--init-config` and `:config` install them, and DNA
+refreshes them at startup after an upgrade whenever the active config is `.dcf`.
 Existing `~/.config/dna/config.toml` and `dna.toml` files remain supported for
 compatibility. Custom theme files also support both `.dcf` (see
 [theme.schema.dcf](../theme.schema.dcf)) and `.toml`. When both exist, `config.dcf`

@@ -219,7 +219,8 @@ for binary in binaries:
         finally:
             session.close()
 
-    # 6: Fresh :config creates ~/.config/dna/config.dcf with //@schema and writes config.schema.dcf + theme.schema.dcf.
+    # 6: Fresh :config creates ~/.config/dna/config.dcf headed //@schema $dna/config
+    # and installs the schemas in ~/.dna/schemas, where dcf resolves $dna.
     with tempfile.TemporaryDirectory(prefix='dna-ux-dcf-') as temporary:
         directory = Path(temporary)
         env = make_env(directory, None, with_lsp=False)
@@ -227,19 +228,53 @@ for binary in binaries:
         try:
             wait(lambda: 'NORMAL' in screen(), 'fresh editor started')
             session.send(b':config\r', 0.4)
-            wait(lambda: '//@schema config.schema.dcf' in screen(), ':config opened DCF starter with schema directive')
+            wait(lambda: '//@schema $dna/config' in screen(), ':config opened DCF starter with schema directive')
             cfg_dir = directory / 'xdg-config' / 'dna'
-            assert (cfg_dir / 'config.schema.dcf').is_file(), 'config.schema.dcf written beside config.dcf'
-            assert (cfg_dir / 'theme.schema.dcf').is_file(), 'theme.schema.dcf written beside config.dcf'
+            schema_dir = directory / '.dna' / 'schemas'
+            assert (schema_dir / 'config.schema.dcf').is_file(), 'config.schema.dcf installed in ~/.dna/schemas'
+            assert (schema_dir / 'theme.schema.dcf').is_file(), 'theme.schema.dcf installed in ~/.dna/schemas'
+            assert not (cfg_dir / 'config.schema.dcf').exists(), 'no schema copy beside config.dcf'
             session.send(b':w\r', 0.3)
             wait(lambda: (cfg_dir / 'config.dcf').is_file(), 'saved new config.dcf')
-            # Validate the generated config.dcf with dcf CLI if available.
+            # Validate the generated config.dcf with dcf CLI if available; it
+            # resolves $dna through the test HOME's ~/.dna/schemas.
             if shutil.which('dcf'):
-                dcf_check = subprocess.run(['dcf', 'check', str(cfg_dir / 'config.dcf')], capture_output=True, text=True)
+                dcf_check = subprocess.run(['dcf', 'check', str(cfg_dir / 'config.dcf')], env=env, capture_output=True, text=True)
                 assert dcf_check.returncode == 0, (dcf_check.stdout, dcf_check.stderr)
-            print(f'PASS :config defaults to config.dcf + writes valid schemas ({binary.name})', flush=True)
+            print(f'PASS :config defaults to config.dcf + installs $dna schemas ({binary.name})', flush=True)
         finally:
             session.close()
+
+    # 6b: Startup with an existing config.dcf installs missing $dna schemas and
+    # replaces stale ones after an upgrade; a TOML config leaves ~/.dna alone.
+    with tempfile.TemporaryDirectory(prefix='dna-ux-schemas-') as temporary:
+        directory = Path(temporary)
+        env = make_env(directory, None, with_lsp=False)
+        cfg_dir = directory / 'xdg-config' / 'dna'
+        cfg_dir.mkdir(parents=True)
+        schema_dir = directory / '.dna' / 'schemas'
+
+        def start_and_quit():
+            session, screen, wait = run_pty(binary, [], env, directory)
+            try:
+                wait(lambda: 'NORMAL' in screen(), 'editor started')
+            finally:
+                session.close()
+
+        (cfg_dir / 'config.toml').write_text('line_numbers = true\n')
+        start_and_quit()
+        assert not (directory / '.dna').exists(), 'TOML config must not install schemas'
+        (cfg_dir / 'config.dcf').write_text('//@schema $dna/config\nline_numbers = true\n')
+        start_and_quit()
+        stamp = (schema_dir / '.version').read_text()
+        assert (schema_dir / 'config.schema.dcf').read_text() == (ROOT / 'config.schema.dcf').read_text(), 'startup installed config schema'
+        assert (schema_dir / 'theme.schema.dcf').read_text() == (ROOT / 'theme.schema.dcf').read_text(), 'startup installed theme schema'
+        (schema_dir / '.version').write_text('0.0.0-old')
+        (schema_dir / 'config.schema.dcf').write_text('// stale\n')
+        start_and_quit()
+        assert (schema_dir / '.version').read_text() == stamp, 'startup refreshed the version stamp'
+        assert (schema_dir / 'config.schema.dcf').read_text() == (ROOT / 'config.schema.dcf').read_text(), 'startup replaced a stale schema'
+        print(f'PASS startup installs and refreshes $dna schemas for DCF configs ({binary.name})', flush=True)
 
     # 7: Multiple CLI files, opening nonexistent files, symlinks, and picker .gitignore + dotfiles.
     with tempfile.TemporaryDirectory(prefix='dna-ux-files-') as temporary:
