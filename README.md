@@ -31,7 +31,12 @@ releases and the extracted package are covered in
 | --- | --- |
 | See command-line options | `dna --help` |
 | Open the help buffer in the editor | `:help` (key reference only: `:keys`) |
-| Open a file | `Space f`, or `:e path` |
+| Open a file (supports `path:line[:col]`) | `Space f`, or `:e path[:line[:col]]` |
+| Search across the project (smartcase + preview) | `Space /` (and `:replace-preview text`) |
+| Git / `jj` diff, changed files, or line blame | `Space d` (`r` reverts hunk), `Space G`, `Space B` |
+| Diagnostics, symbols, references, or jump list | `Space D`, `Space s` / `Space S`, `gr`, `Space j` (`Ctrl-o` / `Ctrl-i`) |
+| Fold blocks or toggle soft word wrap | `zc` / `zo` / `za` / `zM` / `zR` (or `:fold` / `:unfold`), `:wrap` |
+| Reposition any panel or sticky scope bar | `:place SURFACE float\|dock\|cursor\|default` (or drag with mouse) |
 | Insert text, then go back to normal mode | `i`, then Escape |
 | Save / save and close | `:w` / `:x` |
 | Close the buffer / discard and close | `:q` / `:q!` |
@@ -42,8 +47,9 @@ releases and the extracted package are covered in
 | Re-read recent status-line messages | `:messages` |
 
 An unknown command reports `Not an editor command` instead of running the
-closest match. Settings live in `~/.config/dna/config.toml`; start from
-[config.example.toml](config.example.toml).
+closest match. Settings live in `~/.config/dna/config.dcf` (validated by
+[config.schema.dcf](config.schema.dcf)); run `dna --init-config` or start from
+[config.example.dcf](config.example.dcf).
 
 ## Documentation
 

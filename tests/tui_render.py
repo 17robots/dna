@@ -573,8 +573,13 @@ done
         mark('python', True)
         session.send(b'c')
         session.wait_for('0 marked')
-        # With marks cleared, u keeps its original update-all behavior.
+        # With marks cleared, u updates only the selected language (python),
+        # leaving json untouched; U updates all installed languages.
+        before_single = (packages / 'python').resolve()
         session.send(b'u', 0.5)
+        wait_packages(lambda: (packages / 'python').resolve() != before_single)
+        assert (packages / 'json').resolve() == previous['json'], 'u must update only the selected language'
+        session.send(b'U', 0.5)
         wait_packages(lambda: (packages / 'json').resolve() != previous['json'])
         assert not any('Last operation failed' in row for row in session.text()), session.text()
     finally:

@@ -3,7 +3,7 @@
 // scroll shapes only lines newly on screen, instead of the whole viewport.
 const LineSlots: usize = 256
 
-struct LineText { text: rawptr, hash: u64, length: usize, used: bool }
+struct LineText { text: rawptr, hash: u64, length: usize, wrap: i32, used: bool }
 struct LineLayout {
   builds: u64,
   lines: [256]LineText,
@@ -11,10 +11,17 @@ struct LineLayout {
   // Pool slot drawn on each visible row.
   rows: [256]usize,
   origins: [256]usize,
+  doc_rows: [256]usize,
+  row_y: [256]f32,
+  row_heights: [256]f32,
   window: usize,
   first_row: usize,
   count: usize,
   line: f32,
+  viewport_y: f32,
+  wrap_width: i32,
+  folded: bool,
+  fold_sig: u64,
   // What the layout was built from, to skip unchanged frames.
   document: *const buffer.Document,
   identity: u64,
@@ -30,6 +37,16 @@ fn line_hash(bytes: []const u8) u64 {
     hash = #wrapping(hash * 251 + byte + 1)
   }
   return hash
+}
+fn fold_signature(folds: *const FoldState) u64 {
+  if folds == nil || folds.count == 0 { return 0 }
+  sig: u64 = 14695981039346656037
+  sig = (sig ^ folds.count) * 1099511628211
+  for i in 0..folds.count {
+    sig = (sig ^ folds.ranges[i].start_row) * 1099511628211
+    sig = (sig ^ folds.ranges[i].end_row) * 1099511628211
+  }
+  return sig
 }
 // Shape a bounded window of each line. On the cursor line, the window follows
 // the cursor in half-window steps so distant text stays editable and visible.
@@ -64,17 +81,23 @@ fn line_draw_end(doc: *const buffer.Document, low: usize, high: usize) usize {
   }
   return end
 }
-fn line_slot_claim(arranged: *LineLayout, slot: usize, hash: u64, length: usize) bool {
+fn line_slot_claim(arranged: *LineLayout, slot: usize, hash: u64, length: usize, wrap: i32) bool {
   candidate := &arranged.lines[slot]
-  if candidate.text == nil || candidate.used || candidate.hash != hash || candidate.length != length {
+  if candidate.text == nil || candidate.used || candidate.hash != hash || candidate.length != length || candidate.wrap != wrap {
     return false
   }
   candidate.used = true
   return true
 }
-// Bring the visible rows up to date. Returns the number of lines shaped.
 fn line_layout_update(typography: *Typography, arranged: *LineLayout, doc: *const buffer.Document, identity: u64, viewport: TextViewport) usize {
-  if arranged.document == doc && arranged.identity == identity && arranged.start == viewport.start && arranged.end == viewport.end && arranged.line == typography.line && arranged.window == line_window_key(doc) {
+  return line_layout_update_ex(typography, arranged, doc, identity, viewport, nil, 0)
+}
+// Bring the visible rows up to date (respecting optional folds and soft wrap).
+// Returns the number of lines shaped.
+fn line_layout_update_ex(typography: *Typography, arranged: *LineLayout, doc: *const buffer.Document, identity: u64, viewport: TextViewport, folds: *const FoldState, wrap_width: i32) usize {
+  fsig := fold_signature(folds)
+  if arranged.document == doc && arranged.identity == identity && arranged.start == viewport.start && arranged.end == viewport.end && arranged.line == typography.line && arranged.window == line_window_key(doc) && arranged.wrap_width == wrap_width && arranged.fold_sig == fsig {
+    arranged.viewport_y = viewport.y
     if arranged.revision == doc.revision { return 0 }
     changed := buffer.changes_since(doc, arranged.revision)
     // The journal's common prefix proves every edit was strictly after these
@@ -86,20 +109,33 @@ fn line_layout_update(typography: *Typography, arranged: *LineLayout, doc: *cons
   }
   arranged.builds += 1
   first := buffer.row_at(doc, viewport.start)
+  has_folds := folds != nil && folds.count > 0
   count: usize = 0
-  for count < LineSlots && first + count < doc.line_count && (count == 0 || buffer.row_start(doc, first + count) < viewport.end) {
-    count += 1
+  scan_row := first
+  for count < LineSlots && scan_row < doc.line_count {
+    if count > 0 && buffer.row_start(doc, scan_row) >= viewport.end { break }
+    if !has_folds || !fold_hidden(folds, scan_row) {
+      arranged.doc_rows[count] = scan_row
+      count += 1
+    }
+    scan_row += 1
   }
   for slot in 0..arranged.allocated {
     arranged.lines[slot].used = false
   }
   hashes: [256]u64
   row_ends: [256]usize
+  prev_first := arranged.first_row
   prev_count := arranged.count
+  prev_rows: [256]usize
+  for i in 0..prev_count {
+    prev_rows[i] = arranged.rows[i]
+  }
   // Compute each visible line's origin and range once, then reuse already-shaped
-  // text objects (checking the row's prior slot first for O(1) hits while typing).
+  // text objects (checking the row's shifted prior slot first for O(1) hits while
+  // scrolling or typing).
   for index in 0..count {
-    row := first + index
+    row := arranged.doc_rows[index]
     low := buffer.row_start(doc, row)
     high := doc.length
     if row + 1 < doc.line_count {
@@ -113,16 +149,18 @@ fn line_layout_update(typography: *Typography, arranged: *LineLayout, doc: *cons
     h := line_hash(bytes)
     hashes[index] = h
     prior := LineSlots
-    if index < prev_count {
-      prior = arranged.rows[index]
+    if !has_folds && row >= prev_first && row - prev_first < prev_count {
+      prior = prev_rows[row - prev_first]
+    } else if index < prev_count {
+      prior = prev_rows[index]
     }
     arranged.rows[index] = LineSlots
-    if prior < arranged.allocated && line_slot_claim(arranged, prior, h, bytes.len) {
+    if prior < arranged.allocated && line_slot_claim(arranged, prior, h, bytes.len, wrap_width) {
       arranged.rows[index] = prior
       continue
     }
     for slot in 0..arranged.allocated {
-      if line_slot_claim(arranged, slot, h, bytes.len) {
+      if line_slot_claim(arranged, slot, h, bytes.len, wrap_width) {
         arranged.rows[index] = slot
         break
       }
@@ -144,9 +182,15 @@ fn line_layout_update(typography: *Typography, arranged: *LineLayout, doc: *cons
     if entry.text == nil {
       blank: [1]u8 = [0]
       entry.text = ttf.create(typography.engine, typography.font, &blank[0], 0)
-      if entry.text == nil || !ttf.whitespace_visible(entry.text, true) || !ttf.wrap(entry.text, 0) {
+      if entry.text == nil || !ttf.whitespace_visible(entry.text, true) || !ttf.wrap(entry.text, wrap_width) {
         #panic("line text allocation")
       }
+      entry.wrap = wrap_width
+    } else if entry.wrap != wrap_width {
+      if !ttf.wrap(entry.text, wrap_width) {
+        #panic("line wrap update")
+      }
+      entry.wrap = wrap_width
     }
     bytes := buffer.range(doc, arranged.origins[index], row_ends[index])
     // the native text backend reads length 0 as a C string; give empty lines a real one.
@@ -162,10 +206,32 @@ fn line_layout_update(typography: *Typography, arranged: *LineLayout, doc: *cons
     entry.length = bytes.len
     shaped += 1
   }
+  y_acc: f32 = 0.0
+  for index in 0..count {
+    arranged.row_y[index] = y_acc
+    row_h := typography.line
+    if wrap_width > 0 {
+      tw: i32 = 0
+      th: i32 = 0
+      if ttf.size(arranged.lines[arranged.rows[index]].text, &tw, &th) && #cast(f32, th) > typography.line {
+        lines_tall := #cast(usize, ((#cast(f32, th) + typography.line - 0.5) / typography.line))
+        if lines_tall < 1 {
+          lines_tall = 1
+        }
+        row_h = #cast(f32, lines_tall) * typography.line
+      }
+    }
+    arranged.row_heights[index] = row_h
+    y_acc += row_h
+  }
   arranged.window = line_window_key(doc)
   arranged.first_row = first
   arranged.count = count
   arranged.line = typography.line
+  arranged.viewport_y = viewport.y
+  arranged.wrap_width = wrap_width
+  arranged.folded = has_folds
+  arranged.fold_sig = fsig
   arranged.document = doc
   arranged.identity = identity
   arranged.revision = doc.revision
@@ -173,10 +239,30 @@ fn line_layout_update(typography: *Typography, arranged: *LineLayout, doc: *cons
   arranged.end = viewport.end
   return shaped
 }
+fn layout_row_index(arranged: *const LineLayout, row: usize) usize {
+  if arranged.count == 0 { return LineSlots }
+  if !arranged.folded {
+    if row < arranged.first_row || row >= arranged.first_row + arranged.count { return LineSlots }
+    return row - arranged.first_row
+  }
+  lo: usize = 0
+  hi := arranged.count
+  for lo < hi {
+    mid := lo + (hi - lo) / 2
+    cur := arranged.doc_rows[mid]
+    if cur == row { return mid }
+    if cur < row {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return LineSlots
+}
 fn line_layout_draw(arranged: *LineLayout, color: Rgb, x: f32, y: f32) {
   for index in 0..arranged.count {
     text := arranged.lines[arranged.rows[index]].text
-    if !tint(text, color) || !ttf.draw(text, x, y + #cast(f32, index) * arranged.line) {
+    if !tint(text, color) || !ttf.draw(text, x, y + arranged.row_y[index]) {
       #panic("text draw failed")
     }
   }
@@ -185,8 +271,8 @@ fn line_layout_draw(arranged: *LineLayout, color: Rgb, x: f32, y: f32) {
 // the old whole-viewport substring query.
 fn layout_substring(arranged: *const LineLayout, doc: *const buffer.Document, position: usize, output: *ttf.Substring) bool {
   row := buffer.row_at(doc, position)
-  if row < arranged.first_row || row >= arranged.first_row + arranged.count { return false }
-  index := row - arranged.first_row
+  index := layout_row_index(arranged, row)
+  if index == LineSlots { return false }
   origin := arranged.origins[index]
   if position < origin || position - origin > arranged.lines[arranged.rows[index]].length {
     return false
@@ -194,7 +280,7 @@ fn layout_substring(arranged: *const LineLayout, doc: *const buffer.Document, po
   if !ttf.substring(arranged.lines[arranged.rows[index]].text, #cast(i32, (position - origin)), output) {
     return false
   }
-  output.y += #cast(i32, (#cast(f32, index) * arranged.line))
+  output.y += #cast(i32, arranged.row_y[index])
   return true
 }
 fn line_layout_font(arranged: *LineLayout, font: rawptr) {

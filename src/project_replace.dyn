@@ -4,7 +4,7 @@ struct ProjectReplaceState {
   text_length: usize,
 }
 
-struct ReplaceFile { path: [4096]u8, length: usize, before, after: []u8, count, slot: usize }
+struct ReplaceFile { path: [4096]u8, length: usize, before, after: []u8, count, slot: usize, enabled: bool }
 struct ReplacePlan { arena: *mem.Arena, files: []ReplaceFile, count, total: usize }
 
 fn replace_release(app: *App) {
@@ -22,9 +22,61 @@ fn replace_prepare(app: *App, replacement: []const u8) {
     notice(app, "Run a complete global search first. Replacement refuses partial or pending results.")
     return
   }
-  // Each of up to 16 files keeps its text before and after; reserved, so
-  // only the bytes read and built occupy memory.
-  allocated := arena_owner.create(((buffer.Capacity + 1) * 32 + 65536))
+  // Size the arena from the actual matched files rather than reserving 8.5 GiB.
+  need_paths: [16][4096]u8
+  need_lengths: [16]usize
+  need_sizes: [16]usize
+  need_hits: [16]usize
+  need_files: usize = 0
+  for probe in 0..app.project_find.count {
+    hit := ProjectHit{}
+    if project_search_row(app.project_find.worker, probe, &hit) == 0 {
+      notice(app, "Search results changed. Search again.")
+      return
+    }
+    full: [4096]u8
+    length := copy_text(full[..], app.project_find.root[..app.project_find.root_length])
+    leaf_length := c.string_length(&hit.path[0], 4096)
+    if length + leaf_length + 1 >= 4096 {
+      notice(app, "Result path is too long.")
+      return
+    }
+    add_text(full[..], &length, "/")
+    add_text(full[..], &length, hit.path[..leaf_length])
+    fi: usize = 0
+    for fi < need_files && !buffer.equal(need_paths[fi][..need_lengths[fi]], full[..length]) {
+      fi += 1
+    }
+    if fi == need_files {
+      if need_files == 16 {
+        notice(app, "Replacement spans more than 16 files; narrow the search.")
+        return
+      }
+      info := files.metadata(full[..length]) catch {
+        notice(app, "A result is no longer a regular file. Search again.")
+        return
+      }
+      if (info.mode & 61440) != 32768 || info.size > buffer.Capacity {
+        notice(app, "A result is no longer a regular file. Search again.")
+        return
+      }
+      need_lengths[fi] = copy_text(need_paths[fi][..], full[..length])
+      need_sizes[fi] = #cast(usize, info.size)
+      need_hits[fi] = 0
+      need_files += 1
+    }
+    need_hits[fi] += 1
+  }
+  arena_bytes: usize = 65536 + #sizeof(ReplaceFile) * 16
+  for fi in 0..need_files {
+    after_cap := need_sizes[fi] + need_hits[fi] * replacement.len + 16
+    if after_cap > buffer.Capacity + 1 {
+      after_cap = buffer.Capacity + 1
+    }
+    arena_bytes += need_sizes[fi] + 16 + after_cap
+  }
+  allocated := arena_owner.create(arena_bytes)
+  host.small_pages(allocated.data)
   plan := &app.replacement.plan
   plan.arena = allocated
   allocated = nil
@@ -59,6 +111,7 @@ fn replace_prepare(app: *App, replacement: []const u8) {
       new_item := &plan.files[file_index]
       new_item.length = copy_text(new_item.path[..], full[..length])
       new_item.slot = #cast(usize, -1)
+      new_item.enabled = true
       info := files.metadata(full[..length]) catch {
         notice(app, "A result is no longer a regular file. Search again.")
         return
@@ -76,7 +129,22 @@ fn replace_prepare(app: *App, replacement: []const u8) {
         return
       }
       new_item.before = read
-      new_item.after = mem.push_bytes(plan.arena, buffer.Capacity + 1)
+      file_hits: usize = 1
+      for fi in 0..need_files {
+        if buffer.equal(need_paths[fi][..need_lengths[fi]], full[..length]) {
+          file_hits = need_hits[fi]
+          break
+        }
+      }
+      after_cap := read.len + file_hits * replacement.len + 16
+      if after_cap > buffer.Capacity + 1 {
+        after_cap = buffer.Capacity + 1
+      }
+      if mem.arena_room(plan.arena) < after_cap {
+        notice(app, "A result file grew since search. Search again.")
+        return
+      }
+      new_item.after = mem.push_bytes(plan.arena, after_cap)
       plan.count += 1
     }
     item := &plan.files[file_index]
@@ -126,11 +194,25 @@ fn replace_prepare(app: *App, replacement: []const u8) {
 fn replace_apply(app: *App) {
   plan := &app.replacement.plan
   if plan.files.len == 0 || plan.count == 0 { return }
+  selected_files: usize = 0
+  for i in 0..plan.count {
+    if plan.files[i].enabled {
+      selected_files += 1
+    }
+  }
+  if selected_files == 0 {
+    notice(app, "No files selected for replacement.")
+    return
+  }
   index: usize = 0
-  // Check every file and open document before changing any text.
+  // Check every enabled file and open document before changing any text.
   for index < plan.count {
     item := &plan.files[index]
     item.slot = #cast(usize, -1)
+    if !item.enabled {
+      index += 1
+      continue
+    }
     current_info := files.metadata(item.path[..item.length]) catch {
       notice(app, "A target is no longer a regular file. Nothing applied.")
       return
@@ -165,6 +247,10 @@ fn replace_apply(app: *App) {
   index = 0
   for index < plan.count {
     missing := &plan.files[index]
+    if !missing.enabled {
+      index += 1
+      continue
+    }
     if missing.slot == #cast(usize, -1) {
       if !new_buffer(app) {
         documents_rollback_new(app, created[..created_count], original)
@@ -181,6 +267,10 @@ fn replace_apply(app: *App) {
   index = 0
   for index < plan.count {
     edit := &plan.files[index]
+    if !edit.enabled {
+      index += 1
+      continue
+    }
     doc := app.documents.slots[edit.slot].document
     buffer.checkpoint(doc)
     doc.secondary.count = 0
@@ -211,10 +301,10 @@ fn draw_replace_preview(renderer: rawptr, app: *App, typography: *Typography, wi
   rows := ui_sheet_rows(typography, height, status)
   opening := app.view.animation.panel != .ReplacePreview
   list := ui_sheet_begin(app, ui, typography, "replace preview", width, height, status, title[..used])
-  scrolled := &ui.boxes[list]
-  scrolled.scroll_target = #cast(f32, app.prompt_state.selected) * line
-  ui_list_scroll(app, ui, list, plan.count, 0, line * #cast(f32, rows), opening, false)
-  app.prompt_state.selected = #cast(usize, (scrolled.scroll_target / line + 0.5))
+  if app.prompt_state.selected >= plan.count && plan.count > 0 {
+    app.prompt_state.selected = plan.count - 1
+  }
+  ui_list_scroll(app, ui, list, plan.count, app.prompt_state.selected, line * #cast(f32, rows), opening, true)
   window := ui_list_window(ui, list, plan.count, line * #cast(f32, rows))
   ui_push(ui, list)
   ui_spacer(ui, "above", #cast(f32, window.first) * line)
@@ -222,18 +312,24 @@ fn draw_replace_preview(renderer: rawptr, app: *App, typography: *Typography, wi
   for index in window.first..window.last {
     item := &plan.files[index]
     length: usize = 0
+    if item.enabled {
+      add_text(label[..], &length, "[x] ")
+    } else {
+      add_text(label[..], &length, "[ ] ")
+    }
     add_number(label[..], &length, item.count)
     add_text(label[..], &length, " matches  ")
     add_text(label[..], &length, item.path[..item.length])
-    row := ui_make(ui, ui_hash_number(ui.boxes[list].key, index), UiText | UiHover)
+    row := ui_make(ui, ui_hash_number(ui.boxes[list].key, index), UiText | UiHover | UiClickable)
     ui_text_set(ui, row, label[..length])
+    ui.boxes[row].value = index
     ui_size(ui, row, UiAxisX, .Percent, 1.0, 1.0)
     ui_size(ui, row, UiAxisY, .Pixels, line / typography.scale, 1.0)
-    ui_animate(app, ui, row, false)
+    ui_animate(app, ui, row, index == app.prompt_state.selected)
   }
   ui_spacer(ui, "below", #cast(f32, (plan.count - window.last)) * line)
   ui_pop(ui)
-  ui_sheet_end(ui, "enter applies to buffers (not disk) • esc cancels • arrows or wheel scroll")
+  ui_sheet_end(ui, "space toggles file • enter applies selected (not disk) • esc cancels • arrows choose")
   ui_layout(ui)
   ui_render(renderer, ui, typography, width, height)
 }

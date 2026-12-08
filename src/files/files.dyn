@@ -13,7 +13,7 @@ use "core/slice"
 // stamp: the file as last opened or saved; unchanged stamps let a save skip
 // re-reading the whole file to prove nothing else wrote it. fs.Metadata{}
 // (mode 0) is an unknown stamp.
-pub struct State { path: [4096]u8, length: usize, recovery_owned: bool, stamp: fs.Metadata }
+pub struct State { path: [4096]u8, length: usize, recovery_owned: bool, new_file: bool, stamp: fs.Metadata }
 
 
 pub fn name(state: *const State) []const u8 {
@@ -74,6 +74,28 @@ pub fn resolve(path: []const u8, output: []u8) []const u8 {
   at += leaf.len
   output[at] = 0
   return output[..at]
+}
+// Follow symlinks to the canonical target path so the editor can open symlinked
+// files safely by editing their target rather than replacing the link.
+pub fn resolve_target(path: []const u8, output: []u8) []const u8 {
+  if path.len == 0 || path.len >= 4000 || output.len < 4096 { return output[..0] }
+  source: [4096]u8
+  encoded := cstring.bounded(source[..], path) catch { return output[..0] }
+  if realpath(encoded, &output[0]) == nil { return output[..0] }
+  length := c.string_length(&output[0], output.len)
+  if length == 0 || length >= 4000 { return output[..0] }
+  return output[..length]
+}
+// Prepare an empty buffer named after a nonexistent file so `dna new.dyn` and
+// `:e new.dyn` can edit and save it cleanly with `:w`.
+pub fn create_named(state: *State, document: *buffer.Document, path: []const u8) bool {
+  if buffer.dirty(document) { return false }
+  candidate := State{ new_file: true }
+  if !set_name(&candidate, path) { return false }
+  if !buffer.load(document, "") { return false }
+  discard_recovery(state)
+  state.* = candidate
+  return true
 }
 // Path stat must not open a FIFO/device and block the UI.
 pub fn metadata(path: []const u8) fs.Metadata!io.IoErr {
@@ -457,7 +479,7 @@ pub fn save_start(job: *SaveJob, state: *State, document: *const buffer.Document
     job.error = "Invalid file path."
     return false
   }
-  job.same = buffer.equal(path, name(state))
+  job.same = buffer.equal(path, name(state)) && !state.new_file
   info := metadata(path) catch fs.Metadata{}
   exists := info.mode != 0
   if fs.is_symbolic_link(info) {
@@ -572,6 +594,7 @@ pub fn save_finish(job: *SaveJob, state: *State, document: *buffer.Document) []c
   }
   _ = set_name(state, path)
   state.recovery_owned = false
+  state.new_file = false
   state.stamp = path_stamp(path)
   buffer.mark_saved_snapshot(document, &job.snapshot)
   return ""

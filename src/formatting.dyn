@@ -5,6 +5,7 @@ struct Formatting {
   identity: u64,
   revision: u64,
   save: bool,
+  lsp_save: bool,
   default_command: bool,
   source_length: usize,
   slot: usize,
@@ -28,7 +29,41 @@ fn format_release(app: *App) {
     job_close(app.formatting.process)
     app.formatting.process = nil
   }
+  app.formatting.lsp_save = false
   buffer.snapshot_release(&app.formatting.snapshot)
+}
+// Finish a pending format-on-save when LSP formatting completes or cannot run.
+fn format_lsp_save_finish(app: *App) {
+  if !app.formatting.lsp_save { return }
+  path: [4096]u8
+  path_length := copy_text(path[..], app.formatting.path[..app.formatting.path_length])
+  app.formatting.lsp_save = false
+  app.formatting.save = false
+  save_file_ready(app, path[..path_length])
+}
+// Ask a ready formatting-capable LSP to format before saving. Returns true if
+// a request is now in flight.
+fn format_lsp_save_try(app: *App, resolved: []const u8) bool {
+  server := lsp_for(app)
+  if server >= 8 || !app.lsp.servers[server].ready || !app.lsp.servers[server].formatting_provider {
+    return false
+  }
+  slot := app.documents.slots[app.documents.active]
+  state := &app.formatting
+  state.slot = app.documents.active
+  state.identity = slot.identity
+  state.revision = slot.document.revision
+  state.save = true
+  state.lsp_save = true
+  state.path_length = copy_text(state.path[..], resolved)
+  state.source_length = copy_text(state.source[..], files.name(&slot.file))
+  lsp_request(app, .Formatting, "")
+  if app.lsp.pending == 0 || app.lsp.kind != .Formatting {
+    state.lsp_save = false
+    state.save = false
+    return false
+  }
+  return true
 }
 fn format_command(app: *App, file: *const FileConfig, filetype: []const u8, output: []u8) []const u8 {
   if file.has_language && file.language.formatter_length > 0 {
@@ -52,12 +87,18 @@ fn format_command(app: *App, file: *const FileConfig, filetype: []const u8, outp
   return output[..0]
 }
 fn format_start(app: *App, save: bool, path: []const u8) {
-  if app.formatting.process != nil {
+  if app.formatting.process != nil || app.formatting.lsp_save {
+    if save {
+      save_cancel(app)
+    }
     notice(app, "A formatter is already running. Use :format-cancel to stop it.")
     return
   }
   slot := app.documents.slots[app.documents.active]
   if slot.terminal.handle != nil {
+    if save {
+      save_cancel(app)
+    }
     status_error(app, "Terminal buffers cannot be formatted.")
     return
   }
@@ -71,26 +112,44 @@ fn format_start(app: *App, save: bool, path: []const u8) {
   if filetype.len == 0 {
     filetype = filetype_name(slot)
   }
-  command_buf: [1025]u8
-  command := format_command(app, file, filetype, command_buf[..1024])
-  if command.len == 0 {
-    if !save && lsp_for(app) < 8 {
-      lsp_request(app, .Formatting, "")
-      return
-    }
-    status_error(app, "Set formatter in this language's configuration first.")
-    return
-  }
-  command_buf[command.len] = 0
   resolved_storage: [4096]u8
   resolved: []const u8 = ""
   if save {
     resolved = files.resolve(path, resolved_storage[..])
     if resolved.len == 0 {
+      save_cancel(app)
       notice(app, "Invalid save destination; formatter not started.")
       return
     }
   }
+  if !has_explicit_formatter {
+    server := lsp_for(app)
+    if server < 8 && app.lsp.servers[server].ready && app.lsp.servers[server].formatting_provider {
+      if save {
+        if format_lsp_save_try(app, resolved) { return }
+      } else {
+        lsp_request(app, .Formatting, "")
+        return
+      }
+    }
+  }
+  command_buf: [1025]u8
+  command := format_command(app, file, filetype, command_buf[..1024])
+  if command.len == 0 {
+    if save {
+      if format_lsp_save_try(app, resolved) { return }
+      // Auto format on save silently skips formatting when no formatter or LSP is available.
+      save_file_ready(app, resolved)
+      return
+    }
+    if lsp_for(app) < 8 {
+      lsp_request(app, .Formatting, "")
+      return
+    }
+    status_error(app, "No formatter or language server available for this file.")
+    return
+  }
+  command_buf[command.len] = 0
   directory: [4096]u8
   root := file_config_directory(file.path[..file.path_length])
   if file.project_length > 0 {
@@ -120,6 +179,14 @@ fn format_start(app: *App, save: bool, path: []const u8) {
   arena_owner.release(listing)
   if process == nil {
     buffer.snapshot_release(&snapshot)
+    if save {
+      if !has_explicit_formatter {
+        if format_lsp_save_try(app, resolved) { return }
+        save_file_ready(app, resolved)
+        return
+      }
+      save_cancel(app)
+    }
     notice(app, "Could not start the formatter.")
     return
   }
@@ -141,12 +208,23 @@ fn format_tick(app: *App) bool {
   if state.process == nil { return false }
   status := job_status(state.process)
   if status == 1 { return false }
-  defer format_release(app)
   if status != 2 {
-    if state.default_command && !state.save && lsp_for(app) < 8 {
-      lsp_request(app, .Formatting, "")
-      return true
+    if state.default_command {
+      if state.save {
+        saved_path: [4096]u8
+        saved_len := copy_text(saved_path[..], state.path[..state.path_length])
+        format_release(app)
+        if format_lsp_save_try(app, saved_path[..saved_len]) { return true }
+        save_file_ready(app, saved_path[..saved_len])
+        return true
+      }
+      if lsp_for(app) < 8 {
+        format_release(app)
+        lsp_request(app, .Formatting, "")
+        return true
+      }
     }
+    defer format_release(app)
     error: [4096]u8
     error_length := job_error(state.process, &error[0], 4096)
     if error_length > 0 {
@@ -161,6 +239,7 @@ fn format_tick(app: *App) bool {
     save_cancel(app)
     return true
   }
+  defer format_release(app)
   slot := app.documents.slots[state.slot]
   if slot.document == nil || slot.identity != state.identity || slot.document.revision != state.revision || app.documents.active != state.slot || app.prompt_state.panel != .None || !buffer.equal(files.name(&slot.file), state.source[..state.source_length]) {
     save_cancel(app)

@@ -1,0 +1,499 @@
+// Typed LSP result decoding, symbol collection/filtering, and result presentation.
+// Responses are decoded once into compact typed entries so filtering and UI
+// rendering read typed fields directly instead of walking JSON ASTs per frame.
+
+use "./lsp"
+
+const LspSymbolLimit: usize = 4096
+
+struct LspSymbolEntry {
+  raw: *const json.Value,
+  name: []const u8,
+  kind: u8,
+  depth: u8,
+  line: u32,
+  line_valid: bool,
+}
+
+struct LspResultEntry {
+  label: []const u8,
+  detail: []const u8,
+  kind: u8,
+  depth: u8,
+  line: u32,
+  line_valid: bool,
+}
+
+fn lsp_symbols_ensure(state: *LspResults) bool {
+  if state.symbols.len != 0 { return true }
+  allocated := arena_owner.create(LspSymbolLimit * #sizeof(LspSymbolEntry) + 64)
+  host.small_pages(allocated.data)
+  raw := mem.push_bytes(allocated, LspSymbolLimit * #sizeof(LspSymbolEntry))
+  state.symbols_arena = allocated
+  state.symbols = #slice(#cast(*LspSymbolEntry, &raw[0]), LspSymbolLimit)
+  return true
+}
+
+fn lsp_decode_symbol_range(item: *const json.Value) *const json.Value {
+  location := json.object_get(item, "location")
+  if json.is_object(location) { return json.object_get(location, "range") }
+  range := json.object_get(item, "selectionRange")
+  if json.is_missing(range) {
+    range = json.object_get(item, "range")
+  }
+  return range
+}
+
+// Flatten DocumentSymbol trees (children) and SymbolInformation lists into
+// compact typed entries allocated lazily on demand.
+fn lsp_symbols_collect(state: *LspResults, value: *const json.Value, depth: u8) {
+  if !json.is_array(value) { return }
+  if !lsp_symbols_ensure(state) { return }
+  item := value.first
+  for item != nil && state.symbol_count < state.symbols.len {
+    if json.is_object(item) {
+      name := json_text(item, "name")
+      if name.len > 0 {
+        kind := lsp.number(json.object_get(item, "kind"))
+        range := lsp_decode_symbol_range(item)
+        line := lsp.number(json.object_get(json.object_get(range, "start"), "line"))
+        state.symbols[state.symbol_count] = LspSymbolEntry{
+          raw: item,
+          name: name,
+          kind: #cast(u8, kind.value),
+          depth: depth,
+          line: #cast(u32, line.value),
+          line_valid: line.valid,
+        }
+        state.symbol_count += 1
+        if depth < 32 {
+          lsp_symbols_collect(state, json.object_get(item, "children"), depth + 1)
+        }
+      }
+    }
+    item = item.next
+  }
+}
+
+fn lsp_symbols_filter(app: *App) {
+  state := &app.lsp.results
+  query := app.lsp.symbol_query[..app.lsp.symbol_query_length]
+  state.count = 0
+  for index in 0..state.symbol_count {
+    if state.count == 128 { break }
+    symbol := &state.symbols[index]
+    if fuzzy.score(symbol.name, query) != fuzzy.NoMatch {
+      state.items[state.count] = symbol.raw
+      // Nesting only reads as a tree when nothing is filtered out.
+      depth: u8 = 0
+      if query.len == 0 {
+        depth = symbol.depth
+      }
+      state.decoded[state.count] = LspResultEntry{
+        label: symbol.name,
+        kind: symbol.kind,
+        depth: depth,
+        line: symbol.line,
+        line_valid: symbol.line_valid,
+      }
+      state.count += 1
+    }
+  }
+  state.decoded_valid = true
+  app.prompt_state.selected = 0
+}
+
+fn lsp_decode_completions(state: *LspResults) {
+  for index in 0..state.count {
+    item := state.items[index]
+    kind := lsp.number(json.object_get(item, "kind"))
+    state.decoded[index] = LspResultEntry{
+      label: json_text(item, "label"),
+      detail: json_text(item, "detail"),
+      kind: #cast(u8, kind.value),
+    }
+  }
+  state.decoded_valid = true
+}
+
+fn lsp_decode_items(state: *LspResults) {
+  for index in 0..state.count {
+    item := state.items[index]
+    case state.kind {
+      .CodeAction => {
+        state.decoded[index] = LspResultEntry{ label: json_text(item, "title") }
+      }
+      .Completion => {
+        kind := lsp.number(json.object_get(item, "kind"))
+        state.decoded[index] = LspResultEntry{
+          label: json_text(item, "label"),
+          detail: json_text(item, "detail"),
+          kind: #cast(u8, kind.value),
+        }
+      }
+      _ => {
+        uri := json_text(item, "uri")
+        if uri.len == 0 {
+          uri = json_text(item, "targetUri")
+        }
+        range := json.object_get(item, "range")
+        if json.is_missing(range) {
+          range = json.object_get(item, "targetSelectionRange")
+        }
+        line := lsp.number(json.object_get(json.object_get(range, "start"), "line"))
+        state.decoded[index] = LspResultEntry{
+          label: uri,
+          line: #cast(u32, line.value),
+          line_valid: line.valid,
+        }
+      }
+    }
+  }
+  state.decoded_valid = true
+}
+
+fn lsp_symbol_kind(kind: usize) []const u8 {
+  names: []const []const u8 = ["file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key", "null", "enum member", "struct", "event", "operator", "type parameter"]
+  if kind < 1 || kind > names.len { return "symbol" }
+  return names[kind - 1]
+}
+
+// A symbol's file and range: SymbolInformation and WorkspaceSymbol carry a
+// location; DocumentSymbol belongs to the requesting document.
+fn lsp_symbol_location(app: *App, item: *const json.Value, path: []u8, range: **const json.Value) []const u8 {
+  location := json.object_get(item, "location")
+  if json.is_object(location) {
+    range.* = json.object_get(location, "range")
+    return lsp.path(json_text(location, "uri"), path)
+  }
+  range.* = json.object_get(item, "selectionRange")
+  if json.is_missing(range.*) {
+    range.* = json.object_get(item, "range")
+  }
+  state := &app.lsp.results
+  if state.slot >= app.documents.slots.len || app.documents.slots[state.slot].identity != state.identity {
+    return path[..0]
+  }
+  return path[..copy_text(path, files.name(&app.documents.slots[state.slot].file))]
+}
+
+fn lsp_symbol_label(app: *App, row: usize, output: []u8) usize {
+  state := &app.lsp.results
+  entry := &state.decoded[row]
+  used: usize = 0
+  for level in 0..#cast(usize, entry.depth) {
+    add_text(output, &used, "  ")
+  }
+  add_text(output, &used, entry.label)
+  add_text(output, &used, "  ")
+  add_text(output, &used, lsp_symbol_kind(entry.kind))
+  add_text(output, &used, "  ")
+  if state.kind == .WorkspaceSymbol {
+    path: [4096]u8
+    range: *const json.Value = nil
+    file := lsp_symbol_location(app, state.items[row], path[..], &range)
+    add_text(output, &used, file)
+  }
+  if entry.line_valid {
+    add_text(output, &used, ":")
+    add_number(output, &used, #cast(usize, entry.line) + 1)
+  }
+  return used
+}
+
+// Typing in a symbol picker: filter locally, and ask the server again for
+// workspace symbols.
+fn lsp_symbol_query(app: *App, text: []const u8, erase: bool) {
+  if erase {
+    // Remove one UTF-8 character.
+    for app.lsp.symbol_query_length > 0 {
+      app.lsp.symbol_query_length -= 1
+      if (app.lsp.symbol_query[app.lsp.symbol_query_length] & 192) != 128 { break }
+    }
+  } else if app.lsp.symbol_query_length + text.len <= 256 {
+    _ = copy_text(app.lsp.symbol_query[app.lsp.symbol_query_length..], text)
+    app.lsp.symbol_query_length += text.len
+  }
+  lsp_symbols_filter(app)
+  if app.lsp.results.kind == .WorkspaceSymbol {
+    if app.lsp.pending != 0 {
+      app.lsp.symbol_requery = true
+    } else {
+      lsp_request(app, .WorkspaceSymbol, app.lsp.symbol_query[..app.lsp.symbol_query_length])
+    }
+  }
+}
+
+fn lsp_symbols_open(app: *App, kind: LspRequest) {
+  app.lsp.symbol_query_length = 0
+  app.lsp.symbol_requery = false
+  lsp_request(app, kind, "")
+}
+
+fn lsp_result_label(app: *App, row: usize, output: []u8) usize {
+  state := &app.lsp.results
+  if !state.decoded_valid {
+    lsp_decode_items(state)
+  }
+  entry := &state.decoded[row]
+  case state.kind {
+    .DocumentSymbol, .WorkspaceSymbol => {
+      return lsp_symbol_label(app, row, output)
+    }
+    .Completion, .CodeAction => {
+      return copy_text(output, entry.label)
+    }
+    _ => {}
+  }
+  path: [4096]u8
+  used := copy_text(output, lsp.path(entry.label, path[..]))
+  add_text(output, &used, ":")
+  add_number(output, &used, #cast(usize, entry.line) + 1)
+  return used
+}
+
+fn lsp_popup(app: *App, output: []u8) usize {
+  used := copy_text(output, "Language results — arrows choose; Enter accepts; Escape cancels\n\n")
+  state := &app.lsp.results
+  if state.kind == .DocumentSymbol || state.kind == .WorkspaceSymbol {
+    used = copy_text(output, "Symbols — type to filter; arrows choose; Enter goes; Escape cancels\n> ")
+    add_text(output, &used, app.lsp.symbol_query[..app.lsp.symbol_query_length])
+    add_text(output, &used, "_\n\n")
+    if state.count == 0 {
+      add_text(output, &used, "  (no matching symbols)\n")
+    }
+  }
+  rows: usize = 16
+  if state.kind == .Completion {
+    used = 0
+    rows = 8
+  }
+  first: usize = 0
+  if app.prompt_state.selected >= rows {
+    first = app.prompt_state.selected - rows + 1
+  }
+  index := first
+  for index < state.count && index < first + rows {
+    if index == app.prompt_state.selected {
+      add_text(output, &used, "> ")
+    } else {
+      add_text(output, &used, "  ")
+    }
+    label: [4096]u8
+    length := lsp_result_label(app, index, label[..])
+    add_text(output, &used, label[..length])
+    add_text(output, &used, "\n")
+    index += 1
+  }
+  return used
+}
+
+// True when .LspResults shows navigable code locations (symbols, references,
+// definitions, type definitions, implementations) in the split live-preview
+// SurfacePicker layout.
+fn lsp_picker_active(app: *const App) bool {
+  if app.prompt_state.panel != .LspResults { return false }
+  kind := app.lsp.results.kind
+  return kind == .DocumentSymbol || kind == .WorkspaceSymbol || kind == .References || kind == .Definition || kind == .TypeDefinition || kind == .Implementation
+}
+
+fn lsp_result_target(app: *App, row: usize, path_out: []u8, line_out: *usize) usize {
+  state := &app.lsp.results
+  if row >= state.count { return 0 }
+  if !state.decoded_valid {
+    lsp_decode_items(state)
+  }
+  entry := &state.decoded[row]
+  line_out.* = entry.line
+  if state.kind == .DocumentSymbol || state.kind == .WorkspaceSymbol {
+    range: *const json.Value = nil
+    file := lsp_symbol_location(app, state.items[row], path_out, &range)
+    return file.len
+  }
+  file := lsp.path(entry.label, path_out)
+  return file.len
+}
+
+// Repositionable split-pane picker with live centered syntax-highlighted file
+// preview for Space s (file symbols), Space S (workspace symbols), and LSP
+// references/definitions/type definitions/implementations.
+fn draw_lsp_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32, status: f32) {
+  state := &app.lsp.results
+  count := state.count
+  selected := app.prompt_state.selected
+  if count > 0 && selected >= count {
+    selected = count - 1
+    app.prompt_state.selected = selected
+  }
+  padding := 12.0 * typography.scale
+  scale := typography.scale
+  line := typography.line
+  natural := window_popup_rect(width, height, status)
+  target_rect := place_rect(app, SurfacePicker, width, height, status, scale, natural)
+  rect := animated_surface(app, SurfacePicker, target_rect, scale)
+  placed_rects[SurfacePicker] = rect
+  body_height := rect.height - padding * 2.0 - line * 3.0
+  rows: usize = 1
+  if body_height > line {
+    rows = #cast(usize, (body_height / line))
+  }
+  app.picker_state.rows = rows
+  preview := app.config.picker_preview && rect.width >= typography.cell * 72.0
+  list_width := rect.width - padding * 2.0
+  if preview {
+    list_width = (rect.width - padding * 3.0) * 0.45
+  }
+  ui := &app.ui
+  ui_panel_begin(ui, typography)
+  opening := app.view.animation.panel != .LspResults
+  _ = ui_frame(ui, "lsp_picker", rect, padding, padding, scale)
+  head := mem.push_bytes(ui.frame_arena, 1024)
+  used: usize = 0
+  case state.kind {
+    .DocumentSymbol => {
+      add_text(head, &used, "file symbols > ")
+      add_text(head, &used, app.lsp.symbol_query[..app.lsp.symbol_query_length])
+      add_text(head, &used, "_")
+    }
+    .WorkspaceSymbol => {
+      add_text(head, &used, "workspace symbols > ")
+      add_text(head, &used, app.lsp.symbol_query[..app.lsp.symbol_query_length])
+      add_text(head, &used, "_")
+    }
+    .References => { add_text(head, &used, "references") }
+    .Definition => { add_text(head, &used, "definitions") }
+    .TypeDefinition => { add_text(head, &used, "type definitions") }
+    .Implementation => { add_text(head, &used, "implementations") }
+    _ => { add_text(head, &used, "results") }
+  }
+  header := ui_label(ui, "header", head[..used], 0)
+  ui_size(ui, header, UiAxisX, .Percent, 1.0, 0.0)
+  spacer := ui_make(ui, ui_key(ui, "above divider"), 0)
+  ui_size(ui, spacer, UiAxisY, .Pixels, line * 0.5 / scale, 1.0)
+  divider := ui_make(ui, ui_key(ui, "divider"), UiBackground)
+  ui.boxes[divider].fill = theme().border
+  ui_size(ui, divider, UiAxisX, .Percent, 1.0, 1.0)
+  ui_size(ui, divider, UiAxisY, .Pixels, 1.0, 1.0)
+  below := ui_make(ui, ui_key(ui, "below divider"), 0)
+  ui_size(ui, below, UiAxisY, .Pixels, line * 0.5 / scale - 1.0, 1.0)
+  body := ui_make(ui, ui_key(ui, "body"), 0)
+  ui.boxes[body].axis = UiAxisX
+  ui_size(ui, body, UiAxisX, .Percent, 1.0, 1.0)
+  ui_size(ui, body, UiAxisY, .Pixels, line * #cast(f32, rows) / scale, 1.0)
+  ui_push(ui, body)
+  list := ui_make(ui, ui_key(ui, "list"), UiClip | UiScroll)
+  ui_size(ui, list, UiAxisX, .Pixels, list_width / scale, 1.0)
+  ui_size(ui, list, UiAxisY, .Percent, 1.0, 1.0)
+  ui_list_scroll(app, ui, list, count, selected, line * #cast(f32, rows), opening, opening || selected != ui.picker_selected || count != ui.picker_count)
+  window := ui_list_window(ui, list, count, line * #cast(f32, rows))
+  ui_push(ui, list)
+  ui_spacer(ui, "above", #cast(f32, window.first) * line)
+  label := mem.push_bytes(ui.frame_arena, 4096)
+  for row in window.first..window.last {
+    length := lsp_result_label(app, row, label)
+    item := ui_make(ui, ui_hash_number(ui.boxes[list].key, row), UiClickable | UiHover | UiText)
+    ui_text_set(ui, item, label[..length])
+    ui.boxes[item].value = row
+    ui.boxes[item].padding[0] = typography.cell
+    ui_size(ui, item, UiAxisX, .Percent, 1.0, 1.0)
+    ui_size(ui, item, UiAxisY, .Pixels, line / scale, 1.0)
+    ui_animate(app, ui, item, row == selected)
+  }
+  ui_spacer(ui, "below", #cast(f32, (count - window.last)) * line)
+  if count == 0 {
+    empty := ui_label(ui, "empty", "(no matching symbols)", UiMuted)
+    ui.boxes[empty].padding[0] = typography.cell
+  }
+  ui_pop(ui)
+  preview_box: usize = 0
+  if preview {
+    gutter := ui_make(ui, ui_key(ui, "gutter"), 0)
+    ui.boxes[gutter].axis = UiAxisX
+    ui_size(ui, gutter, UiAxisX, .Pixels, padding / scale, 1.0)
+    ui_size(ui, gutter, UiAxisY, .Percent, 1.0, 1.0)
+    ui_push(ui, gutter)
+    before := ui_make(ui, ui_key(ui, "before"), 0)
+    ui_size(ui, before, UiAxisX, .Pixels, padding * 0.5 / scale, 1.0)
+    separator := ui_make(ui, ui_key(ui, "separator"), UiBackground)
+    ui.boxes[separator].fill = theme().border
+    ui_size(ui, separator, UiAxisX, .Pixels, 1.0, 1.0)
+    ui_size(ui, separator, UiAxisY, .Percent, 1.0, 1.0)
+    ui_pop(ui)
+    preview_box = ui_make(ui, ui_key(ui, "preview"), UiClip)
+    ui_size(ui, preview_box, UiAxisX, .Percent, 1.0, 0.0)
+    ui_size(ui, preview_box, UiAxisY, .Percent, 1.0, 1.0)
+  }
+  ui_pop(ui)
+  footer: [256]u8
+  footer_len: usize = 0
+  if count > 0 {
+    add_number(footer[..], &footer_len, selected + 1)
+  } else {
+    add_number(footer[..], &footer_len, 0)
+  }
+  add_text(footer[..], &footer_len, "/")
+  add_number(footer[..], &footer_len, count)
+  add_text(footer[..], &footer_len, "  arrows choose  enter jumps  esc cancels")
+  filler := ui_make(ui, ui_key(ui, "filler"), 0)
+  ui_size(ui, filler, UiAxisY, .Percent, 1.0, 0.0)
+  footer_box := ui_label(ui, "footer", footer[..footer_len], UiMuted)
+  ui_size(ui, footer_box, UiAxisX, .Percent, 1.0, 0.0)
+  ui_pop(ui)
+  ui.picker_selected = selected
+  ui.picker_count = count
+  ui_layout(ui)
+  ui_render(renderer, ui, typography, width, height)
+  if preview {
+    area := ui.boxes[preview_box].rect
+    path: [4096]u8
+    target_line: usize = 0
+    path_len := lsp_result_target(app, selected, path[..], &target_line)
+    if path_len > 0 {
+      open_doc: *buffer.Document = nil
+      for slot in app.documents.slots {
+        if slot.document != nil && buffer.equal(files.name(&slot.file), path[..path_len]) {
+          open_doc = slot.document
+          break
+        }
+      }
+      focus_row: usize = 0
+      focus_ok := false
+      if open_doc != nil {
+        preview_update_doc_line(app, typography, path[..path_len], open_doc, target_line)
+        focus_row = app.picker_state.preview.focus_row
+        focus_ok = app.picker_state.preview.focus_active
+      } else {
+        project_search_preview_update(app, typography, path[..path_len], target_line + 1, rows)
+        if target_line + 1 >= app.project_find.preview_first_line {
+          focus_row = target_line + 1 - app.project_find.preview_first_line
+          focus_ok = true
+        }
+      }
+      shown := app.picker_state.preview.bytes[..app.picker_state.preview.length]
+      colors := picker_preview_colors(app, path[..path_len], nil, shown)
+      ui_clip_rect(renderer, area)
+      if focus_ok && focus_row < rows {
+        band := platform.Rect{ x: area.x, y: area.y + #cast(f32, focus_row) * line, width: area.width, height: line }
+        if !paint(renderer, theme().selection) || !platform.fill(renderer, &band) {
+          #panic("lsp picker preview focus band")
+        }
+      }
+      if !preview_draw_colored(typography.preview_text, area.x, area.y, theme().text, colors) {
+        #panic("lsp picker preview draw")
+      }
+      ui_clip_reset(renderer)
+    }
+  }
+}
+
+fn lsp_picker_mouse(app: *App, typography: *Typography, x: f32, y: f32, pressed: bool, moved: bool, clicks: u8) {
+  if !app.config.mouse_enabled { return }
+  hit := ui_popup_press(app, typography, "lsp_picker", x, y, pressed, moved)
+  if hit == 0 { return }
+  row := app.ui.boxes[hit].value
+  if row >= app.lsp.results.count { return }
+  app.prompt_state.selected = row
+  if clicks >= 2 {
+    lsp_accept(app)
+  }
+}

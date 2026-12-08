@@ -90,10 +90,482 @@ fn selection_extent(data: rawptr, region: *const ttf.Substring) bool {
 fn selection_paint(data: rawptr, rectangle: *const platform.Rect) bool {
   return paint(data, theme().selection) && platform.fill(data, rectangle)
 }
+fn search_match_paint(data: rawptr, rectangle: *const platform.Rect) bool {
+  base := theme().background
+  accent := theme().diagnostic_warning
+  tint := Rgb{
+    red: #cast(u8, (#cast(u32, base.red) * 7 + #cast(u32, accent.red) * 3) / 10),
+    green: #cast(u8, (#cast(u32, base.green) * 7 + #cast(u32, accent.green) * 3) / 10),
+    blue: #cast(u8, (#cast(u32, base.blue) * 7 + #cast(u32, accent.blue) * 3) / 10),
+  }
+  return paint(data, tint) && platform.fill(data, rectangle)
+}
+const BracketScanLimit: usize = 65536
+struct MatchingBracket {
+  found: bool,
+  open_pos: usize,
+  close_pos: usize,
+}
+fn bracket_pair_open(ch: u8) u8 {
+  if ch == '(' { return ')' }
+  if ch == '[' { return ']' }
+  if ch == '{' { return '}' }
+  return 0
+}
+fn bracket_pair_close(ch: u8) u8 {
+  if ch == ')' { return '(' }
+  if ch == ']' { return '[' }
+  if ch == '}' { return '{' }
+  return 0
+}
+fn quote_escaped(doc: *const buffer.Document, pos: usize) bool {
+  slashes: usize = 0
+  cur := pos
+  for cur > 0 {
+    cur -= 1
+    if buffer.byte_at(doc, cur) != '\\' { break }
+    slashes += 1
+  }
+  return (slashes & 1) == 1
+}
+fn in_double_quotes(doc: *const buffer.Document, pos: usize) bool {
+  cur := buffer.line_start(doc, pos)
+  inside := false
+  for cur < pos {
+    b := buffer.byte_at(doc, cur)
+    if inside && b == '\\' && cur + 1 < pos {
+      cur += 2
+      continue
+    }
+    if b == '"' {
+      inside = !inside
+    }
+    cur += 1
+  }
+  return inside
+}
+fn find_enclosing_opener(doc: *const buffer.Document, pos: usize, open_ch: u8, close_ch: u8, skip_strings: bool) MatchingBracket {
+  if doc == nil || pos == 0 { return MatchingBracket{} }
+  depth: usize = 1
+  floor: usize = 0
+  if pos > BracketScanLimit {
+    floor = pos - BracketScanLimit
+  }
+  cur := pos
+  in_string := false
+  for cur > floor {
+    cur -= 1
+    b := buffer.byte_at(doc, cur)
+    if b == 10 {
+      in_string = false
+      continue
+    }
+    if skip_strings && b == '"' && !quote_escaped(doc, cur) {
+      in_string = !in_string
+      continue
+    }
+    if in_string { continue }
+    if b == close_ch {
+      depth += 1
+    } else if b == open_ch {
+      depth -= 1
+      if depth == 0 { return MatchingBracket{ found: true, open_pos: cur, close_pos: pos } }
+    }
+  }
+  return MatchingBracket{}
+}
+fn find_matching_bracket(doc: *const buffer.Document, pos: usize, insert: bool) MatchingBracket {
+  if doc == nil || doc.length == 0 { return MatchingBracket{} }
+  at := pos
+  ch: u8 = 0
+  if at < doc.length {
+    ch = buffer.byte_at(doc, at)
+  }
+  if bracket_pair_open(ch) == 0 && bracket_pair_close(ch) == 0 {
+    if !insert || pos == 0 { return MatchingBracket{} }
+    at = pos - 1
+    if at >= doc.length { return MatchingBracket{} }
+    ch = buffer.byte_at(doc, at)
+    // In insert mode, only look back at closing brackets just typed; scanning
+    // forward from an unclosed opener just typed would steal an outer closer.
+    if bracket_pair_close(ch) == 0 { return MatchingBracket{} }
+  }
+  skip_strings := !in_double_quotes(doc, at)
+  close_ch := bracket_pair_open(ch)
+  if close_ch != 0 {
+    depth: usize = 1
+    limit := doc.length
+    if at + BracketScanLimit < limit {
+      limit = at + BracketScanLimit
+    }
+    cur := at + 1
+    in_string := false
+    for cur < limit {
+      b := buffer.byte_at(doc, cur)
+      if b == 10 {
+        in_string = false
+        cur += 1
+        continue
+      }
+      if skip_strings {
+        if in_string && b == '\\' && cur + 1 < limit {
+          cur += 2
+          continue
+        }
+        if b == '"' {
+          in_string = !in_string
+          cur += 1
+          continue
+        }
+        if in_string {
+          cur += 1
+          continue
+        }
+      }
+      if b == ch {
+        depth += 1
+      } else if b == close_ch {
+        depth -= 1
+        if depth == 0 { return MatchingBracket{ found: true, open_pos: at, close_pos: cur } }
+      }
+      cur += 1
+    }
+    return MatchingBracket{}
+  }
+  open_ch := bracket_pair_close(ch)
+  if open_ch != 0 { return find_enclosing_opener(doc, at, open_ch, ch, skip_strings) }
+  return MatchingBracket{}
+}
+fn bracket_match_paint(data: rawptr, rectangle: *const platform.Rect) bool {
+  base := theme().background
+  accent := theme().syntax_function
+  tint := Rgb{
+    red: #cast(u8, (#cast(u32, base.red) * 7 + #cast(u32, accent.red) * 3) / 10),
+    green: #cast(u8, (#cast(u32, base.green) * 7 + #cast(u32, accent.green) * 3) / 10),
+    blue: #cast(u8, (#cast(u32, base.blue) * 7 + #cast(u32, accent.blue) * 3) / 10),
+  }
+  return paint(data, tint) && platform.fill(data, rectangle)
+}
+fn word_occurrence_paint(data: rawptr, rectangle: *const platform.Rect) bool {
+  base := theme().background
+  sel := theme().selection
+  tint := Rgb{
+    red: #cast(u8, (#cast(u32, base.red) * 65 + #cast(u32, sel.red) * 35) / 100),
+    green: #cast(u8, (#cast(u32, base.green) * 65 + #cast(u32, sel.green) * 35) / 100),
+    blue: #cast(u8, (#cast(u32, base.blue) * 65 + #cast(u32, sel.blue) * 35) / 100),
+  }
+  return paint(data, tint) && platform.fill(data, rectangle)
+}
+// Subtly highlight other whole-word occurrences of the identifier under the
+// cursor within the visible viewport (bounded O(viewport), works without LSP).
+fn draw_word_highlights(renderer: rawptr, app: *App, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, head: usize) {
+  if doc == nil || doc.length == 0 || viewport.end <= viewport.start { return }
+  if app.view.insert || app.search_state.highlight_active || app.prompt_state.panel == .Search { return }
+  if buffer.end(doc) > buffer.start(doc) + 1 { return }
+  if head >= doc.length || !word_byte(buffer.byte_at(doc, head)) { return }
+  w_start := head
+  for w_start > 0 && word_byte(buffer.byte_at(doc, w_start - 1)) {
+    w_start -= 1
+  }
+  w_end := head + 1
+  for w_end < doc.length && word_byte(buffer.byte_at(doc, w_end)) {
+    w_end += 1
+  }
+  w_len := w_end - w_start
+  if w_len < 2 || w_len > 64 { return }
+  all_digits := true
+  word_buf: [64]u8
+  for i in 0..w_len {
+    b := buffer.byte_at(doc, w_start + i)
+    word_buf[i] = b
+    if b < '0' || b > '9' {
+      all_digits = false
+    }
+  }
+  if all_digits { return }
+  if viewport.end - viewport.start > 131072 { return }
+  first := word_buf[0]
+  at := viewport.start
+  drawn: usize = 0
+  for at + w_len <= viewport.end && drawn < 64 {
+    if buffer.byte_at(doc, at) == first {
+      left_ok := at == 0 || !word_byte(buffer.byte_at(doc, at - 1))
+      right_ok := at + w_len >= doc.length || !word_byte(buffer.byte_at(doc, at + w_len))
+      if left_ok && right_ok {
+        matched := true
+        for j in 1..w_len {
+          if buffer.byte_at(doc, at + j) != word_buf[j] {
+            matched = false
+            break
+          }
+        }
+        if matched {
+          if at != w_start {
+            _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, at, at + w_len, word_occurrence_paint, renderer)
+            drawn += 1
+          }
+          at += w_len
+          continue
+        }
+      }
+    }
+    at += 1
+  }
+}
+
+struct SubPreviewSpec {
+  valid: bool,
+  all_lines: bool,
+  first_row: usize,
+  last_row: usize,
+  global: bool,
+  ignore_case: bool,
+  pat_start: usize,
+  pat_end: usize,
+}
+
+fn sub_preview_parse_num(text: []const u8, at: *usize, ok: *bool) usize {
+  start := at.*
+  val: usize = 0
+  for at.* < text.len && text[at.*] >= '0' && text[at.*] <= '9' {
+    val = val * 10 + (text[at.*] - '0')
+    at.* += 1
+  }
+  ok.* = at.* > start
+  return val
+}
+
+// Parse a live command palette `:s/pat/rep/flags` or `:%s/pat/rep/flags` command
+// for real-time in-buffer match highlighting while typing.
+fn substitute_preview_parse(text: []const u8, doc: *const buffer.Document, cur_row: usize) SubPreviewSpec {
+  spec := SubPreviewSpec{ first_row: cur_row, last_row: cur_row }
+  if doc == nil || doc.line_count == 0 { return spec }
+  at: usize = 0
+  for at < text.len && (text[at] == ' ' || text[at] == ':') {
+    at += 1
+  }
+  if at >= text.len { return spec }
+  if text[at] == '%' {
+    spec.all_lines = true
+    spec.first_row = 0
+    spec.last_row = doc.line_count - 1
+    at += 1
+  } else if text[at] >= '0' && text[at] <= '9' {
+    ok1 := false
+    n1 := sub_preview_parse_num(text, &at, &ok1)
+    if ok1 && n1 > 0 {
+      spec.first_row = n1 - 1
+      spec.last_row = spec.first_row
+      if at < text.len && text[at] == ',' {
+        at += 1
+        if at < text.len && text[at] == '$' {
+          spec.last_row = doc.line_count - 1
+          at += 1
+        } else {
+          ok2 := false
+          n2 := sub_preview_parse_num(text, &at, &ok2)
+          if ok2 && n2 > 0 {
+            spec.last_row = n2 - 1
+          }
+        }
+      }
+    }
+  } else if at + 5 <= text.len && buffer.equal(text[at..at + 5], "'<,'>") {
+    spec.first_row = buffer.row_at(doc, buffer.start(doc))
+    spec.last_row = buffer.row_at(doc, buffer.end(doc))
+    at += 5
+  }
+  if at >= text.len || text[at] != 's' { return spec }
+  at += 1
+  // Accept `s/` or `substitute/` or `sub/`.
+  if at + 9 <= text.len && buffer.equal(text[at..at + 9], "ubstitute") {
+    at += 9
+  } else if at + 2 <= text.len && buffer.equal(text[at..at + 2], "ub") {
+    at += 2
+  }
+  if at >= text.len { return spec }
+  delim := text[at]
+  if (delim >= 'a' && delim <= 'z') || (delim >= 'A' && delim <= 'Z') || (delim >= '0' && delim <= '9') || delim == ' ' || delim == '\\' {
+    return spec
+  }
+  at += 1
+  pat_start := at
+  for at < text.len && text[at] != delim {
+    if text[at] == '\\' && at + 1 < text.len {
+      at += 1
+    }
+    at += 1
+  }
+  pat_end := at
+  if pat_end <= pat_start || pat_end - pat_start > 256 { return spec }
+  if at < text.len && text[at] == delim {
+    at += 1
+    // Skip replacement up to optional flags delimiter.
+    for at < text.len && text[at] != delim {
+      if text[at] == '\\' && at + 1 < text.len {
+        at += 1
+      }
+      at += 1
+    }
+    if at < text.len && text[at] == delim {
+      at += 1
+      for at < text.len {
+        if text[at] == 'g' {
+          spec.global = true
+        } else if text[at] == 'i' {
+          spec.ignore_case = true
+        }
+        at += 1
+      }
+    }
+  }
+  if spec.first_row >= doc.line_count {
+    spec.first_row = doc.line_count - 1
+  }
+  if spec.last_row >= doc.line_count {
+    spec.last_row = doc.line_count - 1
+  }
+  if spec.last_row < spec.first_row {
+    tmp := spec.first_row
+    spec.first_row = spec.last_row
+    spec.last_row = tmp
+  }
+  spec.pat_start = pat_start
+  spec.pat_end = pat_end
+  spec.valid = true
+  return spec
+}
+
+fn substitute_preview_paint(data: rawptr, rectangle: *const platform.Rect) bool {
+  return paint(data, theme().diagnostic_warning) && platform.fill(data, rectangle)
+}
+
+// Live IncCommand highlight of `:s/pat/rep/flags` matches inside the visible
+// viewport while the command palette is open.
+fn draw_substitute_preview(renderer: rawptr, app: *App, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, head: usize) {
+  if app.prompt_state.panel != .Commands || app.prompt_state.length < 3 { return }
+  if doc == nil || doc.length == 0 || viewport.end <= viewport.start { return }
+  if viewport.end - viewport.start > 131072 { return }
+  query := app.prompt_state.text[..app.prompt_state.length]
+  cur_row := buffer.row_at(doc, head)
+  spec := substitute_preview_parse(query, doc, cur_row)
+  if !spec.valid { return }
+  pat_buf: [280]u8
+  pat_len: usize = 0
+  if spec.ignore_case {
+    add_text(pat_buf[..], &pat_len, "(?i)")
+  }
+  add_text(pat_buf[..], &pat_len, query[spec.pat_start..spec.pat_end])
+  compiled := pattern.open_lines(pat_buf[..pat_len])
+  if !compiled.valid { return }
+  defer pattern.close(&compiled)
+  first_vis := buffer.row_at(doc, viewport.start)
+  last_vis := buffer.row_at(doc, viewport.end - 1)
+  r_start := spec.first_row
+  if r_start < first_vis {
+    r_start = first_vis
+  }
+  r_end := spec.last_row
+  if r_end > last_vis {
+    r_end = last_vis
+  }
+  if r_start > r_end { return }
+  drawn: usize = 0
+  for row in r_start..(r_end + 1) {
+    if drawn >= 64 { break }
+    line_low := buffer.row_start(doc, row)
+    line_high := buffer.line_end(doc, line_low)
+    if line_high <= line_low { continue }
+    search_at := line_low
+    for search_at < line_high && drawn < 64 {
+      m := pattern.find_document(&compiled, doc, search_at)
+      if !m.found || m.start >= line_high { break }
+      m_end := m.end
+      if m_end > line_high {
+        m_end = line_high
+      }
+      if m_end > m.start {
+        _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, m.start, m_end, substitute_preview_paint, renderer)
+        drawn += 1
+      }
+      if !spec.global { break }
+      if m_end > search_at {
+        search_at = m_end
+      } else {
+        search_at += 1
+      }
+    }
+  }
+}
+fn draw_matching_brackets(renderer: rawptr, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, head: usize, insert: bool) {
+  pair := find_matching_bracket(doc, head, insert)
+  if !pair.found { return }
+  if pair.open_pos >= viewport.start && pair.open_pos < viewport.end {
+    _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, pair.open_pos, pair.open_pos + 1, bracket_match_paint, renderer)
+  }
+  if pair.close_pos >= viewport.start && pair.close_pos < viewport.end {
+    _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, pair.close_pos, pair.close_pos + 1, bracket_match_paint, renderer)
+  }
+}
+// Subtle 1px vertical indent guides in GUI mode at indent_width stops inside
+// leading whitespace on visible lines.
+fn draw_indent_guides(renderer: rawptr, app: *App, doc: *const buffer.Document, viewport: TextViewport, typography: *Typography, origin, top, scroll_x, scroll_y, right: f32) {
+  if platform.tui_active() || doc == nil || viewport.end <= viewport.start { return }
+  step := indent_width(app)
+  if step == 0 || step > 16 { return }
+  base := theme().background
+  line_col := theme().border
+  guide := Rgb{
+    red: #cast(u8, (#cast(u32, base.red) * 82 + #cast(u32, line_col.red) * 18) / 100),
+    green: #cast(u8, (#cast(u32, base.green) * 82 + #cast(u32, line_col.green) * 18) / 100),
+    blue: #cast(u8, (#cast(u32, base.blue) * 82 + #cast(u32, line_col.blue) * 18) / 100),
+  }
+  if !paint(renderer, guide) { return }
+  bar_width := typography.scale
+  if bar_width < 1.0 {
+    bar_width = 1.0
+  }
+  at := viewport.start
+  row: usize = 0
+  for at < viewport.end {
+    ending := buffer.line_end(doc, at)
+    cols: usize = 0
+    scan := at
+    for scan < ending && cols < 128 {
+      b := buffer.byte_at(doc, scan)
+      if b == 32 {
+        cols += 1
+      } else if b == 9 {
+        cols = ((cols / step) + 1) * step
+      } else {
+        break
+      }
+      scan += 1
+    }
+    if cols > step {
+      row_y := top + viewport.y + #cast(f32, row) * typography.line - scroll_y
+      col := step
+      for col < cols {
+        gx := origin + #cast(f32, col) * typography.cell - scroll_x
+        if gx >= origin && gx < right {
+          rect := platform.Rect{ x: gx, y: row_y, width: bar_width, height: typography.line }
+          _ = platform.fill(renderer, &rect)
+        }
+        col += step
+      }
+    }
+    if ending >= doc.length { break }
+    at = ending + 1
+    row += 1
+  }
+}
 fn draw_selection_range(renderer: rawptr, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, low, high: usize) {
   if !selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, low, high, selection_paint, renderer) {
     #panic("selection regions")
   }
+}
+fn draw_search_match_range(renderer: rawptr, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, low, high: usize) {
+  _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, low, high, search_match_paint, renderer)
 }
 // Callback rectangles borrow this traversal and must be copied if retained.
 fn selection_regions(doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, low, high: usize, emit: fn(rawptr, *const platform.Rect)bool, data: rawptr) bool {

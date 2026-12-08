@@ -2,45 +2,63 @@
 // the file's committed version (HEAD), like Helix's diff gutter.
 //
 // The committed text comes from an asynchronous `git show HEAD:./NAME` job in
-// the file's directory, fetched again when the file is saved or renamed;
-// files outside a repository, untracked files and binary output get no
-// markers. heap/text/diff compares the lines: common leading and trailing
-// lines are trimmed, then Myers' algorithm runs on the rest with a bounded
-// number of edits, beyond which the whole changed block is marked modified.
-use text_diff "heap/text/diff"
+// the file's directory, hashed immediately into 8-byte-per-line hashes so raw
+// HEAD text is not retained in RAM. Files outside a git repository allocate no
+// GitDiff state and spawn no git process. Ordinary :w saves keep the cached
+// HEAD hashes without re-running git.
 
 const GitMaxBytes: usize = 8388608
 const GitMaxEdits: usize = 500
 const GitMaxHunks: usize = 1024
+const GitDebounceMs: u64 = 80
+const GitHashOffset: u64 = 14695981039346656037
+const GitHashPrime: u64 = 1099511628211
 
 enum GitHunkKind { None, Added, Modified, Deleted }
 enum GitDiffState { Idle, Fetching, Ready, Unavailable }
+enum VcsKind { None, Git, Jj }
+enum GitActionKind { None, Preview, Revert, Blame }
 
 // Rows of the current text; a deletion has count 0 and marks the row after it.
-struct GitHunk { first: usize, count: usize, kind: GitHunkKind }
+struct GitHunk { first: usize, count: usize, old_first: usize, old_count: usize, kind: GitHunkKind }
 struct GitDiff {
-  // owner holds this struct; arena owns base, the committed text, and is
-  // replaced on each fetch.
+  // owner holds this struct; arena owns base_hashes (8 bytes per HEAD line).
   owner: *mem.Arena,
   arena: *mem.Arena,
   job: rawptr,
-  saved_epoch: u64,
+  action_job: rawptr,
+  action: GitActionKind,
+  action_revision: u64,
+  action_row: usize,
   path: [4096]u8,
   path_length: usize,
+  git_dir: [4096]u8,
+  git_dir_length: usize,
+  vcs: VcsKind,
+  branch: [64]u8,
+  branch_length: usize,
+  head_sig: u64,
+  head_checked: u64,
   state: GitDiffState,
-  base: []const u8,
+  base_hashes: []u64,
   hunks: [1024]GitHunk,
   hunk_count: usize,
-  // The document revision the hunks describe, and when to recompute after edits.
+  // The document revision the hunks describe, the latest edit revision seen,
+  // and the trailing debounce deadline.
   revision: u64,
+  edit_revision: u64,
   due: u64,
 }
 
 fn git_release(slot: *Slot) {
   diff := slot.git
+  slot.git_outside = false
   if diff == nil { return }
   if diff.job != nil {
     job_close(diff.job)
+  }
+  if diff.action_job != nil {
+    job_close(diff.action_job)
   }
   if diff.arena != nil {
     arena_owner.release(diff.arena)
@@ -48,15 +66,246 @@ fn git_release(slot: *Slot) {
   slot.git = nil
   arena_owner.release(diff.owner)
 }
-fn git_waiting(app: *const App) bool {
+fn git_wait_ms(app: *const App, now: u64, current: i32) i32 {
+  delay := current
+  if app.resource_state.vcs_job != nil && delay > 16 {
+    delay = 16
+  }
   for slot in app.documents.slots {
-    if slot.git != nil && (slot.git.state == .Fetching || (slot.git.state == .Ready && slot.document != nil && slot.git.revision != slot.document.revision)) {
-      return true
+    diff := slot.git
+    if diff == nil { continue }
+    if diff.state == .Fetching || diff.action_job != nil {
+      if delay > 16 {
+        delay = 16
+      }
+    } else if diff.state == .Ready && slot.document != nil && diff.revision != slot.document.revision {
+      if diff.due != 0 {
+        delay = deadline_wait(now, diff.due, delay)
+      } else if delay > 16 {
+        delay = 16
+      }
     }
   }
-  return false
+  return delay
 }
-fn git_hunk(diff: *GitDiff, first: usize, inserted: usize, deleted: usize) {
+// Locate the owning .git or .jj directory (following worktree `gitdir:` pointers).
+fn git_find_dir(path: []const u8, out: []u8, kind: *VcsKind) usize {
+  kind.* = .None
+  split := path.len
+  for split > 0 && path[split - 1] != '/' && path[split - 1] != 92 {
+    split -= 1
+  }
+  if split == 0 { return 0 }
+  dir: [4096]u8
+  dir_len := copy_text(dir[..4095], path[..split])
+  if dir_len > 1 && (dir[dir_len - 1] == '/' || dir[dir_len - 1] == 92) {
+    dir_len -= 1
+  }
+  probe: [4096]u8
+  for steps in 0..64 {
+    if dir_len == 0 { break }
+    used := copy_text(probe[..4090], dir[..dir_len])
+    if used > 0 && probe[used - 1] != '/' && probe[used - 1] != 92 {
+      add_text(probe[..], &used, "/")
+    }
+    base_used := used
+    add_text(probe[..], &used, ".git")
+    info := files.metadata(probe[..used]) catch fs.Metadata{}
+    if info.mode != 0 {
+      kind.* = .Git
+      if (info.mode & 61440) == 16384 { return copy_text(out, probe[..used]) }
+      // Worktree/submodule `.git` file: `gitdir: <path>`.
+      read := files.read_text(probe[..used])
+      defer files.release_text(&read)
+      if read.valid && read.data.len > 8 && buffer.equal(read.data[..8], "gitdir: ") {
+        target := read.data[8..]
+        end := target.len
+        for end > 0 && (target[end - 1] == 10 || target[end - 1] == 13 || target[end - 1] == 32) {
+          end -= 1
+        }
+        if end > 0 {
+          if target[0] == '/' || target[0] == 92 { return copy_text(out, target[..end]) }
+          joined_buf: [4096]u8
+          j := copy_text(joined_buf[..4095], dir[..dir_len])
+          if j > 0 && joined_buf[j - 1] != '/' {
+            add_text(joined_buf[..], &j, "/")
+          }
+          add_text(joined_buf[..], &j, target[..end])
+          return copy_text(out, joined_buf[..j])
+        }
+      }
+      return copy_text(out, probe[..used])
+    }
+    used = base_used
+    add_text(probe[..], &used, ".jj")
+    jj_info := files.metadata(probe[..used]) catch fs.Metadata{}
+    if jj_info.mode != 0 && (jj_info.mode & 61440) == 16384 {
+      kind.* = .Jj
+      return copy_text(out, probe[..used])
+    }
+    if dir_len == 1 && (dir[0] == '/' || dir[0] == 92) { break }
+    next := dir_len
+    for next > 0 && dir[next - 1] != '/' && dir[next - 1] != 92 {
+      next -= 1
+    }
+    if next == 0 { break }
+    if next > 1 {
+      next -= 1
+    }
+    if next == dir_len { break }
+    dir_len = next
+  }
+  return 0
+}
+fn git_in_repo(path: []const u8) bool {
+  tmp: [4096]u8
+  kind := VcsKind.None
+  return git_find_dir(path, tmp[..], &kind) > 0
+}
+fn git_mix_meta(h: u64, meta: fs.Metadata) u64 {
+  v := (h ^ meta.size) * GitHashPrime
+  v = (v ^ #bitcast(u64, meta.modified_seconds)) * GitHashPrime
+  v = (v ^ meta.modified_nanoseconds) * GitHashPrime
+  return (v ^ meta.inode) * GitHashPrime
+}
+fn jj_head_signature(jj_dir: []const u8) u64 {
+  if jj_dir.len == 0 { return 0 }
+  sig: u64 = GitHashOffset
+  found := false
+  probe: [4096]u8
+  used := copy_text(probe[..4050], jj_dir)
+  if used > 0 && probe[used - 1] != '/' && probe[used - 1] != 92 {
+    add_text(probe[..], &used, "/")
+  }
+  base := used
+  add_text(probe[..], &used, "working_copy/checkout")
+  meta := files.metadata(probe[..used]) catch fs.Metadata{}
+  if meta.mode != 0 {
+    found = true
+    sig = git_mix_meta(sig, meta)
+    read := files.read_text(probe[..used])
+    defer files.release_text(&read)
+    if read.valid && read.data.len > 0 {
+      limit := read.data.len
+      if limit > 256 {
+        limit = 256
+      }
+      for i in 0..limit {
+        sig = (sig ^ read.data[i]) * GitHashPrime
+      }
+    }
+  }
+  used = base
+  add_text(probe[..], &used, "repo/op_heads/heads")
+  heads_meta := files.metadata(probe[..used]) catch fs.Metadata{}
+  if heads_meta.mode != 0 {
+    found = true
+    sig = git_mix_meta(sig, heads_meta)
+  }
+  if !found { return 0 }
+  return sig | 1
+}
+// Cheap signature of HEAD / @- state so commits or checkouts made outside DNA
+// (e.g. in a terminal pane) refresh gutter markers automatically. Also extracts
+// a compact branch / VCS label into `diff.branch` with zero extra syscalls.
+fn git_head_signature(diff: *GitDiff) u64 {
+  git_dir := diff.git_dir[..diff.git_dir_length]
+  if diff.vcs == .Jj {
+    diff.branch_length = copy_text(diff.branch[..], "jj")
+    return jj_head_signature(git_dir)
+  }
+  diff.branch_length = 0
+  if git_dir.len == 0 { return 0 }
+  head_path: [4096]u8
+  used := copy_text(head_path[..4080], git_dir)
+  if used > 0 && head_path[used - 1] != '/' && head_path[used - 1] != 92 {
+    add_text(head_path[..], &used, "/")
+  }
+  add_text(head_path[..], &used, "HEAD")
+  meta := files.metadata(head_path[..used]) catch fs.Metadata{}
+  if meta.mode == 0 { return 0 }
+  sig := git_mix_meta(GitHashOffset, meta)
+  read := files.read_text(head_path[..used])
+  defer files.release_text(&read)
+  if read.valid && read.data.len > 0 {
+    limit := read.data.len
+    if limit > 256 {
+      limit = 256
+    }
+    for i in 0..limit {
+      sig = (sig ^ read.data[i]) * GitHashPrime
+    }
+    if limit > 5 && buffer.equal(read.data[..5], "ref: ") {
+      end := limit
+      for end > 5 && (read.data[end - 1] == 10 || read.data[end - 1] == 13 || read.data[end - 1] == 32) {
+        end -= 1
+      }
+      if end > 5 {
+        ref_name := read.data[5..end]
+        if ref_name.len > 11 && buffer.equal(ref_name[..11], "refs/heads/") {
+          branch_name := ref_name[11..]
+          if branch_name.len > 24 {
+            branch_name = branch_name[..24]
+          }
+          diff.branch_length = copy_text(diff.branch[..], branch_name)
+        }
+        ref_path: [4096]u8
+        ru := copy_text(ref_path[..4080], git_dir)
+        if ru > 0 && ref_path[ru - 1] != '/' && ref_path[ru - 1] != 92 {
+          add_text(ref_path[..], &ru, "/")
+        }
+        add_text(ref_path[..], &ru, ref_name)
+        ref_meta := files.metadata(ref_path[..ru]) catch fs.Metadata{}
+        if ref_meta.mode != 0 {
+          sig = git_mix_meta(sig, ref_meta)
+        } else {
+          packed_path: [4096]u8
+          pu := copy_text(packed_path[..4080], git_dir)
+          if pu > 0 && packed_path[pu - 1] != '/' && packed_path[pu - 1] != 92 {
+            add_text(packed_path[..], &pu, "/")
+          }
+          add_text(packed_path[..], &pu, "packed-refs")
+          packed_meta := files.metadata(packed_path[..pu]) catch fs.Metadata{}
+          if packed_meta.mode != 0 {
+            sig = git_mix_meta(sig, packed_meta)
+          }
+        }
+      }
+    } else if limit >= 7 {
+      short_len: usize = 7
+      hex := true
+      for i in 0..short_len {
+        b := read.data[i]
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+          hex = false
+          break
+        }
+      }
+      if hex {
+        detached: [16]u8
+        dlen := copy_text(detached[..], "@")
+        add_text(detached[..], &dlen, read.data[..short_len])
+        diff.branch_length = copy_text(diff.branch[..], detached[..dlen])
+      }
+    }
+  }
+  return sig | 1
+}
+fn git_refresh_slot(slot: *Slot) {
+  slot.git_outside = false
+  if slot.git != nil {
+    slot.git.path_length = 0
+    slot.git.head_checked = 0
+  }
+}
+fn git_check_heads(app: *App) {
+  for slot in app.documents.slots {
+    if slot.git != nil {
+      slot.git.head_checked = 0
+    }
+  }
+}
+fn git_hunk(diff: *GitDiff, first: usize, inserted: usize, old_first: usize, deleted: usize) {
   if (inserted == 0 && deleted == 0) || diff.hunk_count == GitMaxHunks { return }
   kind := GitHunkKind.Modified
   if deleted == 0 {
@@ -64,27 +313,249 @@ fn git_hunk(diff: *GitDiff, first: usize, inserted: usize, deleted: usize) {
   } else if inserted == 0 {
     kind = .Deleted
   }
-  diff.hunks[diff.hunk_count] = GitHunk{ first: first, count: inserted, kind: kind }
+  diff.hunks[diff.hunk_count] = GitHunk{ first: first, count: inserted, old_first: old_first, old_count: deleted, kind: kind }
   diff.hunk_count += 1
+}
+fn git_hash_text(arena: *mem.Arena, text: []const u8) []u64 {
+  if text.len == 0 { return mem.push_array<u64>(arena, 0) }
+  lines: usize = 0
+  for byte in text {
+    if byte == 10 {
+      lines += 1
+    }
+  }
+  if text[text.len - 1] != 10 {
+    lines += 1
+  }
+  hashes := mem.push_array<u64>(arena, lines)
+  line_idx: usize = 0
+  h: u64 = GitHashOffset
+  line_len: u64 = 0
+  for byte in text {
+    h = (h ^ byte) * GitHashPrime
+    line_len += 1
+    if byte == 10 {
+      hashes[line_idx] = h ^ (line_len * 0x9e3779b97f4a7c15)
+      line_idx += 1
+      h = GitHashOffset
+      line_len = 0
+    }
+  }
+  if line_len > 0 && line_idx < lines {
+    hashes[line_idx] = h ^ (line_len * 0x9e3779b97f4a7c15)
+    line_idx += 1
+  }
+  return hashes[..line_idx]
+}
+fn git_hash_document(arena: *mem.Arena, doc: *const buffer.Document) []u64 {
+  if doc.length == 0 { return mem.push_array<u64>(arena, 0) }
+  capacity := doc.line_count + 1
+  hashes := mem.push_array<u64>(arena, capacity)
+  line_idx: usize = 0
+  h: u64 = GitHashOffset
+  line_len: u64 = 0
+  chunk_buf: [65536]u8
+  at: usize = 0
+  for at < doc.length {
+    take := doc.length - at
+    if take > chunk_buf.len {
+      take = chunk_buf.len
+    }
+    buffer.copy_range(doc, at, at + take, chunk_buf[..take])
+    for i in 0..take {
+      byte := chunk_buf[i]
+      h = (h ^ byte) * GitHashPrime
+      line_len += 1
+      if byte == 10 {
+        if line_idx < hashes.len {
+          hashes[line_idx] = h ^ (line_len * 0x9e3779b97f4a7c15)
+          line_idx += 1
+        }
+        h = GitHashOffset
+        line_len = 0
+      }
+    }
+    at += take
+  }
+  if line_len > 0 && line_idx < hashes.len {
+    hashes[line_idx] = h ^ (line_len * 0x9e3779b97f4a7c15)
+    line_idx += 1
+  }
+  return hashes[..line_idx]
+}
+// Bounded Myers diff on line hashes with common prefix/suffix trimming.
+fn git_diff_hashes(diff: *GitDiff, a: []const u64, b: []const u64) {
+  prefix: usize = 0
+  for prefix < a.len && prefix < b.len && a[prefix] == b[prefix] {
+    prefix += 1
+  }
+  suffix: usize = 0
+  for a.len - suffix > prefix && b.len - suffix > prefix && a[a.len - 1 - suffix] == b[b.len - 1 - suffix] {
+    suffix += 1
+  }
+  na := a.len - prefix - suffix
+  nb := b.len - prefix - suffix
+  if na == 0 && nb == 0 { return }
+  if na == 0 {
+    git_hunk(diff, prefix, nb, prefix, 0)
+    return
+  }
+  if nb == 0 {
+    git_hunk(diff, prefix, 0, prefix, na)
+    return
+  }
+  a_mid := a[prefix..prefix + na]
+  b_mid := b[prefix..prefix + nb]
+  max_d := na + nb
+  if max_d > GitMaxEdits {
+    max_d = GitMaxEdits
+  }
+  // Store diagonal x-coordinates per edit distance d: offset(d) = d * (d + 1) / 2
+  // plus d+1 entries for k = -d, -d+2, ..., d.
+  trace_count := (max_d + 1) * (max_d + 2) / 2 + max_d + 4
+  work_bytes := (2 * max_d + 3) * #sizeof(isize) + trace_count * #sizeof(i32) + (max_d + 2) * #sizeof(GitHunk) + 4096
+  work := arena_owner.create(work_bytes)
+  defer arena_owner.release(work)
+  host.small_pages(work.data)
+  offset := #cast(isize, max_d)
+  v := mem.push_array<isize>(work, 2 * max_d + 3)
+  trace := mem.push_array<i32>(work, trace_count)
+  found_d: isize = -1
+  for d_u in 0..max_d + 1 {
+    d := #cast(isize, d_u)
+    base_idx := d_u * (d_u + 1) / 2
+    k := -d
+    for k <= d {
+      x: isize = 0
+      if d == 0 {
+        x = 0
+      } else if k == -d || (k != d && v[#cast(usize, offset + k - 1)] < v[#cast(usize, offset + k + 1)]) {
+        x = v[#cast(usize, offset + k + 1)]
+      } else {
+        x = v[#cast(usize, offset + k - 1)] + 1
+      }
+      y := x - k
+      for x < #cast(isize, na) && y < #cast(isize, nb) && a_mid[#cast(usize, x)] == b_mid[#cast(usize, y)] {
+        x += 1
+        y += 1
+      }
+      v[#cast(usize, offset + k)] = x
+      trace[base_idx + #cast(usize, (k + d) / 2)] = #cast(i32, x)
+      if x >= #cast(isize, na) && y >= #cast(isize, nb) {
+        found_d = d
+        break
+      }
+      k += 2
+    }
+    if found_d >= 0 { break }
+  }
+  if found_d < 0 {
+    git_hunk(diff, prefix, nb, prefix, na)
+    return
+  }
+  // Backtrack to collect hunks in reverse, then emit in forward order.
+  reversed := mem.push_array<GitHunk>(work, #cast(usize, found_d) + 2)
+  rev_count: usize = 0
+  x := #cast(isize, na)
+  y := #cast(isize, nb)
+  cur_new_end: isize = -1
+  cur_old_end: isize = -1
+  cur_new_count: usize = 0
+  cur_old_count: usize = 0
+  d := found_d
+  for d > 0 {
+    k := x - y
+    prev_d := d - 1
+    prev_base := #cast(usize, prev_d) * #cast(usize, prev_d + 1) / 2
+    prev_k: isize = 0
+    if k == -d {
+      prev_k = k + 1
+    } else if k == d {
+      prev_k = k - 1
+    } else {
+      left_x := #cast(isize, trace[prev_base + #cast(usize, (k - 1 + prev_d) / 2)])
+      up_x := #cast(isize, trace[prev_base + #cast(usize, (k + 1 + prev_d) / 2)])
+      if left_x < up_x {
+        prev_k = k + 1
+      } else {
+        prev_k = k - 1
+      }
+    }
+    prev_x := #cast(isize, trace[prev_base + #cast(usize, (prev_k + prev_d) / 2)])
+    prev_y := prev_x - prev_k
+    // Diagonal snake after the edit at (edit_x, edit_y).
+    is_insert := prev_k == k + 1
+    edit_x := prev_x
+    edit_y := prev_y
+    if is_insert {
+      edit_y = prev_y + 1
+    } else {
+      edit_x = prev_x + 1
+    }
+    // If there was a diagonal snake separating this edit from the previous hunk, flush the hunk.
+    if cur_new_end >= 0 && edit_y < cur_new_end - #cast(isize, cur_new_count) {
+      hunk_start := prefix + #cast(usize, cur_new_end - #cast(isize, cur_new_count))
+      old_start := prefix + #cast(usize, cur_old_end - #cast(isize, cur_old_count))
+      kind := GitHunkKind.Modified
+      if cur_old_count == 0 {
+        kind = .Added
+      } else if cur_new_count == 0 {
+        kind = .Deleted
+      }
+      if rev_count < reversed.len {
+        reversed[rev_count] = GitHunk{ first: hunk_start, count: cur_new_count, old_first: old_start, old_count: cur_old_count, kind: kind }
+        rev_count += 1
+      }
+      cur_new_end = -1
+      cur_old_end = -1
+      cur_new_count = 0
+      cur_old_count = 0
+    }
+    if cur_new_end < 0 {
+      cur_new_end = edit_y
+      cur_old_end = edit_x
+    }
+    if is_insert {
+      cur_new_count += 1
+    } else {
+      cur_old_count += 1
+    }
+    x = prev_x
+    y = prev_y
+    d = prev_d
+  }
+  if cur_new_end >= 0 {
+    hunk_start := prefix + #cast(usize, cur_new_end - #cast(isize, cur_new_count))
+    old_start := prefix + #cast(usize, cur_old_end - #cast(isize, cur_old_count))
+    kind := GitHunkKind.Modified
+    if cur_old_count == 0 {
+      kind = .Added
+    } else if cur_new_count == 0 {
+      kind = .Deleted
+    }
+    if rev_count < reversed.len {
+      reversed[rev_count] = GitHunk{ first: hunk_start, count: cur_new_count, old_first: old_start, old_count: cur_old_count, kind: kind }
+      rev_count += 1
+    }
+  }
+  i := rev_count
+  for i > 0 {
+    i -= 1
+    if diff.hunk_count < GitMaxHunks {
+      diff.hunks[diff.hunk_count] = reversed[i]
+      diff.hunk_count += 1
+    }
+  }
 }
 fn git_compute(diff: *GitDiff, doc: *const buffer.Document) {
   diff.hunk_count = 0
   diff.revision = doc.revision
   if doc.length > GitMaxBytes { return }
-  // The diff needs the text as one run. Copy it into scratch released back to
-  // the OS here so large files (up to GitMaxBytes) do not stay resident between
-  // diffs.
-  text := arena_owner.create(doc.length + 64)
-  defer arena_owner.release(text)
-  current := mem.push_bytes(text, doc.length)
-  buffer.copy_range(doc, 0, doc.length, current)
-  work := arena_owner.create(text_diff.scratch_bytes(diff.base, current, GitMaxEdits) + 65536)
-  defer arena_owner.release(work)
-  // Past GitMaxEdits the result is one change over the whole differing block.
-  result := text_diff.lines(work, work, diff.base, current, GitMaxEdits)
-  for hunk in result.hunks {
-    git_hunk(diff, hunk.new_start, hunk.new_count, hunk.old_count)
-  }
+  hash_arena := arena_owner.create((doc.line_count + 2) * #sizeof(u64) + 64)
+  defer arena_owner.release(hash_arena)
+  host.small_pages(hash_arena.data)
+  current_hashes := git_hash_document(hash_arena, doc)
+  git_diff_hashes(diff, diff.base_hashes, current_hashes)
 }
 fn git_fetch(slot: *Slot, path: []const u8) {
   diff := slot.git
@@ -103,7 +574,13 @@ fn git_fetch(slot: *Slot, path: []const u8) {
   directory[directory_length] = 0
   command: [16384]u8
   used: usize = 0
-  if !git_show_command(command[..16383], &used, path[split..]) {
+  built := false
+  if diff.vcs == .Jj {
+    built = jj_show_command(command[..16383], &used, path[split..])
+  } else {
+    built = git_show_command(command[..16383], &used, path[split..])
+  }
+  if !built {
     diff.state = .Unavailable
     return
   }
@@ -116,7 +593,7 @@ fn git_fetch(slot: *Slot, path: []const u8) {
 }
 // Advance every document's diff; true when markers changed.
 fn git_tick(app: *App) bool {
-  changed := false
+  changed := vcs_status_tick(app)
   fetching := false
   for slot in app.documents.slots {
     if slot.git != nil && slot.git.state == .Fetching {
@@ -130,27 +607,77 @@ fn git_tick(app: *App) bool {
     path := files.name(&slot.file)
     if path.len == 0 { continue }
     if slot.git == nil {
+      if slot.git_outside { continue }
+      if !git_in_repo(path) {
+        slot.git_outside = true
+        continue
+      }
       owner := arena_owner.create(#sizeof(GitDiff) + 4096)
+      host.small_pages(owner.data)
       slot.git = mem.push<GitDiff>(owner)
       slot.git.owner = owner
     }
     diff := slot.git
+    if diff.action_job != nil {
+      astatus := job_status(diff.action_job)
+      if astatus != 1 {
+        alength := #cast(usize, job_output_length(diff.action_job))
+        action := diff.action
+        action_rev := diff.action_revision
+        action_row := diff.action_row
+        diff.action = .None
+        if astatus == 2 && alength <= GitMaxBytes && slot == app.documents.slots[app.documents.active] && doc.revision == action_rev {
+          raw := arena_owner.create(alength + 64)
+          bytes := mem.push_bytes(raw, alength + 1)
+          _ = job_output(diff.action_job, &bytes[0], alength + 1)
+          git_action_finish(app, slot, bytes[..alength], action, action_row)
+          arena_owner.release(raw)
+        } else if slot == app.documents.slots[app.documents.active] && astatus != 2 {
+          if action == .Blame {
+            status_note(app, "No VCS blame available for this line.")
+          } else {
+            status_error(app, "Could not read VCS base file.")
+          }
+        }
+        job_close(diff.action_job)
+        diff.action_job = nil
+        changed = true
+      }
+    }
     if diff.state == .Fetching {
       status := job_status(diff.job)
       if status == 1 { continue }
       length := #cast(usize, job_output_length(diff.job))
       if status != 2 || length > GitMaxBytes {
+        if diff.arena != nil {
+          arena_owner.release(diff.arena)
+          diff.arena = nil
+        }
+        diff.base_hashes = diff.base_hashes[..0]
         diff.state = .Unavailable
       } else {
+        raw := arena_owner.create(length + 64)
+        bytes := mem.push_bytes(raw, length + 1)
+        _ = job_output(diff.job, &bytes[0], length + 1)
+        lines: usize = 0
+        for i in 0..length {
+          if bytes[i] == 10 {
+            lines += 1
+          }
+        }
+        if length > 0 && bytes[length - 1] != 10 {
+          lines += 1
+        }
         if diff.arena != nil {
           arena_owner.release(diff.arena)
         }
-        diff.arena = arena_owner.create(length + 65536)
-        bytes := mem.push_bytes(diff.arena, length + 1)
-        _ = job_output(diff.job, &bytes[0], length + 1)
-        diff.base = bytes[..length]
+        diff.arena = arena_owner.create((lines + 1) * #sizeof(u64) + 64)
+        host.small_pages(diff.arena.data)
+        diff.base_hashes = git_hash_text(diff.arena, bytes[..length])
+        arena_owner.release(raw)
         diff.state = .Ready
         diff.revision = 0
+        diff.edit_revision = 0
         diff.due = 0
       }
       job_close(diff.job)
@@ -158,8 +685,16 @@ fn git_tick(app: *App) bool {
       fetching = false
       changed = true
     }
-    if !fetching && (diff.saved_epoch != doc.saved_epoch || !buffer.equal(diff.path[..diff.path_length], path)) {
-      diff.saved_epoch = doc.saved_epoch
+    if !fetching && !buffer.equal(diff.path[..diff.path_length], path) {
+      diff.git_dir_length = git_find_dir(path, diff.git_dir[..], &diff.vcs)
+      if diff.git_dir_length == 0 {
+        git_release(slot)
+        slot.git_outside = true
+        changed = true
+        continue
+      }
+      diff.head_sig = git_head_signature(diff)
+      diff.head_checked = now
       diff.path_length = copy_text(diff.path[..], path)
       diff.hunk_count = 0
       git_fetch(slot, path)
@@ -167,10 +702,28 @@ fn git_tick(app: *App) bool {
       changed = true
       continue
     }
+    if !fetching && diff.git_dir_length > 0 && now >= diff.head_checked + 1500 {
+      diff.head_checked = now
+      sig := git_head_signature(diff)
+      if sig != diff.head_sig {
+        diff.head_sig = sig
+        diff.hunk_count = 0
+        git_fetch(slot, path)
+        fetching = diff.state == .Fetching
+        changed = true
+        continue
+      }
+    }
     if diff.state == .Ready && diff.revision != doc.revision {
-      // Wait for a pause in typing before diffing again.
-      if diff.due == 0 {
-        diff.due = now + 40
+      // Trailing debounce: push the deadline forward on every new edit so
+      // continuous typing waits for a pause before diffing.
+      if diff.edit_revision != doc.revision {
+        diff.edit_revision = doc.revision
+        if diff.revision == 0 {
+          diff.due = now
+        } else {
+          diff.due = now + GitDebounceMs
+        }
       }
       if now >= diff.due {
         git_compute(diff, doc)
@@ -189,4 +742,843 @@ fn git_hunk_end(hunk: GitHunk) usize {
 // Whether diff's hunks describe doc's current text.
 fn git_current(diff: *const GitDiff, doc: *const buffer.Document) bool {
   return diff != nil && doc != nil && diff.state == .Ready && diff.revision == doc.revision
+}
+fn git_hunk_at(diff: *const GitDiff, doc: *const buffer.Document, row: usize) usize {
+  for i in 0..diff.hunk_count {
+    h := diff.hunks[i]
+    if h.count > 0 && row >= h.first && row < h.first + h.count { return i }
+    if h.count == 0 && (row == h.first || (row + 1 == doc.line_count && h.first >= doc.line_count)) { return i }
+  }
+  return diff.hunk_count
+}
+fn git_text_line_span(text: []const u8, first_line: usize, line_count: usize, start_out: *usize, end_out: *usize) {
+  line: usize = 0
+  at: usize = 0
+  for at < text.len && line < first_line {
+    if text[at] == 10 {
+      line += 1
+    }
+    at += 1
+  }
+  start_out.* = at
+  target := first_line + line_count
+  for at < text.len && line < target {
+    if text[at] == 10 {
+      line += 1
+    }
+    at += 1
+  }
+  end_out.* = at
+}
+fn git_doc_line_span(doc: *const buffer.Document, first_line: usize, line_count: usize, start_out: *usize, end_out: *usize) {
+  if line_count == 0 {
+    if first_line < doc.line_count {
+      at := buffer.row_start(doc, first_line)
+      start_out.* = at
+      end_out.* = at
+    } else {
+      start_out.* = doc.length
+      end_out.* = doc.length
+    }
+    return
+  }
+  start_out.* = buffer.row_start(doc, first_line)
+  last_row := first_line + line_count - 1
+  if last_row >= doc.line_count {
+    last_row = doc.line_count - 1
+  }
+  end_pos := buffer.line_end(doc, buffer.row_start(doc, last_row))
+  if end_pos < doc.length && buffer.byte_at(doc, end_pos) == 10 {
+    end_pos += 1
+  }
+  end_out.* = end_pos
+}
+fn git_append_prefixed_lines(out: []u8, used: *usize, limit: usize, prefix: []const u8, text: []const u8) {
+  at: usize = 0
+  for at < text.len && used.* + 8 < limit {
+    end := at
+    for end < text.len && text[end] != 10 {
+      end += 1
+    }
+    line := text[at..end]
+    if line.len > 0 && line[line.len - 1] == 13 {
+      line = line[..line.len - 1]
+    }
+    add_text(out[..limit], used, prefix)
+    take := line.len
+    if used.* + take + 2 > limit {
+      take = limit - used.* - 2
+    }
+    add_text(out[..limit], used, line[..take])
+    add_text(out[..limit], used, "\n")
+    at = end + 1
+  }
+}
+fn git_append_doc_lines(out: []u8, used: *usize, limit: usize, prefix: []const u8, doc: *const buffer.Document, first_line: usize, line_count: usize) {
+  for offset in 0..line_count {
+    row := first_line + offset
+    if row >= doc.line_count || used.* + 8 >= limit { break }
+    low := buffer.row_start(doc, row)
+    high := buffer.line_end(doc, low)
+    if high > low && buffer.byte_at(doc, high - 1) == 13 {
+      high -= 1
+    }
+    add_text(out[..limit], used, prefix)
+    take := high - low
+    if used.* + take + 2 > limit {
+      take = limit - used.* - 2
+    }
+    if take > 0 {
+      line_buf: [512]u8
+      if take > 512 {
+        take = 512
+      }
+      buffer.copy_range(doc, low, low + take, line_buf[..take])
+      add_text(out[..limit], used, line_buf[..take])
+    }
+    add_text(out[..limit], used, "\n")
+  }
+}
+fn git_append_hunk_diff(out: []u8, used: *usize, limit: usize, base: []const u8, doc: *const buffer.Document, h: GitHunk) {
+  if used.* + 32 >= limit { return }
+  add_text(out[..limit], used, "@@ -")
+  add_number(out[..limit], used, h.old_first + 1)
+  add_text(out[..limit], used, ",")
+  add_number(out[..limit], used, h.old_count)
+  add_text(out[..limit], used, " +")
+  add_number(out[..limit], used, h.first + 1)
+  add_text(out[..limit], used, ",")
+  add_number(out[..limit], used, h.count)
+  add_text(out[..limit], used, " @@\n")
+  if h.first > 0 {
+    git_append_doc_lines(out, used, limit, "  ", doc, h.first - 1, 1)
+  }
+  if h.old_count > 0 {
+    old_start: usize = 0
+    old_end: usize = 0
+    git_text_line_span(base, h.old_first, h.old_count, &old_start, &old_end)
+    git_append_prefixed_lines(out, used, limit, "- ", base[old_start..old_end])
+  }
+  if h.count > 0 {
+    git_append_doc_lines(out, used, limit, "+ ", doc, h.first, h.count)
+  }
+  after := h.first + h.count
+  if after < doc.line_count {
+    git_append_doc_lines(out, used, limit, "  ", doc, after, 1)
+  }
+}
+fn git_action_start(app: *App, action: GitActionKind) {
+  slot := app.documents.slots[app.documents.active]
+  doc := slot.document
+  if doc == nil || slot.terminal.handle != nil { return }
+  path := files.name(&slot.file)
+  split := path.len
+  for split > 0 && path[split - 1] != '/' && path[split - 1] != 92 {
+    split -= 1
+  }
+  if split == 0 {
+    status_error(app, "Buffer has no file path.")
+    return
+  }
+  if action == .Blame && slot.git == nil {
+    if !git_in_repo(path) {
+      status_note(app, "Not inside a Git or jj repository.")
+      return
+    }
+    owner := arena_owner.create(#sizeof(GitDiff) + 4096)
+    host.small_pages(owner.data)
+    slot.git = mem.push<GitDiff>(owner)
+    slot.git.owner = owner
+    slot.git.git_dir_length = git_find_dir(path, slot.git.git_dir[..], &slot.git.vcs)
+  }
+  diff := slot.git
+  if diff == nil {
+    status_note(app, "No VCS repository for this buffer.")
+    return
+  }
+  if action != .Blame {
+    if diff.state != .Ready {
+      status_note(app, "No VCS base available for this buffer.")
+      return
+    }
+    if diff.revision != doc.revision {
+      git_compute(diff, doc)
+    }
+    if diff.hunk_count == 0 {
+      status_note(app, "No VCS changes in this buffer.")
+      return
+    }
+  } else if diff.vcs == .None {
+    diff.git_dir_length = git_find_dir(path, diff.git_dir[..], &diff.vcs)
+    if diff.vcs == .None {
+      status_note(app, "Not inside a Git or jj repository.")
+      return
+    }
+  }
+  row := buffer.row_at(doc, buffer.head(doc))
+  if action == .Revert && git_hunk_at(diff, doc, row) == diff.hunk_count {
+    status_note(app, "No VCS hunk at cursor.")
+    return
+  }
+  if diff.action_job != nil {
+    job_close(diff.action_job)
+    diff.action_job = nil
+  }
+  directory: [4096]u8
+  dir_len := copy_text(directory[..4095], path[..split])
+  directory[dir_len] = 0
+  command: [16384]u8
+  used: usize = 0
+  built := false
+  if action == .Blame {
+    if diff.vcs == .Jj {
+      built = jj_blame_command(command[..16383], &used, path[split..])
+    } else {
+      built = git_blame_command(command[..16383], &used, path[split..], row + 1)
+    }
+  } else if diff.vcs == .Jj {
+    built = jj_show_command(command[..16383], &used, path[split..])
+  } else {
+    built = git_show_command(command[..16383], &used, path[split..])
+  }
+  if !built {
+    status_error(app, "Could not build VCS command.")
+    return
+  }
+  command[used] = 0
+  diff.action_job = job_open(&command[0], &directory[0], nil, 0, 10000)
+  if diff.action_job == nil {
+    status_error(app, "Could not run VCS command.")
+    return
+  }
+  diff.action = action
+  diff.action_revision = doc.revision
+  diff.action_row = row
+}
+fn blame_add_two_digits(out: []u8, used: *usize, value: i64) {
+  if value < 10 {
+    add_text(out, used, "0")
+  }
+  add_number(out, used, #cast(usize, value))
+}
+// Format Unix epoch seconds as YYYY-MM-DD (Howard Hinnant civil-from-days).
+fn blame_format_unix_date(out: []u8, used: *usize, seconds: i64) {
+  if seconds <= 0 { return }
+  z := seconds / 86400 + 719468
+  era := z / 146097
+  if z < 0 {
+    era = (z - 146096) / 146097
+  }
+  doe := z - era * 146097
+  yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  y := yoe + era * 400
+  doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp := (5 * doy + 2) / 153
+  d := doy - (153 * mp + 2) / 5 + 1
+  m := mp + 3
+  if mp >= 10 {
+    m = mp - 9
+  }
+  if m <= 2 {
+    y += 1
+  }
+  add_number(out, used, #cast(usize, y))
+  add_text(out, used, "-")
+  blame_add_two_digits(out, used, m)
+  add_text(out, used, "-")
+  blame_add_two_digits(out, used, d)
+}
+fn blame_parse_i64(text: []const u8) i64 {
+  value: i64 = 0
+  for i in 0..text.len {
+    ch := text[i]
+    if ch < '0' || ch > '9' { break }
+    value = value * 10 + (ch - '0')
+  }
+  return value
+}
+fn git_blame_finish(app: *App, slot: *Slot, raw: []const u8, row: usize) {
+  if raw.len == 0 {
+    status_note(app, "No VCS blame available for this line.")
+    return
+  }
+  diff := slot.git
+  path := files.name(&slot.file)
+  leaf := path_leaf_start(path)
+  out: [2048]u8
+  used: usize = 0
+  add_text(out[..], &used, "Blame ")
+  add_text(out[..], &used, path[leaf..])
+  add_text(out[..], &used, ":")
+  add_number(out[..], &used, row + 1)
+  if diff.vcs == .Jj {
+    add_text(out[..], &used, " (jj)\n")
+    // Extract the target 0-based row from `jj file annotate` output.
+    line_idx: usize = 0
+    at: usize = 0
+    found_line: []const u8 = ""
+    for at < raw.len {
+      end := at
+      for end < raw.len && raw[end] != 10 {
+        end += 1
+      }
+      if line_idx == row {
+        found_line = raw[at..end]
+        if found_line.len > 0 && found_line[found_line.len - 1] == 13 {
+          found_line = found_line[..found_line.len - 1]
+        }
+        break
+      }
+      line_idx += 1
+      at = end + 1
+    }
+    if found_line.len == 0 {
+      status_note(app, "No jj annotate info for this line.")
+      return
+    }
+    // Format: `<change_id> <author> <YYYY-MM-DD HH:MM:SS> <lineno>: <code>`
+    p: usize = 0
+    c_end := p
+    for c_end < found_line.len && found_line[c_end] != ' ' {
+      c_end += 1
+    }
+    change_id := found_line[p..c_end]
+    p = c_end
+    for p < found_line.len && found_line[p] == ' ' {
+      p += 1
+    }
+    a_start := p
+    for p < found_line.len && found_line[p] != ' ' {
+      p += 1
+    }
+    author := found_line[a_start..p]
+    for p < found_line.len && found_line[p] == ' ' {
+      p += 1
+    }
+    // Date + time: up to two space-separated tokens (YYYY-MM-DD HH:MM:SS).
+    d_start := p
+    for p < found_line.len && found_line[p] != ' ' {
+      p += 1
+    }
+    if p < found_line.len {
+      p += 1
+      for p < found_line.len && found_line[p] != ' ' {
+        p += 1
+      }
+    }
+    when := found_line[d_start..p]
+    colon := p
+    for colon < found_line.len && found_line[colon] != ':' {
+      colon += 1
+    }
+    code: []const u8 = ""
+    if colon + 1 < found_line.len {
+      code = found_line[colon + 1..]
+      if code.len > 0 && code[0] == ' ' {
+        code = code[1..]
+      }
+    }
+    add_text(out[..], &used, "Change:  ")
+    add_text(out[..], &used, change_id)
+    add_text(out[..], &used, "\nAuthor:  ")
+    add_text(out[..], &used, author)
+    if when.len > 0 {
+      add_text(out[..], &used, "\nDate:    ")
+      add_text(out[..], &used, when)
+    }
+    if code.len > 0 {
+      add_text(out[..], &used, "\nLine:    ")
+      take := code.len
+      if take > 200 {
+        take = 200
+      }
+      add_text(out[..], &used, code[..take])
+    }
+    add_text(out[..], &used, "\n\n[y copy  Esc close]")
+    hover_notice(app, out[..used])
+    return
+  }
+  add_text(out[..], &used, " (git)\n")
+  // Parse `git blame --porcelain` lines.
+  sha: []const u8 = ""
+  author: []const u8 = ""
+  summary: []const u8 = ""
+  code_line: []const u8 = ""
+  author_time: i64 = 0
+  at: usize = 0
+  first := true
+  for at < raw.len {
+    end := at
+    for end < raw.len && raw[end] != 10 {
+      end += 1
+    }
+    line := raw[at..end]
+    at = end + 1
+    if line.len > 0 && line[line.len - 1] == 13 {
+      line = line[..line.len - 1]
+    }
+    if first {
+      first = false
+      sp: usize = 0
+      for sp < line.len && line[sp] != ' ' {
+        sp += 1
+      }
+      sha = line[..sp]
+      continue
+    }
+    if line.len > 0 && line[0] == 9 {
+      code_line = line[1..]
+      break
+    }
+    if line.len > 7 && buffer.equal(line[..7], "author ") {
+      author = line[7..]
+    } else if line.len > 12 && buffer.equal(line[..12], "author-time ") {
+      author_time = blame_parse_i64(line[12..])
+    } else if line.len > 8 && buffer.equal(line[..8], "summary ") {
+      summary = line[8..]
+    }
+  }
+  uncommitted := sha.len >= 8
+  if uncommitted {
+    for i in 0..8 {
+      if sha[i] != '0' {
+        uncommitted = false
+        break
+      }
+    }
+  }
+  add_text(out[..], &used, "Commit:  ")
+  if uncommitted {
+    add_text(out[..], &used, "uncommitted")
+  } else if sha.len > 8 {
+    add_text(out[..], &used, sha[..8])
+  } else {
+    add_text(out[..], &used, sha)
+  }
+  if author.len > 0 {
+    add_text(out[..], &used, "\nAuthor:  ")
+    add_text(out[..], &used, author)
+  }
+  if author_time > 0 {
+    add_text(out[..], &used, "\nDate:    ")
+    blame_format_unix_date(out[..], &used, author_time)
+  }
+  if summary.len > 0 {
+    add_text(out[..], &used, "\nSummary: ")
+    take := summary.len
+    if take > 200 {
+      take = 200
+    }
+    add_text(out[..], &used, summary[..take])
+  }
+  if code_line.len > 0 {
+    add_text(out[..], &used, "\nLine:    ")
+    take := code_line.len
+    if take > 200 {
+      take = 200
+    }
+    add_text(out[..], &used, code_line[..take])
+  }
+  add_text(out[..], &used, "\n\n[y copy  Esc close]")
+  hover_notice(app, out[..used])
+}
+fn git_action_finish(app: *App, slot: *Slot, base: []const u8, action: GitActionKind, row: usize) {
+  doc := slot.document
+  diff := slot.git
+  if doc == nil || diff == nil { return }
+  if action == .Blame {
+    git_blame_finish(app, slot, base, row)
+    return
+  }
+  if diff.revision != doc.revision {
+    git_compute(diff, doc)
+  }
+  if diff.hunk_count == 0 {
+    status_note(app, "No VCS changes in this buffer.")
+    return
+  }
+  hunk_idx := git_hunk_at(diff, doc, row)
+  if action == .Revert {
+    if hunk_idx >= diff.hunk_count {
+      status_note(app, "No VCS hunk at cursor.")
+      return
+    }
+    h := diff.hunks[hunk_idx]
+    old_start: usize = 0
+    old_end: usize = 0
+    if h.old_count > 0 {
+      git_text_line_span(base, h.old_first, h.old_count, &old_start, &old_end)
+    }
+    doc_start: usize = 0
+    doc_end: usize = 0
+    git_doc_line_span(doc, h.first, h.count, &doc_start, &doc_end)
+    replacement := base[old_start..old_end]
+    buffer.checkpoint(doc)
+    doc.secondary.count = 0
+    doc.anchor = doc_start
+    doc.cursor = doc_end
+    if !buffer.replace(doc, replacement) {
+      status_error(app, "Could not revert hunk.")
+      return
+    }
+    doc.anchor = doc_start
+    doc.cursor = doc_start
+    buffer.checkpoint(doc)
+    git_compute(diff, doc)
+    status_note(app, "Reverted hunk.")
+    return
+  }
+  out: [8192]u8
+  used: usize = 0
+  limit: usize = 7900
+  vcs_label: []const u8 = "HEAD"
+  if diff.vcs == .Jj {
+    vcs_label = "@-"
+  }
+  if hunk_idx < diff.hunk_count {
+    add_text(out[..limit], &used, "Hunk ")
+    add_number(out[..limit], &used, hunk_idx + 1)
+    add_text(out[..limit], &used, "/")
+    add_number(out[..limit], &used, diff.hunk_count)
+    add_text(out[..limit], &used, " (")
+    add_text(out[..limit], &used, vcs_label)
+    add_text(out[..limit], &used, " vs buffer)\n")
+    git_append_hunk_diff(out[..], &used, limit, base, doc, diff.hunks[hunk_idx])
+  } else {
+    add_text(out[..limit], &used, "Diff: ")
+    add_number(out[..limit], &used, diff.hunk_count)
+    if diff.hunk_count == 1 {
+      add_text(out[..limit], &used, " hunk (")
+    } else {
+      add_text(out[..limit], &used, " hunks (")
+    }
+    add_text(out[..limit], &used, vcs_label)
+    add_text(out[..limit], &used, " vs buffer)\n")
+    for idx in 0..diff.hunk_count {
+      if used + 32 >= limit { break }
+      git_append_hunk_diff(out[..], &used, limit, base, doc, diff.hunks[idx])
+    }
+  }
+  if hunk_idx < diff.hunk_count {
+    add_text(out[..limit], &used, "\n[j/k scroll  r revert  y copy  Esc close]")
+  } else {
+    add_text(out[..limit], &used, "\n[j/k scroll  y copy  Esc close]")
+  }
+  hover_notice(app, out[..used])
+  app.previews.hover_diff = true
+}
+
+// Find the owning repository workspace root (containing .git or .jj).
+fn git_find_workspace_root(start: []const u8, out: []u8, kind: *VcsKind) usize {
+  kind.* = .None
+  if start.len == 0 { return 0 }
+  dir: [4096]u8
+  dir_len := copy_text(dir[..4095], start)
+  for dir_len > 1 && (dir[dir_len - 1] == '/' || dir[dir_len - 1] == 92) {
+    dir_len -= 1
+  }
+  meta := files.metadata(dir[..dir_len]) catch fs.Metadata{}
+  if meta.mode == 0 || (meta.mode & 61440) != 16384 {
+    for dir_len > 0 && dir[dir_len - 1] != '/' && dir[dir_len - 1] != 92 {
+      dir_len -= 1
+    }
+    if dir_len > 1 {
+      dir_len -= 1
+    }
+  }
+  probe: [4096]u8
+  for steps in 0..64 {
+    if dir_len == 0 { break }
+    used := copy_text(probe[..4090], dir[..dir_len])
+    if used > 0 && probe[used - 1] != '/' && probe[used - 1] != 92 {
+      add_text(probe[..], &used, "/")
+    }
+    base_used := used
+    add_text(probe[..], &used, ".git")
+    ginfo := files.metadata(probe[..used]) catch fs.Metadata{}
+    if ginfo.mode != 0 {
+      kind.* = .Git
+      return copy_text(out, dir[..dir_len])
+    }
+    used = base_used
+    add_text(probe[..], &used, ".jj")
+    jinfo := files.metadata(probe[..used]) catch fs.Metadata{}
+    if jinfo.mode != 0 && (jinfo.mode & 61440) == 16384 {
+      kind.* = .Jj
+      return copy_text(out, dir[..dir_len])
+    }
+    if dir_len == 1 && (dir[0] == '/' || dir[0] == 92) { break }
+    next := dir_len
+    for next > 0 && dir[next - 1] != '/' && dir[next - 1] != 92 {
+      next -= 1
+    }
+    if next == 0 { break }
+    if next > 1 {
+      next -= 1
+    }
+    if next == dir_len { break }
+    dir_len = next
+  }
+  return 0
+}
+fn vcs_entry_path(entry: []const u8) []const u8 {
+  if entry.len > 3 && entry[2] == ' ' { return entry[3..] }
+  return entry
+}
+fn vcs_join_path(app: *const App, entry: []const u8, out: []u8) usize {
+  rel := vcs_entry_path(entry)
+  if rel.len == 0 || app.resource_state.vcs_root_length == 0 { return 0 }
+  used := copy_text(out, app.resource_state.vcs_root[..app.resource_state.vcs_root_length])
+  if used > 0 && out[used - 1] != '/' && out[used - 1] != 92 {
+    add_text(out, &used, "/")
+  }
+  add_text(out, &used, rel)
+  return used
+}
+fn vcs_append_entry(app: *App, tag0: u8, tag1: u8, rel: []const u8) {
+  if rel.len == 0 || rel.len >= 500 { return }
+  if app.resource_state.font_list_length + rel.len + 5 >= app.resource_state.font_list.len { return }
+  tag: [3]u8 = [tag0, tag1, ' ']
+  add_text(app.resource_state.font_list[..], &app.resource_state.font_list_length, tag[..])
+  add_text(app.resource_state.font_list[..], &app.resource_state.font_list_length, rel)
+  add_text(app.resource_state.font_list[..], &app.resource_state.font_list_length, "\n")
+}
+fn vcs_parse_git_status(app: *App, raw: []const u8) {
+  at: usize = 0
+  for at < raw.len {
+    end := at
+    for end < raw.len && raw[end] != 10 {
+      end += 1
+    }
+    line := raw[at..end]
+    at = end + 1
+    if line.len > 0 && line[line.len - 1] == 13 {
+      line = line[..line.len - 1]
+    }
+    if line.len < 4 || line[2] != ' ' { continue }
+    x := line[0]
+    y := line[1]
+    tag0: u8 = ' '
+    tag1: u8 = ' '
+    if x == '?' && y == '?' {
+      tag0 = '?'
+    } else if x != ' ' && y != ' ' {
+      tag0 = x
+      tag1 = y
+    } else if x != ' ' {
+      tag0 = x
+    } else if y != ' ' {
+      tag0 = y
+    } else {
+      continue
+    }
+    rel := line[3..]
+    if x == 'R' || x == 'C' {
+      arrow: usize = 0
+      for arrow + 4 <= rel.len {
+        if rel[arrow] == ' ' && rel[arrow + 1] == '-' && rel[arrow + 2] == '>' && rel[arrow + 3] == ' ' {
+          rel = rel[arrow + 4..]
+          break
+        }
+        arrow += 1
+      }
+    }
+    if rel.len >= 2 && rel[0] == '"' && rel[rel.len - 1] == '"' {
+      rel = rel[1..rel.len - 1]
+    }
+    vcs_append_entry(app, tag0, tag1, rel)
+  }
+}
+fn vcs_parse_jj_status(app: *App, raw: []const u8) {
+  at: usize = 0
+  for at < raw.len {
+    end := at
+    for end < raw.len && raw[end] != 10 {
+      end += 1
+    }
+    line := raw[at..end]
+    at = end + 1
+    if line.len > 0 && line[line.len - 1] == 13 {
+      line = line[..line.len - 1]
+    }
+    if line.len < 3 || line[1] != ' ' { continue }
+    code := line[0]
+    rel := line[2..]
+    if code == 'R' || code == 'C' {
+      // Expand `prefix{old => new}suffix` to `prefix + new + suffix`.
+      lbrace := rel.len
+      arrow := rel.len
+      rbrace := rel.len
+      for i in 0..rel.len {
+        if lbrace == rel.len && rel[i] == '{' {
+          lbrace = i
+        } else if lbrace < rel.len && arrow == rel.len && i + 4 <= rel.len && rel[i] == ' ' && rel[i + 1] == '=' && rel[i + 2] == '>' && rel[i + 3] == ' ' {
+          arrow = i
+        } else if arrow < rel.len && rel[i] == '}' {
+          rbrace = i
+          break
+        }
+      }
+      if lbrace < arrow && arrow + 4 <= rbrace && rbrace < rel.len {
+        expanded: [512]u8
+        used: usize = 0
+        add_text(expanded[..], &used, rel[..lbrace])
+        add_text(expanded[..], &used, rel[arrow + 4..rbrace])
+        add_text(expanded[..], &used, rel[rbrace + 1..])
+        vcs_append_entry(app, code, ' ', expanded[..used])
+        continue
+      }
+    }
+    vcs_append_entry(app, code, ' ', rel)
+  }
+}
+fn vcs_status_open(app: *App) {
+  root_buf: [4096]u8
+  kind := VcsKind.None
+  root_len: usize = 0
+  if app.documents.count > 0 {
+    slot := app.documents.slots[app.documents.active]
+    if slot.document != nil && slot.terminal.handle == nil {
+      active_path := files.name(&slot.file)
+      if active_path.len > 0 {
+        root_len = git_find_workspace_root(active_path, root_buf[..], &kind)
+      }
+    }
+  }
+  if root_len == 0 && app.workspace.project_length > 0 {
+    root_len = git_find_workspace_root(app.workspace.project[..app.workspace.project_length], root_buf[..], &kind)
+  }
+  if root_len == 0 {
+    status_note(app, "Not inside a Git or jj repository.")
+    return
+  }
+  if !resource_list_ensure(app) { return }
+  if app.resource_state.vcs_job != nil {
+    job_close(app.resource_state.vcs_job)
+    app.resource_state.vcs_job = nil
+  }
+  app.resource_state.vcs_root_length = copy_text(app.resource_state.vcs_root[..], root_buf[..root_len])
+  app.resource_state.vcs_kind = kind
+  app.resource_state.kind = .VcsStatus
+  app.resource_state.fonts = false
+  app.resource_state.font_list_length = 0
+  directory: [4096]u8
+  dir_len := copy_text(directory[..4095], root_buf[..root_len])
+  directory[dir_len] = 0
+  command: [256]u8
+  used: usize = 0
+  built := false
+  if kind == .Jj {
+    built = jj_status_command(command[..255], &used)
+  } else {
+    built = git_status_command(command[..255], &used)
+  }
+  if !built {
+    status_error(app, "Could not build VCS status command.")
+    return
+  }
+  command[used] = 0
+  app.resource_state.vcs_job = job_open(&command[0], &directory[0], nil, 0, 10000)
+  if app.resource_state.vcs_job == nil {
+    status_error(app, "Could not run VCS status command.")
+    return
+  }
+  panel(app, .Open)
+}
+fn vcs_status_tick(app: *App) bool {
+  if app.resource_state.vcs_job == nil { return false }
+  status := job_status(app.resource_state.vcs_job)
+  if status == 1 { return false }
+  length := #cast(usize, job_output_length(app.resource_state.vcs_job))
+  app.resource_state.font_list_length = 0
+  if status == 2 && length > 0 && length <= 262144 && resource_list_ensure(app) {
+    raw := arena_owner.create(length + 64)
+    bytes := mem.push_bytes(raw, length + 1)
+    _ = job_output(app.resource_state.vcs_job, &bytes[0], length + 1)
+    if app.resource_state.vcs_kind == .Jj {
+      vcs_parse_jj_status(app, bytes[..length])
+    } else {
+      vcs_parse_git_status(app, bytes[..length])
+    }
+    arena_owner.release(raw)
+  }
+  job_close(app.resource_state.vcs_job)
+  app.resource_state.vcs_job = nil
+  if app.prompt_state.panel == .Open && app.resource_state.kind == .VcsStatus {
+    completion_refresh(app)
+  }
+  return true
+}
+fn vcs_status_refresh(app: *App) {
+  app.completion.count = 0
+  app.completion.selected = 0
+  app.completion.chosen = false
+  app.completion.prefix_length = 0
+  query := app.prompt_state.text[..app.prompt_state.length]
+  if query.len == 0 {
+    at: usize = 0
+    for at < app.resource_state.font_list_length && app.completion.count < 128 {
+      end := at
+      for end < app.resource_state.font_list_length && app.resource_state.font_list[end] != 10 {
+        end += 1
+      }
+      line := app.resource_state.font_list[at..end]
+      at = end + 1
+      if line.len > 0 && line.len < 512 {
+        entry := &app.completion.entries[app.completion.count]
+        entry.length = copy_text(entry.name[..], line)
+        app.completion.count += 1
+      }
+    }
+    return
+  }
+  top_start: [128]usize
+  top_end: [128]usize
+  top_scores: [128]i32
+  top_count: usize = 0
+  at: usize = 0
+  for at < app.resource_state.font_list_length {
+    end := at
+    for end < app.resource_state.font_list_length && app.resource_state.font_list[end] != 10 {
+      end += 1
+    }
+    line := app.resource_state.font_list[at..end]
+    next_at := end + 1
+    if line.len > 0 && line.len < 512 {
+      rel := vcs_entry_path(line)
+      score := fuzzy.score(rel, query)
+      if score == fuzzy.NoMatch {
+        score = fuzzy.score(line, query)
+      }
+      if score != fuzzy.NoMatch {
+        if fuzzy.substring_match(rel, query) {
+          score += 10000
+        }
+        if top_count < 128 || score > top_scores[127] {
+          pos := top_count
+          if pos == 128 {
+            pos = 127
+          } else {
+            top_count += 1
+          }
+          for pos > 0 && score > top_scores[pos - 1] {
+            top_scores[pos] = top_scores[pos - 1]
+            top_start[pos] = top_start[pos - 1]
+            top_end[pos] = top_end[pos - 1]
+            pos -= 1
+          }
+          top_scores[pos] = score
+          top_start[pos] = at
+          top_end[pos] = end
+        }
+      }
+    }
+    at = next_at
+  }
+  for idx in 0..top_count {
+    line := app.resource_state.font_list[top_start[idx]..top_end[idx]]
+    entry := &app.completion.entries[app.completion.count]
+    entry.length = copy_text(entry.name[..], line)
+    app.completion.count += 1
+  }
 }

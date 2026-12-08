@@ -17,9 +17,10 @@ fn view_rows(app: *App, typography: *Typography) usize {
   return #cast(usize, (available / typography.line))
 }
 fn cursor_row(app: *App) usize {
-  doc := app.documents.current
+  target := active_target(app)
+  doc := target.doc
   head := doc.cursor
-  if !app.view.insert {
+  if !target.insert.* {
     head = buffer.head(doc)
   }
   return buffer.row_at(doc, head)
@@ -31,45 +32,57 @@ fn view_open(app: *App, sticky: bool) {
   panel(app, .View)
 }
 fn view_key(app: *App, typography: *Typography, key: u32) {
+  target := active_target(app)
   line := typography.line
   rows := view_rows(app, typography)
   row := cursor_row(app)
   height := #cast(f32, rows) * line
   if key == KeyZ || key == KeyC {
-    app.view.scroll_y = #cast(f32, row) * line - (height - line) * 0.5
+    target.scroll_y.* = #cast(f32, row) * line - (height - line) * 0.5
   } else if key == KeyT {
-    app.view.scroll_y = #cast(f32, row) * line
+    target.scroll_y.* = #cast(f32, row) * line
   } else if key == KeyB {
-    app.view.scroll_y = #cast(f32, (row + 1)) * line - height
+    target.scroll_y.* = #cast(f32, (row + 1)) * line - height
   } else if key == KeyK || key == KeyUp {
     view_scroll_lines(app, typography, false)
   } else if key == KeyJ || key == KeyDown {
     view_scroll_lines(app, typography, true)
+  } else if key == KeyF || key == KeyA {
+    fold_toggle(app)
+  } else if key == KeyO {
+    fold_open(app)
+  } else if key == KeyM {
+    fold_all(app)
+  } else if key == KeyR {
+    unfold_all(app)
   } else {
-    app.prompt_state.panel = .None
+    if !target.explorer {
+      app.prompt_state.panel = .None
+    }
     return
   }
-  if app.view.scroll_y < 0.0 {
-    app.view.scroll_y = 0.0
+  if target.scroll_y.* < 0.0 {
+    target.scroll_y.* = 0.0
   }
-  if !app.input_state.view_sticky {
+  if !app.input_state.view_sticky && !target.explorer {
     app.prompt_state.panel = .None
   }
 }
 // Scroll one line; the cursor moves only when it would leave the view.
 fn view_scroll_lines(app: *App, typography: *Typography, down: bool) {
-  doc := app.documents.current
+  target := active_target(app)
+  doc := target.doc
   line := typography.line
   rows := view_rows(app, typography)
   margin := #cast(usize, app.config.scroll_margin)
   if down {
-    app.view.scroll_y += line
-  } else if app.view.scroll_y >= line {
-    app.view.scroll_y -= line
+    target.scroll_y.* += line
+  } else if target.scroll_y.* >= line {
+    target.scroll_y.* -= line
   } else {
-    app.view.scroll_y = 0.0
+    target.scroll_y.* = 0.0
   }
-  first := #cast(usize, (app.view.scroll_y / line))
+  first := #cast(usize, (target.scroll_y.* / line))
   row := cursor_row(app)
   if row < first + margin && first + margin < doc.line_count {
     goto_row(app, first + margin)
@@ -78,13 +91,14 @@ fn view_scroll_lines(app: *App, typography: *Typography, down: bool) {
   }
 }
 fn goto_row(app: *App, row: usize) {
-  doc := app.documents.current
+  active := active_target(app)
+  doc := active.doc
   target := row
   if target >= doc.line_count {
     target = doc.line_count - 1
   }
   buffer.checkpoint(doc)
-  buffer.select_to(doc, buffer.row_start(doc, target), app.view.extend)
+  buffer.select_to(doc, buffer.row_start(doc, target), active.extend.*)
 }
 // gt / gc / gb: top, center or bottom of the visible screen (inside the
 // scroll margin, like Helix's scrolloff).
@@ -130,6 +144,22 @@ fn goto_file(app: *App) {
     for high < doc.length && path_byte(buffer.byte_at(doc, high)) {
       high += 1
     }
+    // Include trailing `:line` or `:line:col` suffix when present (e.g. compiler diagnostics).
+    for suffix_parts in 0..2 {
+      if high + 1 < doc.length && buffer.byte_at(doc, high) == ':' {
+        d := high + 1
+        for d < doc.length && buffer.byte_at(doc, d) >= '0' && buffer.byte_at(doc, d) <= '9' {
+          d += 1
+        }
+        if d > high + 1 {
+          high = d
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+    }
   }
   if high <= low || high - low >= 4000 {
     status_error(app, "No file path under the cursor.")
@@ -146,7 +176,8 @@ fn goto_file(app: *App) {
     used := copy_text(directory_storage[..], directory[..leaf])
     add_text(directory_storage[..], &used, path)
     if leaf > 0 {
-      info := files.metadata(directory_storage[..used]) catch fs.Metadata{}
+      loc := parse_path_location(directory_storage[..used])
+      info := files.metadata(directory_storage[..loc.path_len]) catch fs.Metadata{}
       if info.mode != 0 {
         open_file(app, directory_storage[..used])
         return
@@ -360,7 +391,7 @@ fn word_byte(byte: u8) bool {
   return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_'
 }
 fn search_selection(app: *App, boundaries: bool) {
-  doc := app.documents.current
+  doc := active_target(app).doc
   low := buffer.start(doc)
   high := buffer.end(doc)
   if high <= low {
@@ -371,6 +402,7 @@ fn search_selection(app: *App, boundaries: bool) {
   used: usize = 0
   if app.config.vim_keys {
     search_selection_vim(app, doc, low, high, boundaries)
+    search_highlight_history(app)
     return
   }
   if boundaries && high > low && word_byte(buffer.byte_at(doc, low)) && (low == 0 || !word_byte(buffer.byte_at(doc, low - 1))) {
@@ -396,6 +428,7 @@ fn search_selection(app: *App, boundaries: bool) {
   }
   text[used] = 0
   app.search_history.length = used
+  search_highlight_history(app)
 }
 // * and # in the Vim keymap: the text as a Vim pattern, \<word\> when it is
 // a whole word.
@@ -683,7 +716,7 @@ fn number_text(doc: *const buffer.Document, low: usize, high: usize, amount: usi
   return out[24 - length..24]
 }
 fn increment_selections(app: *App, amount: usize, decrease: bool) {
-  doc := app.documents.current
+  doc := active_target(app).doc
   buffer.checkpoint(doc)
   selections := buffer.collect(doc)
   digits: [24]u8

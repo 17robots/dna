@@ -43,11 +43,131 @@ struct SearchState {
   task: *pattern.SearchTask,
   in_event_batch: bool,
   preview_pending: bool,
+  // Match count & viewport highlight state for the active/last search.
+  highlight_active: bool,
+  match_index: usize,
+  match_total: usize,
+  match_capped: bool,
+  match_revision: u64,
+  match_identity: u64,
 }
 
-fn search_prompt(kind: Panel) bool {
-  return kind == .Search || kind == .Select || kind == .Split || kind == .Keep || kind == .Remove
+fn search_clear_highlights(app: *App) {
+  app.search_state.highlight_active = false
+  app.search_state.match_index = 0
+  app.search_state.match_total = 0
+  app.search_state.match_capped = false
 }
+
+fn search_highlight_history(app: *App) {
+  target := active_target(app)
+  if target.explorer || app.search_history.length == 0 {
+    search_clear_highlights(app)
+    return
+  }
+  doc := target.doc
+  regex := VimRegex{}
+  query_buf: [4400]u8
+  typed := search_query(app, app.search_history.text[..app.search_history.length], query_buf[..], &regex)
+  if typed.len == 0 || regex.filter_count > 0 {
+    search_clear_highlights(app)
+    return
+  }
+  compiled := pattern.open(typed)
+  defer pattern.close(&compiled)
+  if !compiled.valid {
+    search_clear_highlights(app)
+    return
+  }
+  app.search_state.explorer = false
+  app.search_state.highlight_active = true
+  search_update_counts(app, doc, &compiled)
+}
+
+fn search_update_counts(app: *App, doc: *const buffer.Document, compiled: *pattern.Pattern) {
+  state := &app.search_state
+  state.match_index = 0
+  state.match_total = 0
+  state.match_capped = false
+  if doc == nil || doc.length == 0 || doc.length > 1048576 { return }
+  current := buffer.start(doc)
+  total: usize = 0
+  index: usize = 0
+  at: usize = 0
+  for at <= doc.length {
+    candidate := pattern.find_document(compiled, doc, at)
+    if candidate.error || !candidate.found { break }
+    total += 1
+    if index == 0 && (candidate.start == current || (candidate.start <= current && candidate.end > current)) {
+      index = total
+    }
+    if total >= 999 {
+      state.match_capped = true
+      break
+    }
+    if candidate.end > at {
+      at = candidate.end
+    } else {
+      if candidate.end == doc.length { break }
+      at = buffer.next(doc, candidate.end)
+    }
+  }
+  state.match_total = total
+  state.match_index = index
+  state.match_revision = doc.revision
+  if !state.explorer {
+    state.match_identity = app.documents.slots[app.documents.active].identity
+  } else {
+    state.match_identity = 0
+  }
+}
+
+fn search_active_pattern(app: *App, output: []u8, regex: *VimRegex) []const u8 {
+  raw: []const u8 = ""
+  if app.prompt_state.panel == .Search {
+    raw = app.prompt_state.text[..app.prompt_state.length]
+  } else if app.search_state.highlight_active && app.search_history.length > 0 {
+    raw = app.search_history.text[..app.search_history.length]
+  }
+  if raw.len == 0 { return output[..0] }
+  return search_query(app, raw, output, regex)
+}
+
+fn draw_search_highlights(renderer: rawptr, app: *App, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x: f32, y: f32, scroll_x: f32, scroll_y: f32, right: f32) {
+  if doc == nil || viewport.end <= viewport.start { return }
+  if app.prompt_state.panel != .Search && !app.search_state.highlight_active { return }
+  if app.prompt_state.panel == .Search && app.search_state.explorer { return }
+  if app.prompt_state.panel != .Search && app.search_state.match_identity != 0 && app.search_state.match_identity != app.documents.slots[app.documents.active].identity {
+    return
+  }
+  query_buf: [4400]u8
+  regex := VimRegex{}
+  typed := search_active_pattern(app, query_buf[..], &regex)
+  if typed.len == 0 || regex.filter_count > 0 { return }
+  compiled := pattern.open(typed)
+  defer pattern.close(&compiled)
+  if !compiled.valid { return }
+  span_len := viewport.end - viewport.start
+  if span_len > 262144 { return }
+  window_text := buffer.range(doc, viewport.start, viewport.end)
+  at: usize = 0
+  drawn: usize = 0
+  for at < window_text.len && drawn < 256 {
+    found := pattern.find(&compiled, window_text, at)
+    if found.error || !found.found { break }
+    if found.end > found.start {
+      draw_search_match_range(renderer, doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, viewport.start + found.start, viewport.start + found.end)
+      drawn += 1
+    }
+    if found.end > at {
+      at = found.end
+    } else {
+      if found.end >= window_text.len { break }
+      at = buffer.next(doc, viewport.start + found.end) - viewport.start
+    }
+  }
+}
+
 fn search_open(app: *App, kind: Panel, explorer: bool) {
   doc := app.documents.current
   extending := app.view.extend
@@ -66,6 +186,7 @@ fn search_open(app: *App, kind: Panel, explorer: bool) {
 }
 fn search_restore(app: *App) {
   state := &app.search_state
+  search_clear_highlights(app)
   doc := state.document
   if doc == nil { return }
   doc.cursor = state.primary.cursor
@@ -282,6 +403,12 @@ fn search_preview(app: *App) {
   }
   if app.prompt_state.panel == .Search {
     state.status = search_apply(state.document, &compiled, state.extend, app.input_state.search_backwards)
+    if state.status == .Found {
+      state.highlight_active = true
+      search_update_counts(app, state.document, &compiled)
+    } else {
+      search_clear_highlights(app)
+    }
   } else if app.prompt_state.panel == .Keep || app.prompt_state.panel == .Remove {
     state.status = filter_selections(state.document, &compiled, app.prompt_state.panel == .Remove)
   } else {
@@ -361,6 +488,7 @@ fn search_submit(app: *App) {
   }
   if app.prompt_state.panel == .Search {
     app.search_history.length = copy_text(app.search_history.text[..], app.prompt_state.text[..app.prompt_state.length])
+    app.search_state.highlight_active = !app.search_state.explorer
   }
   search_close(app)
   vim_after_search(app)
@@ -394,8 +522,13 @@ fn search_repeat(app: *App, backwards: bool, explorer: bool) {
   }
   result := search_apply(doc, &compiled, extending, backwards)
   if result != .Found {
+    search_clear_highlights(app)
     macro_fail(app)
     status_error_with(app, "Pattern not found: ", app.search_history.text[..app.search_history.length])
+  } else {
+    app.search_state.explorer = explorer
+    app.search_state.highlight_active = !explorer
+    search_update_counts(app, doc, &compiled)
   }
 }
 // Repeat a search in a large document with the worker's windowed search,

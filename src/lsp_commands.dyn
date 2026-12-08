@@ -1,0 +1,355 @@
+// LSP user commands, configuration loading, diagnostics popup, and status.
+use "./lsp"
+
+fn lsp_config_dcf(app: *App, allocated: *mem.Arena, read: []const u8) bool {
+  normalized := mem.push_bytes(allocated, 65536)
+  converted := settings.normalize_dcf(read, normalized)
+  if !converted.ok {
+    notice(app, "Invalid lsp.dcf: map filetypes to trusted server command strings, e.g. dyn = \"dyn lsp\".")
+    return false
+  }
+  text := normalized[..converted.length]
+  langs: [8][]const u8
+  cmds: [8][]const u8
+  count: usize = 0
+  at: usize = 0
+  for at < text.len {
+    end := at
+    for end < text.len && text[end] != 10 {
+      end += 1
+    }
+    line := text[at..end]
+    at = end + 1
+    s: usize = 0
+    for s < line.len && (line[s] == 32 || line[s] == 9 || line[s] == 13) {
+      s += 1
+    }
+    e := line.len
+    for e > s && (line[e - 1] == 32 || line[e - 1] == 9 || line[e - 1] == 13) {
+      e -= 1
+    }
+    if s >= e || line[s] == '#' { continue }
+    eq := s
+    for eq < e && line[eq] != '=' {
+      eq += 1
+    }
+    if eq >= e {
+      notice(app, "Invalid lsp.dcf: map filetypes to trusted server command strings.")
+      return false
+    }
+    ks := s
+    ke := eq
+    for ke > ks && (line[ke - 1] == 32 || line[ke - 1] == 9) {
+      ke -= 1
+    }
+    vs := eq + 1
+    for vs < e && (line[vs] == 32 || line[vs] == 9) {
+      vs += 1
+    }
+    if ke <= ks || ke - ks > 64 || e - vs < 2 || line[vs] != '"' || line[e - 1] != '"' || count == 8 {
+      notice(app, "Invalid lsp.dcf: at most eight filetype = \"command\" pairs.")
+      return false
+    }
+    val := line[vs + 1..e - 1]
+    if val.len == 0 || val.len >= 4096 {
+      notice(app, "Invalid lsp.dcf: at most eight filetype = \"command\" pairs.")
+      return false
+    }
+    langs[count] = line[ks..ke]
+    cmds[count] = val
+    count += 1
+  }
+  for i in 0..count {
+    lsp_start(app, langs[i], cmds[i])
+  }
+  return true
+}
+
+fn lsp_config(app: *App) {
+  configured_count: usize = 0
+  for configured_index in 0..app.config.language_count {
+    configured := &app.config.languages[configured_index]
+    if configured.server_length > 0 {
+      configured_count += 1
+      lsp_start(app, configured.name[..configured.name_length], configured.server[..configured.server_length])
+    }
+  }
+  path: [4096]u8
+  parent := app.configuration.path_length
+  for parent > 0 && app.configuration.path[parent - 1] != 47 {
+    parent -= 1
+  }
+  allocated := arena_owner.create(262144)
+  defer arena_owner.release(allocated)
+  dcf_length := copy_text(path[..], app.configuration.path[..parent])
+  add_text(path[..], &dcf_length, "lsp.dcf")
+  dcf_read := fs.read_all(allocated, path[..dcf_length], 32768) catch path[..0]
+  if dcf_read.len > 0 {
+    _ = lsp_config_dcf(app, allocated, dcf_read)
+    return
+  }
+  length := copy_text(path[..], app.configuration.path[..parent])
+  add_text(path[..], &length, "lsp.json")
+  read := fs.read_all(allocated, path[..length], 32768) catch {
+    if configured_count == 0 {
+      notice(app, "Configure servers in config.dcf under languages { ... }, or create lsp.dcf / lsp.json beside config.dcf.")
+    }
+    return
+  }
+  parsed := json.parse(allocated, read) catch {
+    notice(app, "lsp.json must map filetypes to trusted server command strings.")
+    return
+  }
+  if !json.is_object(parsed) {
+    notice(app, "lsp.json must map filetypes to trusted server command strings.")
+    return
+  }
+  item := parsed.first
+  count: usize = 0
+  for item != nil {
+    if !json.is_string(item) || item.key.len == 0 || item.key.len > 64 || item.text.len == 0 || item.text.len >= 4096 || count == 8 {
+      notice(app, "Invalid lsp.json: at most eight filetype/command pairs.")
+      return
+    }
+    count += 1
+    item = item.next
+  }
+  item = parsed.first
+  for item != nil {
+    lsp_start(app, item.key, item.text)
+    item = item.next
+  }
+}
+// Commands that only send one request, by request kind.
+struct LspVerb { verb: []const u8, kind: LspRequest }
+// Not const: an enum field is not a compile-time constant.
+lsp_request_verbs: [9]LspVerb = [
+  LspVerb{ verb: "complete", kind: .Completion },
+  LspVerb{ verb: "hover", kind: .Hover },
+  LspVerb{ verb: "definition", kind: .Definition },
+  LspVerb{ verb: "type-definition", kind: .TypeDefinition },
+  LspVerb{ verb: "implementation", kind: .Implementation },
+  LspVerb{ verb: "references", kind: .References },
+  LspVerb{ verb: "code-actions", kind: .CodeAction },
+  LspVerb{ verb: "signature-help", kind: .SignatureHelp },
+  LspVerb{ verb: "lsp-format", kind: .Formatting },
+]
+fn lsp_command(app: *App, verb: []const u8, argument: []const u8) bool {
+  for index in 0..lsp_request_verbs.len {
+    if buffer.equal(verb, lsp_request_verbs[index].verb) {
+      lsp_request(app, lsp_request_verbs[index].kind, "")
+      return true
+    }
+  }
+  case verb {
+    "lsp-start" => {
+      split: usize = 0
+      for split < argument.len && argument[split] != 32 {
+        split += 1
+      }
+      rest := split
+      for rest < argument.len && argument[rest] == 32 {
+        rest += 1
+      }
+      lsp_start(app, argument[..split], argument[rest..])
+      return true
+    }
+    "lsp-config" => {
+      lsp_config(app)
+      return true
+    }
+    "lsp-stop" => {
+      lsp_release(app)
+      app.prompt_state.panel = .None
+      return true
+    }
+    "lsp-restart" => {
+      index: usize = 0
+      current_language := filetype_name(app.documents.slots[app.documents.active])
+      for index < 8 && !buffer.equal(app.lsp.servers[index].language[..app.lsp.servers[index].length], current_language) {
+        index += 1
+      }
+      if index < 8 {
+        language: [65]u8
+        command: [4096]u8
+        server := &app.lsp.servers[index]
+        name_length := copy_text(language[..], server.language[..server.length])
+        command_length := copy_text(command[..], server.command[..c.string_length(&server.command[0], 4096)])
+        managed := server.managed
+        lsp_start(app, language[..name_length], command[..command_length])
+        app.lsp.servers[index].managed = managed
+      } else {
+        lsp_config(app)
+      }
+      return true
+    }
+    "lsp-log" => {
+      lsp_status(app)
+      return true
+    }
+    "symbols" => {
+      lsp_symbols_open(app, .DocumentSymbol)
+      return true
+    }
+    "workspace-symbols" => {
+      lsp_symbols_open(app, .WorkspaceSymbol)
+      if argument.len > 0 {
+        lsp_symbol_query(app, argument, false)
+      }
+      return true
+    }
+    "rename-symbol" => {
+      lsp_request(app, .Rename, argument)
+      return true
+    }
+    "diagnostic-next" => {
+      diagnostic_jump(app, false)
+      return true
+    }
+    "diagnostic-prev" => {
+      diagnostic_jump(app, true)
+      return true
+    }
+    "diagnostics" => {
+      diagnostics_show(app)
+      return true
+    }
+    _ => {}
+  }
+  return false
+}
+fn diagnostics_show(app: *App) {
+  diagnostics_picker_open(app)
+}
+fn diagnostics_popup(app: *App, output: []u8) usize {
+  diagnostics := &app.documents.slots[app.documents.active].diagnostics
+  used := copy_text(output, "Diagnostics — arrows choose; Enter jumps; Escape closes\n\n")
+  index: usize = 0
+  if app.prompt_state.selected > 8 {
+    index = app.prompt_state.selected - 8
+  }
+  end := index + 16
+  for index < diagnostics.count && index < end {
+    item := &diagnostics.items[index]
+    if index == app.prompt_state.selected {
+      add_text(output, &used, "> ")
+    } else {
+      add_text(output, &used, "  ")
+    }
+    add_number(output, &used, item.line + 1)
+    add_text(output, &used, ":")
+    add_number(output, &used, item.character + 1)
+    add_text(output, &used, " ")
+    add_text(output, &used, item.text[..item.length])
+    add_text(output, &used, "\n")
+    index += 1
+  }
+  return used
+}
+
+fn lsp_auto_start(app: *App) {
+  if app.prompt_state.panel != .None { return }
+  name := filetype_name(app.documents.slots[app.documents.active])
+  index: usize = 0
+  // Dyn ships its server in the compiler. Reserve bit 16 after the 16 user
+  // language slots so a missing executable only produces one startup failure.
+  configured_dyn := settings.language(&app.config, "dyn")
+  builtin_dyn := buffer.equal(name, "dyn") && (configured_dyn == nil || (configured_dyn.seen & 16) == 0)
+  if builtin_dyn && (configured_dyn == nil || (configured_dyn.seen & 8) == 0 || configured_dyn.auto_start) {
+    if (app.lsp.auto_started & 65536) == 0 {
+      app.lsp.auto_started = app.lsp.auto_started | 65536
+      if lsp_for(app) == 8 {
+        command_storage: [4096]u8
+        override := host.environment("DNA_DYN_LSP", command_storage[..]) catch command_storage[..0]
+        if override.len > 0 {
+          lsp_start(app, "dyn", override)
+        } else {
+          lsp_start(app, "dyn", dyn_server_command(app))
+        }
+      }
+    }
+    return
+  }
+  for index < app.config.language_count {
+    configured := &app.config.languages[index]
+    bit := #cast(u32, 1) << index
+    if configured.auto_start && configured.server_length > 0 && (app.lsp.auto_started & bit) == 0 && buffer.equal(name, configured.name[..configured.name_length]) {
+      app.lsp.auto_started = app.lsp.auto_started | bit
+      if lsp_for(app) == 8 {
+        lsp_start(app, name, configured.server[..configured.server_length])
+      }
+      return
+    }
+    index += 1
+  }
+  lsp_default_start(app, name)
+}
+
+fn lsp_failure(app: *App, text: []const u8) {
+  render_request(app, RenderLsp)
+  app.lsp.failed = true
+  lsp_note(app, text)
+  if app.prompt_state.panel == .None {
+    notice(app, text)
+  }
+}
+
+fn lsp_receive_finish(app: *App, work: *WorkArena, retained: bool) {
+  if retained {
+    // Results now own the arena; never reset or reuse their JSON backing storage.
+    app.lsp.results.tracked_capacity = work.capacity
+    app.lsp.results.tracked_born = work.born
+    work.arena = nil
+    work.capacity = 0
+    work.born = 0
+  } else {
+    work_finish(app, work, "lsp_receive")
+  }
+}
+
+fn lsp_status(app: *App) {
+  text: [8192]u8
+  used: usize = 0
+  index := lsp_for(app)
+  add_text(text[..], &used, "Server: ")
+  if index < 8 {
+    server := &app.lsp.servers[index]
+    add_text(text[..], &used, server.command[..c.string_length(&server.command[0], 4096)])
+    if !server.ready {
+      add_text(text[..], &used, " (initializing)")
+    }
+  } else {
+    add_text(text[..], &used, "none for this filetype")
+  }
+  add_text(text[..], &used, "\nCompletion delay: ")
+  add_number(text[..], &used, #cast(usize, app.config.completion_delay_ms))
+  add_text(text[..], &used, " ms; document sync: ")
+  add_number(text[..], &used, #cast(usize, app.config.lsp_change_delay_ms))
+  add_text(text[..], &used, " ms; popup animation: ")
+  add_number(text[..], &used, #cast(usize, app.config.popup_animation_ms))
+  add_text(text[..], &used, " ms\n")
+  if app.lsp.pending != 0 {
+    add_text(text[..], &used, "Pending request: ")
+    add_number(text[..], &used, #cast(usize, (platform.ticks() - app.lsp.request_started)))
+    add_text(text[..], &used, " ms\n")
+  } else if app.lsp.response_received {
+    add_text(text[..], &used, "Last response: ")
+    add_number(text[..], &used, #cast(usize, app.lsp.response_elapsed))
+    add_text(text[..], &used, " ms (request to receipt)\n")
+  }
+  add_text(text[..], &used, "\n")
+  add_text(text[..], &used, app.lsp.log[..app.lsp.log_length])
+  notice(app, text[..used])
+}
+
+fn lsp_cancel_request(app: *App) {
+  if app.lsp.pending == 0 { return }
+  cancel: [256]u8
+  used: usize = 0
+  lsp_header(cancel[..], &used, "$/cancelRequest", 0)
+  add_text(cancel[..], &used, "{\"id\":")
+  add_number(cancel[..], &used, app.lsp.pending)
+  add_text(cancel[..], &used, "}}")
+  _ = lsp_send(app, app.lsp.server, cancel[..used])
+  app.lsp.pending = 0
+}

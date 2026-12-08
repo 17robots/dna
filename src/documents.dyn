@@ -58,6 +58,9 @@ struct Slot {
   syntax_owner: *App,
   // Change markers against the committed file (src/git_gutter.dyn).
   git: *GitDiff,
+  git_outside: bool,
+  folds: *FoldState,
+  inlay_hints: *InlayHints,
   syntax_next, syntax_previous: *Slot,
   syntax_checked: bool,
   syntax_revision: u64,
@@ -69,6 +72,7 @@ struct Slot {
   syntax_view_low, syntax_view_high: usize,
   syntax_window_tag, syntax_shown_tag, syntax_window_revision: u64,
   colors: []u8,
+  colors_arena: *mem.Arena,
   arena: *mem.Arena,
   document: *buffer.Document,
   file: files.State,
@@ -99,6 +103,9 @@ fn document_observe(app: *App, slot: *Slot) {
 }
 fn document_lifecycle_changed(app: *App, index: usize) {
   filetype_dirty_slot(app, index)
+  if index < app.documents.slots.len {
+    app.documents.slots[index].git_outside = false
+  }
   app.documents.generation += 1
   lsp_document_dirty(app, index)
   disk_dirty_slot(app, index)
@@ -156,22 +163,18 @@ fn new_buffer(app: *App) bool {
   for index < app.documents.slots.len && app.documents.slots[index].document != nil {
     index += 1
   }
-  allocated := arena_owner.try_create(#sizeof(buffer.Document) + buffer.Capacity + 129)
+  allocated := arena_owner.try_create(#sizeof(buffer.Document) + 64)
   if allocated == nil {
     notice(app, "Could not allocate a new buffer. Existing buffers are unchanged.")
     return false
   }
   host.small_pages(allocated.data)
   document := buffer.try_allocate(allocated)
-  if document == nil || mem.arena_room(allocated) < buffer.Capacity + 1 {
-    if document != nil {
-      buffer.release(document)
-    }
+  if document == nil {
     arena_owner.release(allocated)
     notice(app, "Could not initialize a new buffer. Existing buffers are unchanged.")
     return false
   }
-  colors := mem.push_bytes(allocated, buffer.Capacity + 1)
   slot: *Slot = nil
   if index == app.documents.slots.len {
     slot = documents_append_slot(app)
@@ -191,13 +194,42 @@ fn new_buffer(app: *App) bool {
   if app.render_trace.enabled {
     slot.arena_born = render_clock()
   }
-  allocation_record(app, "document", #sizeof(buffer.Document) + buffer.Capacity + 129, slot.arena_born, false)
-  slot.file_config = FileConfig{}
-  slot.terminal = TerminalState{}
-  #init(&slot.diagnostics)
+  allocation_record(app, "document", #sizeof(buffer.Document) + 64, slot.arena_born, false)
+  // Reset only lightweight header fields so unused arrays (path, terminal
+  // directory, file config) stay untouched and unfaulted.
+  slot.file_config.ready = false
+  slot.file_config.generation = 0
+  slot.file_config.path_length = 0
+  slot.file_config.filetype_length = 0
+  slot.file_config.has_language = false
+  slot.file_config.project_length = 0
+  slot.terminal.owner = nil
+  slot.terminal.previous = nil
+  slot.terminal.next = nil
+  slot.terminal.handle = nil
+  slot.terminal.input = false
+  slot.terminal.review = false
+  slot.terminal.extend = false
+  slot.terminal.keep_output = false
+  slot.terminal.refresh_syntax = false
+  slot.terminal.directory_length = 0
+  slot.terminal.goto_pending = false
+  slot.terminal.escape_pending = false
+  slot.terminal.escape_time = 0
+  slot.terminal.escape_target = nil
+  slot.diagnostics.items = slot.diagnostics.items[..0]
+  slot.diagnostics.raw = slot.diagnostics.raw[..0]
+  slot.diagnostics.raw_arena = nil
+  slot.diagnostics.count = 0
+  slot.diagnostics.revision = 0
+  slot.diagnostics.line_count = 0
+  slot.diagnostics.edit_revision = 0
+  slot.diagnostics.edit_at = 0
   slot.disk_changed = false
+  slot.git_outside = false
   slot.document = document
-  slot.colors = colors
+  slot.colors_arena = nil
+  slot.colors = slot.colors[..0]
   _ = buffer.load(slot.document, "")
   document_observe(app, slot)
   app.documents.count += 1
@@ -227,12 +259,19 @@ fn documents_release(app: *App) {
 fn document_release(app: *App, slot: *Slot) {
   if slot.document == nil { return }
   buffer.clear_observer(slot.document)
+  diagnostics_release(&slot.diagnostics)
   git_release(slot)
+  fold_release(slot)
+  inlay_hints_release(slot)
   slot.owner = nil
   buffer.release(slot.document)
+  if slot.colors_arena != nil {
+    arena_owner.release(slot.colors_arena)
+    slot.colors_arena = nil
+  }
   arena_owner.release(slot.arena)
   slot.arena = nil
-  allocation_record(app, "document", #sizeof(buffer.Document) + buffer.Capacity + 129, slot.arena_born, true)
+  allocation_record(app, "document", #sizeof(buffer.Document) + 64, slot.arena_born, true)
   slot.document = nil
   slot.colors = slot.colors[..0]
   slot.arena_born = 0

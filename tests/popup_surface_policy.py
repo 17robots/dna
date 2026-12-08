@@ -18,7 +18,7 @@ source='''use motion "./motion"
 use platform "./platform"
 use settings "./settings"
 struct Config {popup_animation_ms:f32,popup_transitions:bool,placement:settings.Placement}
-struct Animation {now:f32,active,surfaces_ready,resized,geometry_active:bool,geometry_elapsed:f32,surface_geometry:[8]motion.Rectangle,surface_seen:[8]u64}
+struct Animation {now:f32,active,surfaces_ready,resized,geometry_active:bool,geometry_elapsed:f32,surface_geometry:[9]motion.Rectangle,surface_seen:[9]u64}
 struct View {animation:Animation,reduced_motion:bool}
 struct Pointer {dragging:bool}
 struct Ui {frame:u64}
@@ -30,8 +30,8 @@ const RenderMouse:u32=8
 const RenderIme:u32=32
 const RenderWindow:u32=16
 fn answering_input(app:*const App)bool{return (app.render_pending&(RenderKey|RenderText|RenderMouse|RenderIme|RenderWindow))!=0}
-placed_rects:[8]platform.Rect
-placed_frames:[8]u64
+placed_rects:[9]platform.Rect
+placed_frames:[9]u64
 fn place_of(app:*const App,surface:usize)settings.Placement{return app.config.placement}
 '''+function(s,'surface_motion_enabled')+function(s,'animated_surface')+'''
 fn equal(a,b:platform.Rect) bool {return a.x==b.x && a.y==b.y && a.width==b.width && a.height==b.height}

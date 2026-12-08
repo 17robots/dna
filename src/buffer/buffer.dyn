@@ -31,7 +31,9 @@ pub struct Snapshot {
   anchor: usize,
   root: *RopeNode,
   secondary: SelectionSet,
-  rows: RowAnchors,
+  // Explorer buffers track stable row offsets; normal documents leave this nil
+  // so undo history does not reserve or copy 8 KiB per snapshot.
+  rows: *RowAnchors,
 }
 
 // Allocate Document in an arena, not on the call stack. All retained bytes are
@@ -165,13 +167,47 @@ pub fn valid(text: []const u8) bool {
   }
   return true
 }
+fn rows_free(slot: **RowAnchors) {
+  if slot.* != nil {
+    rope_free(#cast(rawptr, slot.*))
+    slot.* = nil
+  }
+}
+fn rows_copy_to(dest: *RowAnchors, source: *const RowAnchors) {
+  if source == nil || source.count == 0 {
+    dest.count = 0
+    return
+  }
+  dest.count = source.count
+  for index in 0..source.count {
+    dest.offsets[index] = source.offsets[index]
+  }
+}
+fn rows_store(slot: **RowAnchors, source: *const RowAnchors) {
+  if source.count == 0 {
+    rows_free(slot)
+    return
+  }
+  if slot.* == nil {
+    allocated := #cast(*RowAnchors, rope_malloc(#sizeof(RowAnchors)))
+    if allocated == nil {
+      #panic("cannot allocate row anchors")
+    }
+    slot.* = allocated
+  }
+  rows_copy_to(slot.*, source)
+}
+fn same_rows_ptr(a: *const RowAnchors, b: *const RowAnchors) bool {
+  if b == nil { return a.count == 0 }
+  return same_rows(a, b)
+}
 fn snapshot(document: *Document, index: usize) {
   document.checkpoint_revision = document.revision
   document.checkpoint_prefix = document.length
   document.checkpoint_suffix = document.length
   entry := &document.history[index]
   entry.secondary = document.secondary
-  entry.rows = document.rows
+  rows_store(&entry.rows, &document.rows)
   entry.length = document.length
   entry.cursor = document.cursor
   entry.anchor = document.anchor
@@ -181,7 +217,7 @@ fn snapshot(document: *Document, index: usize) {
 }
 fn set_saved(document: *Document) {
   document.saved_epoch += 1
-  document.saved_rows = document.rows
+  rows_copy_to(&document.saved_rows, &document.rows)
   document.saved_length = document.length
   retained := rope_retain(document.root)
   rope_release(document.saved_root)
@@ -236,6 +272,7 @@ fn load_root(document: *Document, root: *RopeNode) bool {
   for index in 0..document.history_count {
     rope_release(document.history[index].root)
     document.history[index].root = nil
+    rows_free(&document.history[index].rows)
   }
   document.history_at = 0
   document.history_count = 1
@@ -399,7 +436,7 @@ const Blocks: [4]usize = [65536, 1024, 16, 1]
 pub fn checkpoint(document: *Document) {
   if document.batching { return }
   entry := &document.history[document.history_at]
-  if !checkpoint_changed(document) && same_rows(&document.rows, &entry.rows) {
+  if !checkpoint_changed(document) && same_rows_ptr(&document.rows, entry.rows) {
     entry.cursor = document.cursor
     entry.anchor = document.anchor
     entry.secondary = document.secondary
@@ -440,14 +477,17 @@ pub fn checkpoint(document: *Document) {
   for discarded in document.history_at + 1..document.history_count {
     rope_release(document.history[discarded].root)
     document.history[discarded].root = nil
+    rows_free(&document.history[discarded].rows)
   }
   document.history_count = document.history_at + 1
   if document.history_count == HistoryCapacity {
     rope_release(document.history[0].root)
+    rows_free(&document.history[0].rows)
     for shifted in 1..document.history_count {
       document.history[shifted - 1] = document.history[shifted]
     }
     document.history[HistoryCapacity - 1].root = nil
+    document.history[HistoryCapacity - 1].rows = nil
     document.history_count -= 1
   }
   document.history_at = document.history_count
@@ -463,10 +503,12 @@ pub fn checkpoint(document: *Document) {
   // alive. Drop the oldest steps once their changes exceed the budget.
   for document.history_count > 2 && history_bytes(document) > HistoryBudget {
     rope_release(document.history[0].root)
+    rows_free(&document.history[0].rows)
     for shifted in 1..document.history_count {
       document.history[shifted - 1] = document.history[shifted]
     }
     document.history[document.history_count - 1].root = nil
+    document.history[document.history_count - 1].rows = nil
     document.history_count -= 1
     document.history_at -= 1
   }
@@ -501,7 +543,7 @@ fn restore(document: *Document, delta: *const Snapshot, forward: bool) {
   entry := &document.history[document.history_at]
   set_root(document, rope_retain(entry.root))
   document.secondary = entry.secondary
-  document.rows = entry.rows
+  rows_copy_to(&document.rows, entry.rows)
   document.cursor = entry.cursor
   document.anchor = entry.anchor
   document.revision += 1
@@ -525,7 +567,7 @@ pub fn undo(document: *Document) {
 }
 pub fn redo(document: *Document) {
   entry := &document.history[document.history_at]
-  if checkpoint_changed(document) || !same_rows(&document.rows, &entry.rows) { return }
+  if checkpoint_changed(document) || !same_rows_ptr(&document.rows, entry.rows) { return }
   if document.history_at + 1 < document.history_count {
     document.history_at += 1
     restore(document, &document.history[document.history_at], true)

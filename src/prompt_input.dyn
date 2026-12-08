@@ -1,14 +1,19 @@
+struct PromptHistoryEntry { text: [4096]u8 }
+
 struct PromptState {
   text: [4096]u8,
   length: usize,
+  // Distance of the editing caret from `length`, in bytes (0 = end of text).
+  cursor_from_end: usize,
   message: [8192]u8,
   message_length: usize,
   selected: usize,
   matches: [512]usize,
   match_count: usize,
   panel: Panel,
-  // Session-local recent commands; bounded independently of document storage.
-  history: [32][4096]u8,
+  // Session-local recent commands; lazily allocated on first saved command.
+  history_arena: *mem.Arena,
+  history: []PromptHistoryEntry,
   history_lengths: [32]usize,
   history_count, history_next, history_depth: usize,
   history_draft: [4096]u8,
@@ -20,16 +25,37 @@ struct PromptState {
   picked_runs: u64,
 }
 
+fn prompt_history_ensure(prompt: *PromptState) bool {
+  if prompt.history.len != 0 { return true }
+  allocated := arena_owner.create(32 * #sizeof(PromptHistoryEntry) + 64)
+  host.small_pages(allocated.data)
+  raw := mem.push_bytes(allocated, 32 * #sizeof(PromptHistoryEntry))
+  prompt.history_arena = allocated
+  prompt.history = #slice(#cast(*PromptHistoryEntry, &raw[0]), 32)
+  return true
+}
+
+fn prompt_release(app: *App) {
+  if app.prompt_state.history_arena != nil {
+    arena_owner.release(app.prompt_state.history_arena)
+    app.prompt_state.history_arena = nil
+    empty: []PromptHistoryEntry
+    app.prompt_state.history = empty
+    app.prompt_state.history_count = 0
+  }
+}
+
 fn command_history_remember(app: *App) {
   prompt := &app.prompt_state
   if prompt.length == 0 { return }
+  if !prompt_history_ensure(prompt) { return }
   text := prompt.text[..prompt.length]
   if prompt.history_count > 0 {
     previous := (prompt.history_next + 31) % 32
-    if buffer.equal(text, prompt.history[previous][..prompt.history_lengths[previous]]) { return }
+    if buffer.equal(text, prompt.history[previous].text[..prompt.history_lengths[previous]]) { return }
   }
   at := prompt.history_next
-  prompt.history_lengths[at] = copy_text(prompt.history[at][..], text)
+  prompt.history_lengths[at] = copy_text(prompt.history[at].text[..], text)
   prompt.history_next = (at + 1) % 32
   if prompt.history_count < 32 {
     prompt.history_count += 1
@@ -38,11 +64,11 @@ fn command_history_remember(app: *App) {
 }
 fn command_history_move(app: *App, older: bool) bool {
   prompt := &app.prompt_state
-  if prompt.history_count == 0 { return false }
+  if prompt.history_count == 0 || prompt.history.len == 0 { return false }
   // Editing a recalled command creates a new draft rather than overwriting it.
   if prompt.history_depth > 0 {
     at := (prompt.history_next + 32 - prompt.history_depth) % 32
-    if !buffer.equal(prompt.text[..prompt.length], prompt.history[at][..prompt.history_lengths[at]]) {
+    if !buffer.equal(prompt.text[..prompt.length], prompt.history[at].text[..prompt.history_lengths[at]]) {
       prompt.history_depth = 0
     }
   }
@@ -62,17 +88,161 @@ fn command_history_move(app: *App, older: bool) bool {
     prompt.length = copy_text(prompt.text[..], prompt.history_draft[..prompt.history_draft_length])
   } else {
     at := (prompt.history_next + 32 - prompt.history_depth) % 32
-    prompt.length = copy_text(prompt.text[..], prompt.history[at][..prompt.history_lengths[at]])
+    prompt.length = copy_text(prompt.text[..], prompt.history[at].text[..prompt.history_lengths[at]])
   }
+  prompt.cursor_from_end = 0
   prompt.selected = 0
   return true
+}
+fn prompt_cursor(prompt: *const PromptState) usize {
+  if prompt.cursor_from_end >= prompt.length { return 0 }
+  return prompt.length - prompt.cursor_from_end
+}
+fn prompt_word_byte(byte: u8) bool {
+  return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte >= 128
+}
+fn prompt_prev_char(prompt: *const PromptState, at: usize) usize {
+  if at == 0 { return 0 }
+  pos := at - 1
+  for pos > 0 && (prompt.text[pos] & 192) == 128 {
+    pos -= 1
+  }
+  return pos
+}
+fn prompt_next_char(prompt: *const PromptState, at: usize) usize {
+  if at >= prompt.length { return prompt.length }
+  pos := at + 1
+  for pos < prompt.length && (prompt.text[pos] & 192) == 128 {
+    pos += 1
+  }
+  return pos
+}
+fn prompt_insert(prompt: *PromptState, text: []const u8) bool {
+  if prompt.length + text.len >= 4096 { return false }
+  at := prompt_cursor(prompt)
+  tail := prompt.length - at
+  if tail > 0 {
+    index := tail
+    for index > 0 {
+      index -= 1
+      prompt.text[at + text.len + index] = prompt.text[at + index]
+    }
+  }
+  for index in 0..text.len {
+    prompt.text[at + index] = text[index]
+  }
+  prompt.length += text.len
+  prompt.text[prompt.length] = 0
+  return true
+}
+fn prompt_erase_range(prompt: *PromptState, low: usize, high: usize) bool {
+  if high <= low || high > prompt.length { return false }
+  removed := high - low
+  for index in high..prompt.length {
+    prompt.text[index - removed] = prompt.text[index]
+  }
+  prompt.length -= removed
+  prompt.text[prompt.length] = 0
+  return true
+}
+fn prompt_backspace(prompt: *PromptState) bool {
+  at := prompt_cursor(prompt)
+  if at == 0 { return false }
+  low := prompt_prev_char(prompt, at)
+  return prompt_erase_range(prompt, low, at)
+}
+fn prompt_delete(prompt: *PromptState) bool {
+  at := prompt_cursor(prompt)
+  if at >= prompt.length { return false }
+  high := prompt_next_char(prompt, at)
+  removed := high - at
+  if !prompt_erase_range(prompt, at, high) { return false }
+  if prompt.cursor_from_end >= removed {
+    prompt.cursor_from_end -= removed
+  } else {
+    prompt.cursor_from_end = 0
+  }
+  return true
+}
+fn prompt_delete_word(prompt: *PromptState) bool {
+  at := prompt_cursor(prompt)
+  if at == 0 { return false }
+  low := at
+  for low > 0 && !prompt_word_byte(prompt.text[low - 1]) {
+    low = prompt_prev_char(prompt, low)
+  }
+  for low > 0 && prompt_word_byte(prompt.text[low - 1]) {
+    low = prompt_prev_char(prompt, low)
+  }
+  return prompt_erase_range(prompt, low, at)
+}
+fn prompt_move_left(prompt: *PromptState) {
+  at := prompt_cursor(prompt)
+  if at == 0 { return }
+  next := prompt_prev_char(prompt, at)
+  prompt.cursor_from_end = prompt.length - next
+}
+fn prompt_move_right(prompt: *PromptState) {
+  at := prompt_cursor(prompt)
+  if at >= prompt.length { return }
+  next := prompt_next_char(prompt, at)
+  prompt.cursor_from_end = prompt.length - next
+}
+fn prompt_move_word_left(prompt: *PromptState) {
+  at := prompt_cursor(prompt)
+  for at > 0 && !prompt_word_byte(prompt.text[at - 1]) {
+    at = prompt_prev_char(prompt, at)
+  }
+  for at > 0 && prompt_word_byte(prompt.text[at - 1]) {
+    at = prompt_prev_char(prompt, at)
+  }
+  prompt.cursor_from_end = prompt.length - at
+}
+fn prompt_move_word_right(prompt: *PromptState) {
+  at := prompt_cursor(prompt)
+  for at < prompt.length && !prompt_word_byte(prompt.text[at]) {
+    at = prompt_next_char(prompt, at)
+  }
+  for at < prompt.length && prompt_word_byte(prompt.text[at]) {
+    at = prompt_next_char(prompt, at)
+  }
+  prompt.cursor_from_end = prompt.length - at
+}
+fn prompt_move_home(prompt: *PromptState) {
+  prompt.cursor_from_end = prompt.length
+}
+fn prompt_move_end(prompt: *PromptState) {
+  prompt.cursor_from_end = 0
+}
+fn prompt_render_text(prompt: *const PromptState, output: []u8, used: *usize) {
+  at := prompt_cursor(prompt)
+  add_text(output, used, prompt.text[..at])
+  if at < prompt.length {
+    add_text(output, used, "|")
+    add_text(output, used, prompt.text[at..prompt.length])
+  } else {
+    add_text(output, used, "_")
+  }
+}
+fn prompt_changed_refresh(app: *App) {
+  app.prompt_state.selected = 0
+  if app.prompt_state.panel == .Open {
+    completion_refresh(app)
+  }
+  if search_prompt(app.prompt_state.panel) {
+    search_preview_request(app)
+  }
+  if app.prompt_state.panel == .ProjectSearch {
+    project_search_refresh(app)
+  }
 }
 // True while the prompt still shows a recalled history entry unchanged.
 fn command_history_browsing(app: *App) bool {
   prompt := &app.prompt_state
   if prompt.history_depth == 0 { return false }
   at := (prompt.history_next + 32 - prompt.history_depth) % 32
-  return buffer.equal(prompt.text[..prompt.length], prompt.history[at][..prompt.history_lengths[at]])
+  if prompt.history.len == 0 { return false }
+  return buffer.equal(prompt.text[..prompt.length], prompt.history[at].text[..prompt.history_lengths[at]])
 }
 fn command_palette_move(app: *App, older: bool) {
   matches(app)
@@ -112,19 +282,55 @@ fn prompt_key(app: *App, typography: *Typography, key: u32, modifiers: u16) {
     key_input(app, typography, KeyUp, 0)
     return
   }
+  if prompting(app) {
+    alt := (modifiers & ModAlt) != 0
+    if (key == KeyLeft && !control && !alt) || (control && key == KeyB) {
+      prompt_move_left(&app.prompt_state)
+      return
+    }
+    if (key == KeyRight && !control && !alt) || (control && key == KeyF) {
+      prompt_move_right(&app.prompt_state)
+      return
+    }
+    if (key == KeyLeft && (control || alt)) || (alt && key == KeyB) {
+      prompt_move_word_left(&app.prompt_state)
+      return
+    }
+    if (key == KeyRight && (control || alt)) || (alt && key == KeyF) {
+      prompt_move_word_right(&app.prompt_state)
+      return
+    }
+    if key == KeyHome || (control && key == KeyA) {
+      prompt_move_home(&app.prompt_state)
+      return
+    }
+    if key == KeyEnd || (control && key == KeyE) {
+      prompt_move_end(&app.prompt_state)
+      return
+    }
+    if key == KeyDelete {
+      if prompt_delete(&app.prompt_state) {
+        prompt_changed_refresh(app)
+      }
+      return
+    }
+    if control && key == KeyW {
+      if prompt_delete_word(&app.prompt_state) {
+        prompt_changed_refresh(app)
+      }
+      return
+    }
+  }
   if control && key == KeyU && prompting(app) {
-    app.prompt_state.length = 0
-    app.prompt_state.text[0] = 0
-    app.prompt_state.selected = 0
-    if app.prompt_state.panel == .Open {
-      completion_refresh(app)
+    at := prompt_cursor(&app.prompt_state)
+    if at > 0 {
+      _ = prompt_erase_range(&app.prompt_state, 0, at)
+    } else {
+      app.prompt_state.length = 0
+      app.prompt_state.cursor_from_end = 0
+      app.prompt_state.text[0] = 0
     }
-    if search_prompt(app.prompt_state.panel) {
-      search_preview_request(app)
-    }
-    if app.prompt_state.panel == .ProjectSearch {
-      project_search_refresh(app)
-    }
+    prompt_changed_refresh(app)
     return
   }
   if prompting(app) && control && key == KeyV {
@@ -246,22 +452,8 @@ fn prompt_key(app: *App, typography: *Typography, key: u32, modifiers: u16) {
       palette_mark_picked(app)
     }
   }
-  if prompting(app) && key == KeyBackspace && app.prompt_state.length > 0 {
-    app.prompt_state.length -= 1
-    for app.prompt_state.length > 0 && (app.prompt_state.text[app.prompt_state.length] & 192) == 128 {
-      app.prompt_state.length -= 1
-    }
-    app.prompt_state.text[app.prompt_state.length] = 0
-    app.prompt_state.selected = 0
-    if app.prompt_state.panel == .Open {
-      completion_refresh(app)
-    }
-    if search_prompt(app.prompt_state.panel) {
-      search_preview_request(app)
-    }
-    if app.prompt_state.panel == .ProjectSearch {
-      project_search_refresh(app)
-    }
+  if prompting(app) && key == KeyBackspace && prompt_backspace(&app.prompt_state) {
+    prompt_changed_refresh(app)
   }
   return
 }

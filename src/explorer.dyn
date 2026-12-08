@@ -1,7 +1,8 @@
 struct DirectoryState {
   path: [4096]u8,
   length: usize,
-  entries: [buffer.RowAnchorLimit]Entry,
+  entries_arena: *mem.Arena,
+  entries: []Entry,
   count: usize,
   selected: usize,
 }
@@ -15,9 +16,6 @@ struct Explorer {
   context: ExplorerContext,
   document: *buffer.Document,
   vim: VimState,
-  saved_vim: ExplorerVimBorrow,
-  vim_borrowed: bool,
-  dispatch_pending: u8,
   insert: bool,
   extend: bool,
   commands: bool,
@@ -25,7 +23,8 @@ struct Explorer {
   quit_after_discard: bool,
   scroll_x: f32,
   scroll_y: f32,
-  edits: [buffer.RowAnchorLimit]FileEdit,
+  edits_arena: *mem.Arena,
+  edits: []FileEdit,
   root_inode: u64,
   plan_revision: u64,
   root_device: u64,
@@ -36,6 +35,26 @@ struct Explorer {
   retiring_length: usize,
   columns_geometry: motion.Rectangle,
   columns_frame: u64,
+}
+
+fn directory_entries_ensure(app: *App) bool {
+  if app.directory_state.entries.len != 0 { return true }
+  allocated := arena_owner.create(buffer.RowAnchorLimit * #sizeof(Entry) + 64)
+  host.small_pages(allocated.data)
+  raw := mem.push_bytes(allocated, buffer.RowAnchorLimit * #sizeof(Entry))
+  app.directory_state.entries_arena = allocated
+  app.directory_state.entries = #slice(#cast(*Entry, &raw[0]), buffer.RowAnchorLimit)
+  return true
+}
+
+fn explorer_edits_ensure(app: *App) bool {
+  if app.explorer.edits.len != 0 { return true }
+  allocated := arena_owner.create(buffer.RowAnchorLimit * #sizeof(FileEdit) + 64)
+  host.small_pages(allocated.data)
+  raw := mem.push_bytes(allocated, buffer.RowAnchorLimit * #sizeof(FileEdit))
+  app.explorer.edits_arena = allocated
+  app.explorer.edits = #slice(#cast(*FileEdit, &raw[0]), buffer.RowAnchorLimit)
+  return true
 }
 
 fn explorer_dirty(app: *const App) bool {
@@ -149,6 +168,7 @@ fn explorer_selected(app: *App) {
 }
 fn explorer_add_edit(app: *App, kind: FileAction, original: usize, name: []const u8) bool {
   if app.explorer.edit_count == buffer.RowAnchorLimit { return false }
+  if !explorer_edits_ensure(app) { return false }
   edit := &app.explorer.edits[app.explorer.edit_count]
   edit.kind = kind
   edit.original = original
@@ -156,398 +176,21 @@ fn explorer_add_edit(app: *App, kind: FileAction, original: usize, name: []const
   app.explorer.edit_count += 1
   return true
 }
-fn explorer_plan(app: *App) []const u8 {
-  state := &app.explorer
-  doc := state.document
-  state.edit_count = 0
-  if doc == nil { return "Open the explorer first." }
-  if state.stale {
-    return "Explorer listing is stale. Discard the draft and refresh before applying more changes."
-  }
-  // Slices borrow the stable draft only during this function; plans own names.
-  names: [buffer.RowAnchorLimit][]const u8
-  seen: [buffer.RowAnchorLimit]bool
-  count: usize = 0
-  at: usize = 0
-  for at < doc.length {
-    end := buffer.line_end(doc, at)
-    id := buffer.row_id(doc, at)
-    name := buffer.range(doc, at, end)
-    at = end + 1
-    if id == buffer.AmbiguousRowId { return "Two existing rows were joined. Undo the join before applying changes." }
-    if name.len == 0 { continue }
-    if count == buffer.RowAnchorLimit { return "Explorer supports at most 1024 rows." }
-    is_directory: bool = false
-    if id > 0 {
-      if id > app.directory_state.count || seen[id - 1] {
-        return "Ambiguous row identity. Undo the edit before applying changes."
-      }
-      seen[id - 1] = true
-      original := &app.directory_state.entries[id - 1]
-      is_directory = original.directory
-      if is_directory {
-        if name[name.len - 1] != '/' {
-          return "Keep directory rows unchanged, including their trailing slash."
-        }
-        name = name[..name.len - 1]
-        if !buffer.equal(name, original.name[..original.length]) {
-          return "Directory renames are not supported yet; keep that row unchanged."
-        }
-      }
-      if !valid_leaf(name) {
-        return "Each row must contain one filename without slashes or control characters."
-      }
-      if !is_directory && !buffer.equal(name, original.name[..original.length]) {
-        if !explorer_add_edit(app, .Rename, id, name) { return "Too many filesystem operations." }
-      }
-    } else {
-      creation := FileAction.Create
-      if name[name.len - 1] == '/' {
-        creation = .CreateDirectory
-        name = name[..name.len - 1]
-      }
-      if !valid_leaf(name) {
-        return "New rows need one filename, or folder name ending in /; nested paths and control characters are not allowed."
-      }
-      if !explorer_add_edit(app, creation, 0, name) { return "Too many filesystem operations." }
-    }
-    for duplicate in 0..count {
-      if buffer.equal(names[duplicate], name) {
-        return "Two rows name the same destination. Nothing has been applied."
-      }
-    }
-    names[count] = name
-    count += 1
-  }
-  for missing in 0..app.directory_state.count {
-    if !seen[missing] {
-      original_entry := &app.directory_state.entries[missing]
-      if buffer.equal(original_entry.name[..original_entry.length], ".dna-trash") {
-        return "The trash directory cannot be moved into itself; restore its row."
-      }
-      trash_name: [512]u8
-      trash_length := trash_leaf(app, original_entry.name[..original_entry.length], trash_name[..])
-      if trash_length == 0 { return "Cannot choose a free name inside .dna-trash." }
-      if !explorer_add_edit(app, .Trash, missing + 1, trash_name[..trash_length]) {
-        return "Too many filesystem operations."
-      }
-    }
-  }
-  state.plan_revision = doc.revision
-  return ""
-}
-fn edit_paths(app: *App, edit: *const FileEdit, source: []u8, destination: []u8) bool {
-  if edit.original > 0 {
-    entry := &app.directory_state.entries[edit.original - 1]
-    if joined(app, entry.name[..entry.length], source).len == 0 { return false }
-  }
-  if edit.kind == .Trash {
-    leaf: [1024]u8
-    used: usize = 0
-    add_text(leaf[..], &used, ".dna-trash/")
-    add_text(leaf[..], &used, edit.name[..edit.length])
-    return joined(app, leaf[..used], destination).len > 0
-  }
-  return joined(app, edit.name[..edit.length], destination).len > 0
-}
-fn explorer_affected(path: []const u8, source: []const u8, directory: bool) bool {
-  if buffer.equal(path, source) { return true }
-  return directory && path.len > source.len && path[source.len] == '/' && buffer.equal(path[..source.len], source)
-}
-fn explorer_validate(app: *App) []const u8 {
-  state := &app.explorer
-  if state.document == nil || state.document.revision != state.plan_revision {
-    return "Draft changed after preview. Run :write again."
-  }
-  root := files.metadata(app.directory_state.path[..app.directory_state.length]) catch {
-    return "Directory changed externally; refresh before applying."
-  }
-  if root.inode != state.root_inode || root.device != state.root_device {
-    return "Directory changed externally; refresh before applying."
-  }
-  trash_storage: [4096]u8
-  trash_path := joined(app, ".dna-trash", trash_storage[..])
-  trash := files.metadata(trash_path) catch fs.Metadata{}
-  for index in 0..state.edit_count {
-    edit := &state.edits[index]
-    source: [4096]u8
-    destination: [4096]u8
-    if !edit_paths(app, edit, source[..], destination[..]) {
-      return "A filesystem path is too long."
-    }
-    source_length := c.string_length(&source[0], 4096)
-    destination_length := c.string_length(&destination[0], 4096)
-    if edit.original > 0 {
-      original := &app.directory_state.entries[edit.original - 1]
-      info := files.metadata(source[..source_length]) catch {
-        return "A source entry changed externally. Nothing further will be applied."
-      }
-      if info.inode != original.inode || info.device != original.device || info.mode != original.mode {
-        return "A source entry changed externally. Nothing further will be applied."
-      }
-      for slot in app.documents.slots {
-        if slot.document != nil && explorer_affected(files.name(&slot.file), source[..source_length], original.directory) {
-          if buffer.dirty_cached(slot.document) {
-            return "An affected file has unsaved edits in an open buffer. Save it first."
-          }
-          if destination_length + slot.file.length - source_length >= 4000 {
-            return "An affected open file path would be too long."
-          }
-        }
-      }
-    }
-    if edit.kind == .Trash && trash.mode != 0 && (trash.mode & 61440) != 16384 {
-      return ".dna-trash must be a real directory, not a symlink or file."
-    }
-    dest_info := files.metadata(destination[..destination_length]) catch fs.Metadata{}
-    if dest_info.mode != 0 {
-      return "A destination already exists. Renames cannot overwrite files or swap names in one batch."
-    }
-  }
-  return ""
-}
-fn explorer_preview(app: *App) {
-  app.explorer.commands = false
-  if app.explorer.document == nil {
-    status_error(app, "Open the explorer first.")
-    return
-  }
-  app.directory_state.length = copy_text(app.directory_state.path[..], app.explorer.path[..app.explorer.path_length])
-  buffer.checkpoint(app.explorer.document)
-  error := explorer_plan(app)
-  if error.len == 0 {
-    error = explorer_validate(app)
-  }
-  if error.len > 0 {
-    notice(app, error)
-    return
-  }
-  if app.explorer.edit_count == 0 {
-    app.prompt_state.panel = .Directory
-    return
-  }
-  app.explorer.preview_row = 0
-  app.prompt_state.panel = .DirectoryApply
-}
-fn explorer_plan_text(app: *App, output: []u8) usize {
-  used: usize = 0
-  add_text(output, &used, "Apply ")
-  add_number(output, &used, app.explorer.edit_count)
-  add_text(output, &used, " filesystem changes?\n")
-  add_text(output, &used, app.explorer.path[..app.explorer.path_length])
-  add_text(output, &used, "\n\n")
-  at := app.explorer.preview_row
-  for at < app.explorer.edit_count && at < app.explorer.preview_row + 7 {
-    edit := &app.explorer.edits[at]
-    case edit.kind {
-      .Create => {
-        add_text(output, &used, "+ create  ")
-      }
-      .CreateDirectory => {
-        add_text(output, &used, "+ folder  ")
-      }
-      .Trash => {
-        add_text(output, &used, "- trash   ")
-        trashed := &app.directory_state.entries[edit.original - 1]
-        if !buffer.equal(trashed.name[..trashed.length], edit.name[..edit.length]) {
-          add_text(output, &used, trashed.name[..trashed.length])
-          add_text(output, &used, " as ")
-        }
-      }
-      _ => {
-        entry := &app.directory_state.entries[edit.original - 1]
-        add_text(output, &used, "~ rename  ")
-        add_text(output, &used, entry.name[..entry.length])
-        add_text(output, &used, " -> ")
-      }
-    }
-    add_text(output, &used, edit.name[..edit.length])
-    if edit.kind == .CreateDirectory || (edit.original > 0 && app.directory_state.entries[edit.original - 1].directory) {
-      add_text(output, &used, "/")
-    }
-    add_text(output, &used, "\n")
-    at += 1
-  }
-  add_text(output, &used, "\nArrows scroll / Enter applies / Escape keeps draft\nDeleted rows move to .dna-trash. Filesystem changes are not text undo.")
-  return used
-}
-fn explorer_apply(app: *App) {
-  error := explorer_validate(app)
-  if error.len > 0 {
-    notice(app, error)
-    return
-  }
-  completed: usize = 0
-  failed: bool = false
-  for completed < app.explorer.edit_count {
-    edit := &app.explorer.edits[completed]
-    source: [4096]u8
-    destination: [4096]u8
-    if !edit_paths(app, edit, source[..], destination[..]) {
-      failed = true
-      break
-    }
-    source_length := c.string_length(&source[0], 4096)
-    destination_length := c.string_length(&destination[0], 4096)
-    if edit.kind == .CreateDirectory {
-      fs.make_directory_exclusive(destination[..destination_length], 493) catch {
-        failed = true
-        break
-      }
-    } else if edit.kind == .Create {
-      created := fs.create_exclusive(destination[..destination_length]) catch {
-        failed = true
-        break
-      }
-      fs.close(&created)
-    } else {
-      original := &app.directory_state.entries[edit.original - 1]
-      current := files.metadata(source[..source_length]) catch {
-        failed = true
-        break
-      }
-      if current.inode != original.inode || current.device != original.device {
-        failed = true
-        break
-      }
-      if edit.kind == .Trash {
-        trash_storage: [4096]u8
-        trash_path := joined(app, ".dna-trash", trash_storage[..])
-        info := files.metadata(trash_path) catch fs.Metadata{}
-        if info.mode == 0 {
-          dna_fs.make_private_directory(trash_path) catch {
-            failed = true
-            break
-          }
-        } else if (info.mode & 61440) != 16384 {
-          failed = true
-          break
-        }
-      }
-      fs.rename_exclusive(source[..source_length], destination[..destination_length]) catch {
-        failed = true
-        break
-      }
-      for slot, slot_index in app.documents.slots {
-        if slot.document != nil && explorer_affected(files.name(&slot.file), source[..source_length], original.directory) {
-          moved: [4096]u8
-          moved_length: usize = 0
-          add_text(moved[..], &moved_length, destination[..destination_length])
-          add_text(moved[..], &moved_length, files.name(&slot.file)[source_length..])
-          files.discard_recovery(&slot.file)
-          _ = files.set_name(&slot.file, moved[..moved_length])
-          document_lifecycle_changed(app, slot_index)
-        }
-      }
-    }
-    completed += 1
-  }
-  tree_invalidate(app)
-  if failed {
-    app.explorer.stale = true
-    message: [512]u8
-    used: usize = 0
-    add_number(message[..], &used, completed)
-    add_text(message[..], &used, " of ")
-    add_number(message[..], &used, app.explorer.edit_count)
-    add_text(message[..], &used, " changes completed before a filesystem error. No rollback was attempted. The draft is kept for reference; discard and refresh before retrying.")
-    notice(app, message[..used])
-    return
-  }
-  buffer.mark_saved(app.explorer.document)
-  app.prompt_state.panel = .Directory
-  directory_refresh(app)
-}
-// Borrow the draft's document, modal key state and scroll only while dispatching
-// its input (including its search prompt). Nested dot/macro playback shares the
-// live borrow; the owning file and its Vim state are restored exactly once.
-struct ExplorerVimBorrow {
-  document: *buffer.Document,
-  insert, extend: bool,
-  scroll_x, scroll_y, draft_scroll_x, draft_scroll_y: f32,
-  vim: VimState,
-}
-fn explorer_vim_begin(app: *App) bool {
-  owned := app.prompt_state.panel == .Directory || (search_prompt(app.prompt_state.panel) && app.search_state.explorer)
-  if !app.config.vim_keys || !owned || app.explorer.document == nil || app.explorer.vim_borrowed {
-    return false
-  }
-  saved := &app.explorer.saved_vim
-  saved.document = app.documents.current
-  saved.insert = app.view.insert
-  saved.extend = app.view.extend
-  saved.scroll_x = app.view.scroll_x
-  saved.scroll_y = app.view.scroll_y
-  saved.draft_scroll_x = app.explorer.scroll_x
-  saved.draft_scroll_y = app.explorer.scroll_y
-  saved.vim = app.vim
-  app.explorer.vim_borrowed = true
-  app.documents.current = app.explorer.document
-  app.view.insert = app.explorer.insert
-  app.view.extend = app.explorer.extend
-  app.view.scroll_x = app.explorer.scroll_x
-  app.view.scroll_y = app.explorer.scroll_y
-  app.vim = app.explorer.vim
-  return true
-}
-fn explorer_vim_end(app: *App, borrowed: *bool) {
-  if !borrowed.* { return }
-  borrowed.* = false
-  saved := &app.explorer.saved_vim
-  app.explorer.vim = app.vim
-  app.explorer.insert = app.view.insert
-  app.explorer.extend = app.view.extend
-  if app.view.scroll_x != saved.draft_scroll_x {
-    app.explorer.scroll_x = app.view.scroll_x
-  }
-  if app.view.scroll_y != saved.draft_scroll_y {
-    app.explorer.scroll_y = app.view.scroll_y
-  }
-  app.documents.current = saved.document
-  app.view.insert = saved.insert
-  app.view.extend = saved.extend
-  app.view.scroll_x = saved.scroll_x
-  app.view.scroll_y = saved.scroll_y
-  app.vim = saved.vim
-  app.explorer.vim_borrowed = false
-}
-// File activation and listing replacement must see the real owning slot and
-// view, never the temporarily borrowed draft. Inner replay frames only queue;
-// the outermost input frame restores ownership before running the action.
-fn explorer_vim_finish(app: *App, typography: *Typography, borrowed: *bool) {
-  explorer_vim_end(app, borrowed)
-  if app.explorer.vim_borrowed { return }
-  pending := app.explorer.dispatch_pending
-  app.explorer.dispatch_pending = 0
-  case pending {
-    1 => {
-      submit(app, typography)
-    }
-    2 => {
-      command_execute(app, typography)
-    }
-    3 => {
-      explorer_parent(app)
-    }
-    _ => {}
-  }
-}
+
 fn explorer_vim_key(app: *App, typography: *Typography, key: u32, modifiers: u16) {
-  saved := explorer_vim_begin(app)
-  defer explorer_vim_finish(app, typography, &saved)
   control := (modifiers & ModCtrl) != 0
   shift := (modifiers & ModShift) != 0
   idle := vim_idle(app)
   if key == KeyEscape {
-    if app.view.insert || !idle {
-      if app.view.insert {
+    if app.explorer.insert || !idle {
+      if app.explorer.insert {
         vim_insert_finish(app)
-        buffer.leave_insert(app.documents.current)
+        buffer.leave_insert(app.explorer.document)
       }
-      app.view.insert = false
-      app.view.extend = false
+      app.explorer.insert = false
+      app.explorer.extend = false
       vim_escape(app)
-      buffer.checkpoint(app.documents.current)
+      buffer.checkpoint(app.explorer.document)
     } else {
       app.prompt_state.panel = .None
     }
@@ -561,7 +204,7 @@ fn explorer_vim_key(app: *App, typography: *Typography, key: u32, modifiers: u16
     app.prompt_state.panel = .None
     return
   }
-  if !app.view.insert && !control && (key == KeyColon || (key == KeySemicolon && shift)) {
+  if !app.explorer.insert && !control && (key == KeyColon || (key == KeySemicolon && shift)) {
     vim_escape(app)
     panel(app, .Commands)
     app.explorer.commands = true
@@ -573,14 +216,14 @@ fn explorer_vim_key(app: *App, typography: *Typography, key: u32, modifiers: u16
     return
   }
   if idle && !control && (key == KeyBackspace || key == KeyMinus) {
-    app.explorer.dispatch_pending = 3
+    explorer_parent(app)
     return
   }
   if idle && key == KeyReturn {
-    app.explorer.dispatch_pending = 1
+    submit(app, typography)
     return
   }
-  if !app.view.insert && !control && (key == KeySlash || key == KeyQuestion) {
+  if !app.explorer.insert && !control && (key == KeySlash || key == KeyQuestion) {
     vim_escape(app)
     app.input_state.search_backwards = shift || key == KeyQuestion
     search_open(app, .Search, true)
@@ -692,13 +335,6 @@ fn explorer_key(app: *App, typography: *Typography, key: u32, modifiers: u16) {
     submit(app, typography)
     return
   }
-  // Borrow the same editing engine without changing the active file/view.
-  saved_doc := app.documents.current
-  saved_insert := app.view.insert
-  saved_extend := app.view.extend
-  app.documents.current = doc
-  app.view.insert = app.explorer.insert
-  app.view.extend = app.explorer.extend
   if control {
     if key == KeyZ {
       if shift {
@@ -719,11 +355,6 @@ fn explorer_key(app: *App, typography: *Typography, key: u32, modifiers: u16) {
   } else {
     edit_key(app, key, modifiers)
   }
-  app.explorer.insert = app.view.insert
-  app.explorer.extend = app.view.extend
-  app.documents.current = saved_doc
-  app.view.insert = saved_insert
-  app.view.extend = saved_extend
   explorer_selected(app)
 }
 // Side column of directory entries (parent or contents). Rows are clickable;
@@ -1116,6 +747,30 @@ fn explorer_release(app: *App) {
     arena_owner.release(app.explorer.arena)
     app.explorer.arena = nil
     app.explorer.document = nil
+  }
+  if app.explorer.edits_arena != nil {
+    arena_owner.release(app.explorer.edits_arena)
+    app.explorer.edits_arena = nil
+    empty_edits: []FileEdit
+    app.explorer.edits = empty_edits
+    app.explorer.edit_count = 0
+  }
+  if app.directory_state.entries_arena != nil {
+    arena_owner.release(app.directory_state.entries_arena)
+    app.directory_state.entries_arena = nil
+    empty_entries: []Entry
+    app.directory_state.entries = empty_entries
+    app.directory_state.count = 0
+  }
+  if app.explorer.context.storage != nil {
+    arena_owner.release(app.explorer.context.storage)
+    app.explorer.context.storage = nil
+    empty_children: []Entry
+    empty_trail: []ExplorerColumn
+    app.explorer.context.children = empty_children
+    app.explorer.context.trail = empty_trail
+    app.explorer.context.child_count = 0
+    app.explorer.context.trail_count = 0
   }
 }
 // Mouse in the explorer: click a row to select it, double-click to open;

@@ -1,8 +1,12 @@
 #target(kernel: linux)
+use notify_fs "std/fs"
+use "core/sync/atomic"
 // Readiness events contain descriptors, never pointers to worker-owned objects.
 // epoll_event is packed on Linux x86_64: encode its 12 bytes explicitly.
 notify_queue: i32 = 0
 notify_stop_fd: i32 = 0
+notify_raw_fd: i32 = -1
+notify_raw_slot: atomic.AtomicU32
 notify_thread: rawptr = nil
 extern fn notify_epoll_create "epoll_create1"(flags: i32) i32
 extern fn notify_eventfd "eventfd"(initial: u32, flags: i32) i32
@@ -30,6 +34,10 @@ fn notify_worker(unused: rawptr) i32 {
         descriptor |= #cast(u32, events[at + byte]) << (#cast(u32, byte) * 8)
       }
       if #cast(i32, descriptor) == notify_stop_fd { return 0 }
+      if #cast(i32, descriptor) == notify_raw_fd {
+        drained: u64 = 0
+        _ = proc_read_raw(notify_raw_fd, #cast(*u8, &drained), 8)
+      }
     }
     if count != 0 {
       dna_notify()
@@ -37,17 +45,29 @@ fn notify_worker(unused: rawptr) i32 {
   }
   return 0
 }
+pub fn dna_notify_raw() {
+  encoded := atomic.load_u32(&notify_raw_slot, atomic.SeqCst)
+  if encoded == 0 { return }
+  file := notify_fs.File{ descriptor: #cast(i32, encoded - 1), active: true }
+  one: [8]u8 = [1, 0, 0, 0, 0, 0, 0, 0]
+  notify_fs.write(&file, one[..]) catch {}
+}
 pub fn dna_notify_start() i32 {
   native_initialize()
   notify_queue = notify_epoll_create(524288)
   notify_stop_fd = notify_eventfd(0, 524288)
+  notify_raw_fd = notify_eventfd(0, 526336)
   event: [12]u8
   notify_event(event[..], 1, notify_stop_fd)
-  if notify_queue >= 0 && notify_stop_fd >= 0 && notify_epoll_ctl(notify_queue, 1, notify_stop_fd, #cast(rawptr, &event[0])) == 0 {
+  raw_event: [12]u8
+  notify_event(raw_event[..], 1, notify_raw_fd)
+  if notify_queue >= 0 && notify_stop_fd >= 0 && notify_raw_fd >= 0 && notify_epoll_ctl(notify_queue, 1, notify_stop_fd, #cast(rawptr, &event[0])) == 0 && notify_epoll_ctl(notify_queue, 1, notify_raw_fd, #cast(rawptr, &raw_event[0])) == 0 {
+    atomic.store_u32(&notify_raw_slot, #cast(u32, notify_raw_fd + 1), atomic.SeqCst)
     _ = notify_set_enabled(true)
     notify_thread = dna_thread_create(notify_worker, nil)
     if notify_thread != nil { return 1 }
     _ = notify_set_enabled(false)
+    atomic.store_u32(&notify_raw_slot, 0, atomic.SeqCst)
   }
   if notify_queue >= 0 {
     _ = rec_close(notify_queue)
@@ -55,11 +75,16 @@ pub fn dna_notify_start() i32 {
   if notify_stop_fd >= 0 {
     _ = rec_close(notify_stop_fd)
   }
+  if notify_raw_fd >= 0 {
+    _ = rec_close(notify_raw_fd)
+  }
   notify_queue = -1
   notify_stop_fd = -1
+  notify_raw_fd = -1
   return 0
 }
 pub fn dna_notify_stop() {
+  atomic.store_u32(&notify_raw_slot, 0, atomic.SeqCst)
   running := notify_set_enabled(false)
   if !running { return }
   one: u64 = 1
@@ -68,8 +93,12 @@ pub fn dna_notify_stop() {
   notify_thread = nil
   _ = rec_close(notify_queue)
   _ = rec_close(notify_stop_fd)
+  if notify_raw_fd >= 0 {
+    _ = rec_close(notify_raw_fd)
+  }
   notify_queue = -1
   notify_stop_fd = -1
+  notify_raw_fd = -1
 }
 pub fn dna_watch(fd: i32, writing: i32) {
   native_initialize()
@@ -94,4 +123,5 @@ pub fn dna_unwatch(fd: i32) {
 fn notify_defaults() {
   notify_queue = -1
   notify_stop_fd = -1
+  notify_raw_fd = -1
 }

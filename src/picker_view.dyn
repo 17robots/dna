@@ -25,6 +25,8 @@ struct PickerPreview {
   epoch: u64,
   revision: u64,
   document: *buffer.Document,
+  focus_row: usize,
+  focus_active: bool,
   ready: bool,
 }
 struct KeyHint { key, label: []const u8 }
@@ -66,7 +68,9 @@ fn view_hint(index: usize) KeyHint {
   labels: []const KeyHint = [
     KeyHint{ key: "z", label: "center cursor" }, KeyHint{ key: "t", label: "cursor at top" },
     KeyHint{ key: "b", label: "cursor at bottom" }, KeyHint{ key: "k", label: "scroll up" },
-    KeyHint{ key: "j", label: "scroll down" },
+    KeyHint{ key: "j", label: "scroll down" }, KeyHint{ key: "a", label: "toggle fold" },
+    KeyHint{ key: "o", label: "open fold" }, KeyHint{ key: "M", label: "fold all" },
+    KeyHint{ key: "R", label: "unfold all" },
   ]
   if index < labels.len { return labels[index] }
   return KeyHint{ key: "", label: "" }
@@ -108,7 +112,11 @@ fn vim_key_hint(app: *const App, index: usize) KeyHint {
     if index < key_menu_count(app) { return hints[index] }
   }
   if prefix == 'z' {
-    hints: []const KeyHint = [KeyHint{ key: "z", label: "center cursor" }, KeyHint{ key: "t", label: "cursor at top" }, KeyHint{ key: "b", label: "cursor at bottom" }]
+    hints: []const KeyHint = [
+      KeyHint{ key: "z", label: "center cursor" }, KeyHint{ key: "t", label: "cursor at top" }, KeyHint{ key: "b", label: "cursor at bottom" },
+      KeyHint{ key: "c", label: "close fold" }, KeyHint{ key: "o", label: "open fold" }, KeyHint{ key: "a", label: "toggle fold" },
+      KeyHint{ key: "M", label: "fold all" }, KeyHint{ key: "R", label: "unfold all" },
+    ]
     if index < hints.len { return hints[index] }
   }
   if prefix == 'Z' {
@@ -134,7 +142,7 @@ fn key_menu_count(app: *const App) usize {
       if context == 1 { return 10 }
       return 19
     }
-    'z' => { return 3 }
+    'z' => { return 8 }
     'Z' => { return 2 }
     'i', 'a' => { return 10 }
     _ => {}
@@ -142,7 +150,7 @@ fn key_menu_count(app: *const App) usize {
   case app.prompt_state.panel {
     .Leader => { return LeaderCommands + leader_custom_count(app) }
     .Goto => { return 16 }
-    .View => { return 5 }
+    .View => { return 9 }
     .Bracket => { return 10 }
     .Windows => { return 10 }
     .Match => {
@@ -255,9 +263,6 @@ fn leader_custom_hint(app: *const App, wanted: usize) KeyHint {
     seen += 1
   }
   return KeyHint{}
-}
-fn key_menu_is(panel: Panel) bool {
-  return panel == .Leader || panel == .Goto || panel == .Windows || panel == .Match || panel == .View || panel == .Bracket
 }
 // Key menus: a clickable grid of hints anchored bottom-right.
 fn draw_key_menu(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32, status: f32) {
@@ -404,10 +409,12 @@ fn preview_update(app: *App, typography: *Typography, path: []const u8, doc: *bu
   if doc != nil {
     revision = doc.revision
   }
-  if state.ready && state.epoch == app.picker_state.epoch && state.document == doc && state.revision == revision && state.rows == app.picker_state.rows && buffer.equal(state.path[..state.path_length], path) {
+  if state.ready && !state.focus_active && state.epoch == app.picker_state.epoch && state.document == doc && state.revision == revision && state.rows == app.picker_state.rows && buffer.equal(state.path[..state.path_length], path) {
     return
   }
   state.ready = true
+  state.focus_active = false
+  state.focus_row = 0
   state.epoch = app.picker_state.epoch
   state.document = doc
   state.revision = revision
@@ -417,7 +424,17 @@ fn preview_update(app: *App, typography: *Typography, path: []const u8, doc: *bu
   defer mem.arena_rewind(app.scratch, mark)
   content: []const u8 = "No file selected."
   if doc != nil {
-    content = buffer.all(doc)
+    // Only up to 8191 bytes are ever shown; read a bounded prefix instead of
+    // flattening the entire open document.
+    cap := doc.length
+    if cap > 8191 {
+      cap = 8191
+    }
+    prefix_buf := mem.push_bytes(app.scratch, cap + 1)
+    if cap > 0 {
+      buffer.copy_range(doc, 0, cap, prefix_buf[..cap])
+    }
+    content = prefix_buf[..cap]
   } else if path.len > 0 {
     // Only the top of the file is ever visible in the preview.
     read := files.read_prefix(app.scratch, path, 262144)
@@ -460,6 +477,8 @@ fn preview_show(app: *App, typography: *Typography, text: []const u8) {
   }
   // A file preview must not match this text's cache key later.
   state.ready = false
+  state.focus_active = false
+  state.focus_row = 0
   state.path_length = 0
   state.document = nil
   // Pickers always have at least one row, so file previews never reuse this.
@@ -470,12 +489,70 @@ fn preview_show(app: *App, typography: *Typography, text: []const u8) {
     #panic("picker preview text")
   }
 }
+// Show a window of an open buffer centered around target_row, highlighting that line.
+fn preview_update_doc_line(app: *App, typography: *Typography, path: []const u8, doc: *buffer.Document, target_row: usize) {
+  if doc == nil {
+    preview_show(app, typography, "No preview available.")
+    return
+  }
+  state := &app.picker_state.preview
+  rows := app.picker_state.rows
+  if rows == 0 {
+    rows = 1
+  }
+  context := rows / 3
+  first_row: usize = 0
+  if target_row > context {
+    first_row = target_row - context
+  }
+  if first_row >= doc.line_count {
+    first_row = doc.line_count - 1
+  }
+  rel_focus: usize = 0
+  if target_row >= first_row {
+    rel_focus = target_row - first_row
+  }
+  if state.ready && state.focus_active && state.focus_row == rel_focus && state.epoch == app.picker_state.epoch && state.document == doc && state.revision == doc.revision && state.rows == rows && buffer.equal(state.path[..state.path_length], path) {
+    return
+  }
+  state.ready = true
+  state.focus_active = true
+  state.focus_row = rel_focus
+  state.epoch = app.picker_state.epoch
+  state.document = doc
+  state.revision = doc.revision
+  state.rows = rows
+  state.path_length = copy_text(state.path[..], path)
+  low := buffer.row_start(doc, first_row)
+  last_row := first_row + rows
+  high := doc.length
+  if last_row < doc.line_count {
+    high = buffer.row_start(doc, last_row)
+  }
+  take := high - low
+  if take > 8191 {
+    take = 8191
+  }
+  if take > 0 {
+    buffer.copy_range(doc, low, low + take, state.bytes[..take])
+    for take > 0 && (state.bytes[take - 1] & 192) == 128 {
+      take -= 1
+    }
+  }
+  state.length = take
+  if state.length == 0 {
+    state.length = copy_text(state.bytes[..], " ")
+  }
+  if !ttf.set(typography.preview_text, &state.bytes[0], state.length) {
+    #panic("picker preview text")
+  }
+}
 // Open buffers reuse their live highlighting; files use a pooled preview parser.
 fn picker_preview_colors(app: *App, path: []const u8, doc: *buffer.Document, shown: []const u8) []const u8 {
   if shown.len == 0 || !app.config.syntax_enabled { return shown[..0] }
   if doc != nil {
     for slot in app.documents.slots {
-      if slot.document == doc && slot.syntax != nil && slot.syntax_revision == doc.revision && shown.len <= doc.length {
+      if slot.document == doc && slot.syntax != nil && slot.syntax_revision == doc.revision && shown.len <= doc.length && shown.len <= slot.colors.len {
         return slot.colors[..shown.len]
       }
     }
@@ -544,7 +621,7 @@ fn picker_geometry(app: *const App, typography: *const Typography, width: i32, h
     rows = #cast(usize, (body_height / typography.line))
   }
   // The language manager's details pane shows whatever the preview setting.
-  preview := rect.width >= typography.cell * 80.0 && !app.resource_state.fonts && ((app.config.picker_preview && app.resource_state.kind == .None) || app.resource_state.kind == .Languages)
+  preview := rect.width >= typography.cell * 80.0 && !app.resource_state.fonts && ((app.config.picker_preview && (app.resource_state.kind == .None || app.resource_state.kind == .VcsStatus || app.resource_state.kind == .Diagnostics || app.resource_state.kind == .Jumps)) || app.resource_state.kind == .Languages)
   list_width := rect.width - padding * 2.0
   if preview {
     list_width = (rect.width - padding * 3.0) * 0.45
@@ -640,11 +717,19 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
       }
       .TaskOutput => { add_text(head, &used, "task diagnostics > ") }
       .Recovery => { add_text(head, &used, "recovery snapshots > ") }
+      .VcsStatus => {
+        if app.resource_state.vcs_kind == .Jj {
+          add_text(head, &used, "jj changed > ")
+        } else {
+          add_text(head, &used, "git changed > ")
+        }
+      }
+      .Diagnostics => { add_text(head, &used, "diagnostics > ") }
+      .Jumps => { add_text(head, &used, "jumps > ") }
       .None, .Settings => {}
     }
   }
-  add_text(head, &used, app.prompt_state.text[..app.prompt_state.length])
-  add_text(head, &used, "_")
+  prompt_render_text(&app.prompt_state, head, &used)
   header := ui_label(ui, "header", head[..used], 0)
   ui_size(ui, header, UiAxisX, .Percent, 1.0, 0.0)
   spacer := ui_make(ui, ui_key(ui, "above divider"), 0)
@@ -729,6 +814,12 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
     empty_text: []const u8 = "No matches"
     if !buffers && app.resource_state.kind == .None && !app.resource_state.fonts && app.picker_state.pending {
       empty_text = "Loading files..."
+    } else if !buffers && app.resource_state.kind == .VcsStatus {
+      if app.resource_state.vcs_job != nil {
+        empty_text = "Loading changed files..."
+      } else if app.prompt_state.length == 0 {
+        empty_text = "Working tree clean"
+      }
     }
     empty := ui_label(ui, "empty", empty_text, UiMuted)
     ui.boxes[empty].padding[0] = typography.cell
@@ -798,11 +889,24 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
     path: [4096]u8
     path_length: usize = 0
     doc: *buffer.Document = nil
+    target_line_active := false
+    target_line: usize = 0
     if selected < count {
       if buffers {
         chosen := app.documents.slots[buffer_match(app, selected)]
         doc = chosen.document
         path_length = copy_text(path[..], files.name(&chosen.file))
+      } else if app.resource_state.kind == .VcsStatus {
+        candidate := &app.completion.entries[selected]
+        path_length = vcs_join_path(app, candidate.name[..candidate.length], path[..])
+      } else if (app.resource_state.kind == .Diagnostics || app.resource_state.kind == .Jumps) && selected < app.resource_state.filtered_count {
+        target := app.resource_state.filtered_targets[selected]
+        if target.slot < app.documents.slots.len && app.documents.slots[target.slot].document != nil && app.documents.slots[target.slot].identity == target.identity {
+          doc = app.documents.slots[target.slot].document
+          path_length = copy_text(path[..], files.name(&app.documents.slots[target.slot].file))
+          target_line_active = true
+          target_line = target.line
+        }
       } else {
         candidate := &app.completion.entries[selected]
         add_text(path[..], &path_length, app.completion.prefix[..app.completion.prefix_length])
@@ -817,19 +921,36 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
         columns -= 1
       }
       preview_show(app, typography, details[..language_manager_details(app, details, columns)])
+    } else if !buffers && app.resource_state.kind == .VcsStatus && selected < count && app.completion.entries[selected].length > 0 && app.completion.entries[selected].name[0] == 'D' {
+      preview_show(app, typography, "File deleted in working tree.")
+    } else if target_line_active {
+      preview_update_doc_line(app, typography, path[..path_length], doc, target_line)
     } else {
       preview_update(app, typography, path[..path_length], doc)
     }
     shown := app.picker_state.preview.bytes[..app.picker_state.preview.length]
     if buffers || app.resource_state.kind != .Languages {
-      colors = picker_preview_colors(app, path[..path_length], doc, shown)
+      color_doc := doc
+      if target_line_active {
+        color_doc = nil
+      }
+      colors = picker_preview_colors(app, path[..path_length], color_doc, shown)
     }
-    preview_spans_update(typography, &typography.picker_spans, typography.preview_text, shown, colors)
     ui_clip_rect(renderer, area)
-    if !ttf.draw(typography.preview_text, area.x, area.y) {
+    if app.picker_state.preview.focus_active && app.picker_state.preview.focus_row < rows {
+      band := platform.Rect{
+        x: area.x,
+        y: area.y + #cast(f32, app.picker_state.preview.focus_row) * line,
+        width: area.width,
+        height: line,
+      }
+      if !paint(renderer, theme().selection) || !platform.fill(renderer, &band) {
+        #panic("picker preview focus band")
+      }
+    }
+    if !preview_draw_colored(typography.preview_text, area.x, area.y, theme().text, colors) {
       #panic("picker preview draw")
     }
-    preview_spans_draw(&typography.picker_spans, area.x, area.y)
     ui_clip_reset(renderer)
   }
 }
@@ -837,6 +958,14 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
 fn picker_release(app: *App) {
   picker_index_close(app)
   if app.picker_state.index != nil {
+    if app.picker_state.index.offsets_arena != nil {
+      arena_owner.release(app.picker_state.index.offsets_arena)
+      app.picker_state.index.offsets_arena = nil
+    }
+    if app.picker_state.index.names_arena != nil {
+      arena_owner.release(app.picker_state.index.names_arena)
+      app.picker_state.index.names_arena = nil
+    }
     arena_owner.release(app.picker_state.arena)
     app.picker_state.arena = nil
     app.picker_state.index = nil

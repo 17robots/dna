@@ -57,7 +57,7 @@ fn draw_chrome(renderer: rawptr, app: *App, typography: *Typography, width: i32,
     if app.view.status_line {
       bottom -= typography.line
     }
-    draw_gutter(doc, typography, margin + gutter, margin, bottom, scroll_y, app.view.relative_numbers, position, app.documents.slots[app.documents.active].git, gutter_phantom(app))
+    draw_gutter_ex(doc, typography, margin + gutter, margin, bottom, scroll_y, app.view.relative_numbers, position, app.documents.slots[app.documents.active].git, gutter_phantom(app), &typography.pane.layout, app.documents.slots[app.documents.active].folds)
   }
   if app.view.status_line {
     draw_status(renderer, app, typography, width, height, margin, current, position)
@@ -85,16 +85,65 @@ fn gutter_phantom(app: *const App) u8 {
   return 0
 }
 fn draw_gutter(doc: *const buffer.Document, typography: *Typography, right: f32, top: f32, bottom: f32, scroll_y: f32, relative: bool, position: usize, diff: *const GitDiff, phantom_mode: u8) {
+  draw_gutter_ex(doc, typography, right, top, bottom, scroll_y, relative, position, diff, phantom_mode, nil, nil)
+}
+fn draw_gutter_ex(doc: *const buffer.Document, typography: *Typography, right: f32, top: f32, bottom: f32, scroll_y: f32, relative: bool, position: usize, diff: *const GitDiff, phantom_mode: u8, arranged: *const LineLayout, folds: *const FoldState) {
   current := line_at(doc, position)
   // The row after a final newline is not a line in Vim: phantom_mode 1 shows
   // it as ~ (past the end), 2 leaves it unnumbered (explorer listings).
   phantom := phantom_mode != 0 && doc.length > 0 && doc.line_count > 1 && buffer.byte_at(doc, doc.length - 1) == 10
+  hunks := git_current(diff, doc)
+  if arranged != nil && (arranged.folded || arranged.wrap_width > 0) {
+    hunk: usize = 0
+    for idx in 0..arranged.count {
+      doc_row := arranged.doc_rows[idx]
+      row := doc_row + 1
+      y := top + arranged.viewport_y + arranged.row_y[idx] - scroll_y
+      if y >= bottom { break }
+      if y + typography.line > top {
+        number := row
+        if relative && row != current {
+          if row > current {
+            number = row - current
+          } else {
+            number = current - row
+          }
+        }
+        label: [32]u8
+        length: usize = 0
+        if phantom && row == doc.line_count && row != current {
+          if phantom_mode == 1 {
+            length = copy_text(label[..], "~")
+          }
+        } else {
+          add_number(label[..], &length, number)
+        }
+        x := right - (#cast(f32, length) + 2.0) * typography.cell
+        if length > 0 {
+          chrome_text(typography, label[..length], x, y, row == current)
+        }
+        if fold_at_start(folds, doc_row) > 0 {
+          chrome_text(typography, ">", right - 1.75 * typography.cell, y, true)
+        } else if hunks {
+          for hunk < diff.hunk_count && git_hunk_end(diff.hunks[hunk]) <= doc_row {
+            hunk += 1
+          }
+          if hunk < diff.hunk_count {
+            item := diff.hunks[hunk]
+            if item.first <= doc_row || (row >= doc.line_count && item.kind == .Deleted) {
+              draw_git_sign(typography, item.kind, right - 1.75 * typography.cell, y)
+            }
+          }
+        }
+      }
+    }
+    return
+  }
   first := #cast(usize, (scroll_y / typography.line))
   row := first + 1
   // Hunks are in row order; each covers its rows, a deletion the one row
   // it precedes.
   hunk: usize = 0
-  hunks := git_current(diff, doc)
   y := top + #cast(f32, first) * typography.line - scroll_y
   for {
     if y >= bottom { break }
@@ -273,6 +322,24 @@ fn draw_status(renderer: rawptr, app: *App, typography: *Typography, width: i32,
   add_text(kind[..], &kind_length, filetype_name(app.documents.slots[app.documents.active]))
   add_text(kind[..], &kind_length, "]")
   status_segment(app, ui, pane, "filetype", kind[..kind_length], 54, 0)
+  vcs_diff := app.documents.slots[app.documents.active].git
+  if vcs_diff != nil && vcs_diff.state == .Ready && vcs_diff.branch_length > 0 {
+    vcs_label: [40]u8
+    vcs_len := copy_text(vcs_label[..], "(")
+    add_text(vcs_label[..], &vcs_len, vcs_diff.branch[..vcs_diff.branch_length])
+    add_text(vcs_label[..], &vcs_len, ")")
+    status_segment(app, ui, pane, "vcs", vcs_label[..vcs_len], command_id(.DiffPreview), 0)
+  }
+  if pane == app.view.focused && app.scope_cache.length > 0 && place_of(app, SurfaceScope).mode == .Default {
+    scope_text: [80]u8
+    scope_len := copy_text(scope_text[..], "> ")
+    max_scope := app.scope_cache.length
+    if max_scope > 40 {
+      max_scope = 40
+    }
+    add_text(scope_text[..], &scope_len, app.scope_cache.label[..max_scope])
+    status_segment(app, ui, pane, "scope", scope_text[..scope_len], command_id(.FileSymbols), UiMuted | UiClip)
+  }
   if app.documents.slots[app.documents.active].disk_changed {
     status_segment(app, ui, pane, "disk", "[disk changed: :reload]", 86, 0)
   }
@@ -338,6 +405,22 @@ fn draw_status(renderer: rawptr, app: *App, typography: *Typography, width: i32,
     chosen_length := copy_text(chosen[..], "selected ")
     add_number(chosen[..], &chosen_length, counts.selected)
     status_segment(app, ui, pane, "selected", chosen[..chosen_length], 0, 0)
+  }
+  if pane == app.view.focused && app.search_state.highlight_active && app.search_state.match_total > 0 && app.search_state.match_identity == identity && app.search_state.match_revision == doc.revision {
+    match_badge: [32]u8
+    match_len := copy_text(match_badge[..], "[")
+    if app.search_state.match_index > 0 {
+      add_number(match_badge[..], &match_len, app.search_state.match_index)
+    } else {
+      add_text(match_badge[..], &match_len, "?")
+    }
+    add_text(match_badge[..], &match_len, "/")
+    add_number(match_badge[..], &match_len, app.search_state.match_total)
+    if app.search_state.match_capped {
+      add_text(match_badge[..], &match_len, "+")
+    }
+    add_text(match_badge[..], &match_len, "]")
+    status_segment(app, ui, pane, "search", match_badge[..match_len], 0, 0)
   }
   if app.input_state.pending != 0 {
     status_segment(app, ui, pane, "pending", "awaiting character (Esc cancels)", 0, 0)

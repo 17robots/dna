@@ -1,6 +1,78 @@
+fn lsp_edits_added(edits: *const json.Value) usize {
+  if !json.is_array(edits) { return 0 }
+  total: usize = 0
+  entry := edits.first
+  for entry != nil {
+    added := json_text(entry, "newText").len
+    if added > buffer.Capacity - total { return buffer.Capacity }
+    total += added
+    entry = entry.next
+  }
+  return total
+}
+fn lsp_file_need(app: *const App, uri: []const u8, edits: *const json.Value) usize {
+  path: [4096]u8
+  decoded := lsp.path(uri, path[..])
+  if decoded.len == 0 { return 0 }
+  before_len: usize = 0
+  found := false
+  for slot in app.documents.slots {
+    if slot.document != nil && buffer.equal(files.name(&slot.file), decoded) {
+      before_len = slot.document.length
+      found = true
+      break
+    }
+  }
+  if !found {
+    info := files.metadata(decoded) catch { return 0 }
+    if (info.mode & 61440) != 32768 || info.size > buffer.Capacity { return 0 }
+    before_len = #cast(usize, info.size)
+  }
+  added := lsp_edits_added(edits)
+  after_cap := before_len + added + 16
+  if after_cap > buffer.Capacity + 1 {
+    after_cap = buffer.Capacity + 1
+  }
+  return before_len + 16 + after_cap
+}
+fn lsp_edit_plan_need(app: *const App, edit: *const json.Value) usize {
+  total: usize = 0
+  changes := json.object_get(edit, "changes")
+  documents := json.object_get(edit, "documentChanges")
+  if json.is_object(changes) {
+    item := changes.first
+    count: usize = 0
+    for item != nil && count < 16 {
+      total += lsp_file_need(app, item.key, item)
+      count += 1
+      item = item.next
+    }
+  } else if json.is_array(documents) {
+    item := documents.first
+    count: usize = 0
+    for item != nil && count < 16 {
+      doc := json.object_get(item, "textDocument")
+      if !json.is_missing(doc) {
+        total += lsp_file_need(app, json_text(doc, "uri"), json.object_get(item, "edits"))
+      }
+      count += 1
+      item = item.next
+    }
+  }
+  return total
+}
+fn lsp_edits_files_ensure(plan: *LspEditPlan) bool {
+  if plan.files.len != 0 { return true }
+  allocated := arena_owner.create(16 * #sizeof(LspEditFile) + 64)
+  host.small_pages(allocated.data)
+  raw := mem.push_bytes(allocated, 16 * #sizeof(LspEditFile))
+  plan.files_arena = allocated
+  plan.files = #slice(#cast(*LspEditFile, &raw[0]), 16)
+  return true
+}
 fn lsp_edit_file(app: *App, uri: []const u8, edits: *const json.Value, version: *const json.Value) bool {
   plan := &app.lsp.edits
-  if plan.count == 16 { return false }
+  if plan.count == 16 || !lsp_edits_files_ensure(plan) { return false }
   path: [4096]u8
   decoded := lsp.path(uri, path[..])
   if decoded.len == 0 { return false }
@@ -38,7 +110,12 @@ fn lsp_edit_file(app: *App, uri: []const u8, edits: *const json.Value, version: 
     if !buffer.valid(read) { return false }
     item.before = read
   }
-  output := mem.push_bytes(plan.arena, buffer.Capacity + 1)
+  output_cap := item.before.len + lsp_edits_added(edits) + 16
+  if output_cap > buffer.Capacity + 1 {
+    output_cap = buffer.Capacity + 1
+  }
+  if mem.arena_room(plan.arena) < output_cap { return false }
+  output := mem.push_bytes(plan.arena, output_cap)
   applied := lsp.edits(item.before, edits, output)
   if !applied.valid { return false }
   item.after = output[..applied.value]
@@ -46,27 +123,34 @@ fn lsp_edit_file(app: *App, uri: []const u8, edits: *const json.Value, version: 
   return true
 }
 fn lsp_prepare_edit(app: *App, edit: *const json.Value) {
+  lsp_prepare_edit_mode(app, edit, false, nil, 0, "")
+}
+fn lsp_prepare_edit_mode(app: *App, edit: *const json.Value, direct: bool, command: *const json.Value, reply_server: usize, reply_id: []const u8) {
   lsp_edits_release(app)
   if !json.is_object(edit) {
     notice(app, "Language server supplied no edit.")
     return
   }
-  allocated := arena_owner.create(((buffer.Capacity + 1) * 32 + 262144))
+  need := lsp_edit_plan_need(app, edit) + 65536
+  allocated := arena_owner.create(need)
+  host.small_pages(allocated.data)
   app.lsp.edits.arena = allocated
   allocated = nil
   app.lsp.edits.owned = true
   changes := json.object_get(edit, "changes")
   documents := json.object_get(edit, "documentChanges")
   valid: bool = true
-  if !json.is_missing(changes) && !json.is_missing(documents) {
+  has_changes := json.is_object(changes)
+  has_documents := json.is_array(documents)
+  if has_changes && has_documents {
     valid = false
-  } else if json.is_object(changes) {
+  } else if has_changes {
     item := changes.first
     for item != nil && valid {
       valid = lsp_edit_file(app, item.key, item, nil)
       item = item.next
     }
-  } else if json.is_array(documents) {
+  } else if has_documents {
     document_item := documents.first
     for document_item != nil && valid {
       document := json.object_get(document_item, "textDocument")
@@ -83,6 +167,19 @@ fn lsp_prepare_edit(app: *App, edit: *const json.Value) {
   if !valid || app.lsp.edits.count == 0 {
     lsp_edits_release(app)
     notice(app, "Language edit rejected: stale version, invalid/overlapping range, duplicate file, unsupported file operation, or capacity limit. Nothing changed.")
+    return
+  }
+  if json.is_object(command) {
+    app.lsp.edits.command = command
+  }
+  if reply_id.len > 0 {
+    app.lsp.edits.reply_length = copy_text(app.lsp.edits.reply[..], reply_id)
+    app.lsp.edits.server = reply_server
+  }
+  // Single open-buffer code actions apply immediately (one-step undoable with u);
+  // multi-file edits, renames, or edits touching unopened files keep a preview.
+  if direct && app.lsp.edits.count == 1 && app.lsp.edits.files[0].slot < app.documents.slots.len {
+    lsp_apply(app)
     return
   }
   lsp_preview_edits(app)
@@ -162,7 +259,7 @@ fn lsp_apply(app: *App) {
   lsp_edit_reply(app, true)
   app.prompt_state.panel = .None
   command := plan.command
-  if !json.is_missing(command) {
+  if json.is_object(command) {
     app.lsp.results.revision = app.documents.slots[app.lsp.results.slot].document.revision
     lsp_action_request(app, command, false)
   }
@@ -314,19 +411,22 @@ fn lsp_accept(app: *App) {
     return
   }
   if state.kind == .CodeAction {
-    if !json.is_missing(json.object_get(item, "disabled")) {
-      notice(app, "This code action is disabled by the language server.")
-      return
-    }
-    edit := json.object_get(item, "edit")
-    if !json.is_missing(edit) {
-      lsp_prepare_edit(app, edit)
-      if app.prompt_state.panel == .LspEdit {
-        app.lsp.edits.command = json.object_get(item, "command")
+    disabled := json.object_get(item, "disabled")
+    if json.is_object(disabled) {
+      reason := json_text(disabled, "reason")
+      if reason.len > 0 {
+        notice(app, reason)
+      } else {
+        notice(app, "This code action is disabled by the language server.")
       }
       return
     }
+    edit := json.object_get(item, "edit")
     command := json.object_get(item, "command")
+    if json.is_object(edit) {
+      lsp_prepare_edit_mode(app, edit, true, command, 0, "")
+      return
+    }
     if json.is_object(command) {
       lsp_action_request(app, command, false)
       return

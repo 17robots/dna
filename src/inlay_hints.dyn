@@ -1,0 +1,204 @@
+// Subtle LSP inlay hints (textDocument/inlayHint). Lazily allocated per buffer
+// only when a language server returns hints; rendered cleanly as muted virtual
+// end-of-line annotations so cursor/selection/mouse columns stay exact.
+
+const InlayHintLimit: usize = 128
+
+struct InlayHintItem {
+  line: u32,
+  character: u32,
+  kind: u8,
+  label: [48]u8,
+  length: usize,
+}
+
+struct InlayHints {
+  owner: *mem.Arena,
+  items: [128]InlayHintItem,
+  count: usize,
+  revision: u64,
+  requested_revision: u64,
+  requested_first: usize,
+  requested_last: usize,
+}
+
+fn inlay_hints_ensure(slot: *Slot) bool {
+  if slot.inlay_hints != nil { return true }
+  owner := arena_owner.try_create(#sizeof(InlayHints) + 64)
+  if owner == nil { return false }
+  host.small_pages(owner.data)
+  slot.inlay_hints = mem.push<InlayHints>(owner)
+  slot.inlay_hints.owner = owner
+  return true
+}
+
+fn inlay_hints_release(slot: *Slot) {
+  if slot.inlay_hints == nil { return }
+  owner := slot.inlay_hints.owner
+  slot.inlay_hints = nil
+  arena_owner.release(owner)
+}
+
+fn inlay_hints_append_label(out: []u8, used: *usize, value: *const json.Value) {
+  if json.is_string(value) {
+    text := value.text
+    take := text.len
+    if used.* + take > out.len {
+      take = out.len - used.*
+    }
+    add_text(out, used, text[..take])
+    return
+  }
+  if json.is_array(value) {
+    part := value.first
+    for part != nil && used.* < out.len {
+      text := json_text(part, "value")
+      take := text.len
+      if used.* + take > out.len {
+        take = out.len - used.*
+      }
+      add_text(out, used, text[..take])
+      part = part.next
+    }
+  }
+}
+
+fn inlay_hints_handle_response(app: *App, result: *const json.Value) {
+  slot_idx := app.lsp.inlay_slot
+  if slot_idx >= app.documents.slots.len { return }
+  slot := app.documents.slots[slot_idx]
+  if slot.document == nil || slot.identity != app.lsp.inlay_identity || slot.document.revision != app.lsp.inlay_revision {
+    return
+  }
+  if !json.is_array(result) || result.first == nil {
+    if slot.inlay_hints != nil {
+      slot.inlay_hints.count = 0
+      slot.inlay_hints.revision = slot.document.revision
+    }
+    return
+  }
+  if !inlay_hints_ensure(slot) { return }
+  hints := slot.inlay_hints
+  hints.count = 0
+  hints.revision = slot.document.revision
+  entry := result.first
+  for entry != nil && hints.count < InlayHintLimit {
+    if json.is_object(entry) {
+      pos := json.object_get(entry, "position")
+      line := lsp.number(json.object_get(pos, "line"))
+      ch := lsp.number(json.object_get(pos, "character"))
+      if line.valid {
+        item := &hints.items[hints.count]
+        item.line = #cast(u32, line.value)
+        item.character = #cast(u32, ch.value)
+        kind := lsp.number(json.object_get(entry, "kind"))
+        item.kind = #cast(u8, kind.value)
+        item.length = 0
+        inlay_hints_append_label(item.label[..], &item.length, json.object_get(entry, "label"))
+        if item.length > 0 {
+          hints.count += 1
+        }
+      }
+    }
+    entry = entry.next
+  }
+}
+
+// Request textDocument/inlayHint for the visible viewport on idle when the
+// attached LSP server advertises inlayHintProvider.
+fn inlay_hints_tick(app: *App) bool {
+  if !app.config.inlay_hints || app.lsp.inlay_pending != 0 { return false }
+  if app.documents.count == 0 || app.documents.current == nil { return false }
+  slot_idx := app.documents.active
+  slot := app.documents.slots[slot_idx]
+  if slot.terminal.handle != nil || slot.file.length == 0 { return false }
+  server_idx := lsp_for(app)
+  if server_idx == 8 { return false }
+  server := &app.lsp.servers[server_idx]
+  if !server.ready || !server.supports_inlay_hints || server.process == nil { return false }
+  if (slot.lsp_attached_mask & (#cast(u32, 1) << #cast(u32, server_idx))) == 0 { return false }
+  if (slot.lsp_dirty_mask & (#cast(u32, 1) << #cast(u32, server_idx))) != 0 { return false }
+  doc := slot.document
+  first_line: usize = 0
+  last_line: usize = doc.line_count
+  if last_line > 0 {
+    last_line -= 1
+  }
+  if last_line > first_line + 200 {
+    cur := buffer.row_at(doc, buffer.head(doc))
+    if cur > 60 {
+      first_line = cur - 60
+    }
+    last_line = cur + 140
+    if last_line >= doc.line_count {
+      last_line = doc.line_count - 1
+    }
+  }
+  if slot.inlay_hints != nil && slot.inlay_hints.requested_revision == doc.revision && slot.inlay_hints.requested_first <= first_line && slot.inlay_hints.requested_last >= last_line {
+    return false
+  }
+  uri_buf: [16384]u8
+  uri := lsp.uri(files.name(&slot.file), uri_buf[..])
+  if uri.len == 0 { return false }
+  if !inlay_hints_ensure(slot) { return false }
+  slot.inlay_hints.requested_revision = doc.revision
+  slot.inlay_hints.requested_first = first_line
+  slot.inlay_hints.requested_last = last_line
+  app.lsp.serial += 1
+  if app.lsp.serial <= 1 {
+    app.lsp.serial = 2
+  }
+  id := app.lsp.serial
+  body: [20480]u8
+  escaped: [16384]u8
+  used := copy_text(body[..], "{\"jsonrpc\":\"2.0\",\"id\":")
+  add_number(body[..], &used, id)
+  add_text(body[..], &used, ",\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":")
+  add_text(body[..], &used, lsp_json_string(escaped[..], uri))
+  add_text(body[..], &used, "},\"range\":{\"start\":{\"line\":")
+  add_number(body[..], &used, first_line)
+  add_text(body[..], &used, ",\"character\":0},\"end\":{\"line\":")
+  add_number(body[..], &used, last_line + 1)
+  add_text(body[..], &used, ",\"character\":0}}}}")
+  if !lsp_send(app, server_idx, body[..used]) { return false }
+  app.lsp.inlay_pending = id
+  app.lsp.inlay_server = server_idx
+  app.lsp.inlay_slot = slot_idx
+  app.lsp.inlay_identity = slot.identity
+  app.lsp.inlay_revision = doc.revision
+  return true
+}
+
+// Render subtle muted EOL inlay hints for visible rows.
+fn draw_inlay_hints(typography: *Typography, app: *const App, slot: *const Slot, arranged: *const LineLayout, x, y, right: f32) {
+  if !app.config.inlay_hints || slot == nil || slot.inlay_hints == nil { return }
+  hints := slot.inlay_hints
+  if hints.count == 0 || slot.document == nil || hints.revision != slot.document.revision { return }
+  for index in 0..arranged.count {
+    row := arranged.doc_rows[index]
+    if fold_at_start(slot.folds, row) > 0 { continue }
+    out: [160]u8
+    used: usize = 0
+    for i in 0..hints.count {
+      item := &hints.items[i]
+      if item.line != row { continue }
+      if used > 0 {
+        add_text(out[..], &used, "  ")
+      }
+      take := item.length
+      if used + take + 4 > out.len { break }
+      add_text(out[..], &used, item.label[..take])
+    }
+    if used == 0 { continue }
+    entry := &arranged.lines[arranged.rows[index]]
+    tw: i32 = 0
+    th: i32 = 0
+    if entry.text != nil {
+      _ = ttf.size(entry.text, &tw, &th)
+    }
+    hx := x + #cast(f32, tw) + typography.cell * 2.0
+    hy := y + arranged.row_y[index]
+    if hx >= right { continue }
+    chrome_text(typography, out[..used], hx, hy, false)
+  }
+}

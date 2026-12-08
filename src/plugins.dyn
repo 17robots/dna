@@ -8,8 +8,9 @@ struct PluginState {
   pending_index: usize,
   log: [8192]u8,
   log_length: usize,
-  incoming: [524288]u8,
-  edit: [65536]u8,
+  buffers_arena: *mem.Arena,
+  incoming: []u8,
+  edit: []u8,
   edit_length: usize,
   edit_target: usize,
   edit_revision: u64,
@@ -44,11 +45,28 @@ fn json_text(value: *const json.Value, key: []const u8) []const u8 {
   if !json.is_string(item) { return "" }
   return item.text
 }
+fn plugin_buffers_ensure(app: *App) bool {
+  if app.plugin_state.incoming.len != 0 { return true }
+  allocated := arena_owner.create(524288 + 65536 + 64)
+  host.small_pages(allocated.data)
+  app.plugin_state.buffers_arena = allocated
+  app.plugin_state.incoming = mem.push_bytes(allocated, 524288)
+  app.plugin_state.edit = mem.push_bytes(allocated, 65536)
+  return true
+}
 fn plugin_release(app: *App) {
   for index in 0..8 {
     if app.plugin_state.slots[index].process != nil {
       plugin_stop(app, index, "Plugins disabled.")
     }
+  }
+  if app.plugin_state.buffers_arena != nil {
+    arena_owner.release(app.plugin_state.buffers_arena)
+    app.plugin_state.buffers_arena = nil
+    empty: []u8
+    app.plugin_state.incoming = empty
+    app.plugin_state.edit = empty
+    app.plugin_state.edit_length = 0
   }
 }
 fn plugins_running(app: *App) bool {
@@ -411,6 +429,7 @@ fn plugin_message(app: *App, index: usize, source: []const u8) {
         plugin_log(app, "Plugin edit rejected while another prompt is active. Invoke again.")
         return
       }
+      if !plugin_buffers_ensure(app) { return }
       app.plugin_state.edit_length = copy_text(app.plugin_state.edit[..], replacement)
       app.plugin_state.edit_target = target
       app.plugin_state.edit_revision = revision
@@ -442,6 +461,7 @@ fn plugin_tick(app: *App) bool {
       } else {
         messages: usize = 0
         for messages < 4 && plugin.process != nil {
+          if !plugin_buffers_ensure(app) { break }
           result := plugin_read(plugin.process, &app.plugin_state.incoming[0], 524288)
           if result < 0 {
             plugin_stop(app, index, "Plugin exited or exceeded protocol limits; disabled.")
@@ -458,6 +478,7 @@ fn plugin_tick(app: *App) bool {
   return redraw
 }
 fn plugin_apply_edit(app: *App) {
+  if app.plugin_state.edit.len == 0 { return }
   slot := app.documents.slots[app.plugin_state.edit_target]
   if slot.identity != app.plugin_state.edit_identity || slot.document == nil || slot.document != app.plugin_state.edit_document || slot.document.revision != app.plugin_state.edit_revision {
     notice(app, "Buffer changed since plugin preview. Edit cancelled.")

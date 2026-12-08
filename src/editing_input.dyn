@@ -1,30 +1,959 @@
 // Shared document editing semantics for file text and explorer drafts.
-fn edit_key(app: *App, key: u32, modifiers: u16) {
-  if !app.view.insert && (modifiers & ModAlt) != 0 {
-    if key == KeyPeriod && (modifiers & ModShift) == 0 {
-      doc := app.documents.current
-      extending := app.view.extend
-      if app.prompt_state.panel == .Directory {
-        doc = app.explorer.document
-        extending = app.explorer.extend
+fn insert_newline(app: *App) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc.secondary.count > 0 || doc.cursor != doc.anchor {
+    changed(app, "\n")
+    return
+  }
+  line_begin := buffer.line_start(doc, doc.cursor)
+  indent_end := line_begin
+  for indent_end < doc.cursor {
+    ch := buffer.byte_at(doc, indent_end)
+    if ch != 32 && ch != 9 { break }
+    indent_end += 1
+  }
+  extra := false
+  scan := doc.cursor
+  for scan > line_begin {
+    scan -= 1
+    ch := buffer.byte_at(doc, scan)
+    if ch == 32 || ch == 9 { continue }
+    extra = ch == '{' || ch == '[' || ch == '('
+    break
+  }
+  out: [320]u8
+  used: usize = 0
+  out[used] = 10
+  used += 1
+  lead := indent_end - line_begin
+  if lead > 128 {
+    lead = 128
+  }
+  for index in 0..lead {
+    out[used] = buffer.byte_at(doc, line_begin + index)
+    used += 1
+  }
+  if extra {
+    if use_tabs(app) {
+      out[used] = 9
+      used += 1
+    } else {
+      step := indent_width(app)
+      if step > 16 {
+        step = 16
       }
-      repeat_find(app, doc, extending)
+      for fill in 0..step {
+        out[used] = 32
+        used += 1
+      }
+    }
+  }
+  // When auto_pairs is enabled and Enter is pressed directly between an empty
+  // bracket pair (`{}` / `[]` / `()`), split onto a dedicated indented line.
+  if app.config.auto_pairs && extra && doc.cursor > 0 && doc.cursor < doc.length {
+    prev_b := buffer.byte_at(doc, doc.cursor - 1)
+    next_b := buffer.byte_at(doc, doc.cursor)
+    if bracket_pair_open(prev_b) != 0 && bracket_pair_open(prev_b) == next_b {
+      inner_used := used
+      out[used] = 10
+      used += 1
+      for index in 0..lead {
+        out[used] = buffer.byte_at(doc, line_begin + index)
+        used += 1
+      }
+      changed(app, out[..used])
+      if doc.cursor >= used - inner_used {
+        doc.cursor -= used - inner_used
+        doc.anchor = doc.cursor
+      }
+      return
+    }
+  }
+  changed(app, out[..used])
+}
+fn auto_pair_close(ch: u8) u8 {
+  if ch == '(' { return ')' }
+  if ch == '[' { return ']' }
+  if ch == '{' { return '}' }
+  if ch == '"' { return '"' }
+  if ch == '\'' { return '\'' }
+  return 0
+}
+fn auto_pair_can_follow(doc: *const buffer.Document, pos: usize) bool {
+  if pos >= doc.length { return true }
+  b := buffer.byte_at(doc, pos)
+  return b == 32 || b == 9 || b == 10 || b == 13 || b == ')' || b == ']' || b == '}' || b == ',' || b == ';' || b == ':' || b == '.'
+}
+// Backspace in insert mode: with auto_pairs deletes an empty pair atomically;
+// on a leading-spaces-only prefix, dedents to the previous indent_width stop.
+fn insert_backspace(app: *App) {
+  target := active_target(app)
+  doc := target.doc
+  if app.config.auto_pairs && !target.explorer && doc.secondary.count == 0 && doc.cursor == doc.anchor && doc.cursor > 0 && doc.cursor < doc.length {
+    prev_b := buffer.byte_at(doc, doc.cursor - 1)
+    next_b := buffer.byte_at(doc, doc.cursor)
+    if auto_pair_close(prev_b) != 0 && auto_pair_close(prev_b) == next_b {
+      doc.anchor = doc.cursor - 1
+      doc.cursor = doc.cursor + 1
+      if !buffer.replace(doc, "") {
+        doc.cursor -= 1
+        doc.anchor = doc.cursor
+        buffer.erase_all(doc, true)
+      }
+      return
+    }
+  }
+  if !target.explorer && !use_tabs(app) && doc.secondary.count == 0 && doc.cursor == doc.anchor {
+    step := indent_width(app)
+    line_begin := buffer.line_start(doc, doc.cursor)
+    col := doc.cursor - line_begin
+    if step > 1 && col > 1 && col <= 128 {
+      only_spaces := true
+      for idx in line_begin..doc.cursor {
+        if buffer.byte_at(doc, idx) != 32 {
+          only_spaces = false
+          break
+        }
+      }
+      if only_spaces {
+        drop := col % step
+        if drop == 0 {
+          drop = step
+        }
+        if drop > col {
+          drop = col
+        }
+        if drop > 1 {
+          doc.anchor = doc.cursor - drop
+          if !buffer.replace(doc, "") {
+            doc.anchor = doc.cursor
+            buffer.erase_all(doc, true)
+          }
+          return
+        }
+      }
+    }
+  }
+  buffer.erase_all(doc, true)
+}
+// Shift the current line's leading indentation in insert mode (Shift-Tab, Vim Ctrl-t/Ctrl-d).
+fn insert_shift_line(app: *App, dedent: bool) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc.secondary.count > 0 { return }
+  line_begin := buffer.line_start(doc, doc.cursor)
+  line_finish := buffer.line_end(doc, doc.cursor)
+  saved_cursor := doc.cursor
+  saved_anchor := doc.anchor
+  if dedent {
+    remove: usize = 0
+    if line_begin < line_finish {
+      if buffer.byte_at(doc, line_begin) == 9 {
+        remove = 1
+      } else {
+        step := indent_width(app)
+        for remove < step && line_begin + remove < line_finish && buffer.byte_at(doc, line_begin + remove) == 32 {
+          remove += 1
+        }
+      }
+    }
+    if remove == 0 { return }
+    doc.anchor = line_begin
+    doc.cursor = line_begin + remove
+    if !buffer.replace(doc, "") {
+      doc.anchor = saved_anchor
+      doc.cursor = saved_cursor
+      return
+    }
+    if saved_cursor > line_begin + remove {
+      doc.cursor = saved_cursor - remove
+    } else {
+      doc.cursor = line_begin
+    }
+    if saved_anchor > line_begin + remove {
+      doc.anchor = saved_anchor - remove
+    } else {
+      doc.anchor = line_begin
+    }
+    return
+  }
+  pad: [16]u8
+  added: usize = 0
+  if use_tabs(app) {
+    pad[0] = 9
+    added = 1
+  } else {
+    added = indent_width(app)
+    if added > 16 {
+      added = 16
+    }
+    for fill in 0..added {
+      pad[fill] = 32
+    }
+  }
+  doc.anchor = line_begin
+  doc.cursor = line_begin
+  if !buffer.replace(doc, pad[..added]) {
+    doc.anchor = saved_anchor
+    doc.cursor = saved_cursor
+    return
+  }
+  doc.cursor = saved_cursor + added
+  doc.anchor = saved_anchor + added
+}
+// Move the line(s) covering the primary selection up or down by one line (Alt-Up / Alt-Down).
+fn move_lines(app: *App, down: bool) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc == nil || doc.length == 0 || doc.secondary.count > 0 { return }
+  low := buffer.start(doc)
+  high := buffer.end(doc)
+  high_adj := high
+  first_start := buffer.line_start(doc, low)
+  if high > low && high > first_start && buffer.byte_at(doc, high - 1) == 10 {
+    high_adj = high - 1
+  }
+  last_end := buffer.line_end(doc, high_adj)
+  if !down {
+    if first_start == 0 { return }
+    prev_start := buffer.line_start(doc, first_start - 1)
+    prev_len := first_start - 1 - prev_start
+    block_len := last_end - first_start
+    total := prev_len + 1 + block_len
+    mark := mem.arena_mark(app.scratch)
+    defer mem.arena_rewind(app.scratch, mark)
+    if total + 16 > mem.arena_room(app.scratch) { return }
+    out := mem.push_bytes(app.scratch, total)
+    buffer.copy_range(doc, first_start, last_end, out[..block_len])
+    out[block_len] = 10
+    buffer.copy_range(doc, prev_start, first_start - 1, out[block_len + 1..total])
+    saved_anchor := doc.anchor
+    saved_cursor := doc.cursor
+    buffer.checkpoint(doc)
+    doc.anchor = prev_start
+    doc.cursor = last_end
+    if !buffer.replace(doc, out[..total]) {
+      doc.anchor = saved_anchor
+      doc.cursor = saved_cursor
+      return
+    }
+    delta := prev_len + 1
+    doc.anchor = saved_anchor - delta
+    doc.cursor = saved_cursor - delta
+    buffer.checkpoint(doc)
+    return
+  }
+  if last_end >= doc.length { return }
+  next_start := last_end + 1
+  next_end := buffer.line_end(doc, next_start)
+  next_len := next_end - next_start
+  block_len := last_end - first_start
+  total := next_len + 1 + block_len
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  if total + 16 > mem.arena_room(app.scratch) { return }
+  out := mem.push_bytes(app.scratch, total)
+  buffer.copy_range(doc, next_start, next_end, out[..next_len])
+  out[next_len] = 10
+  buffer.copy_range(doc, first_start, last_end, out[next_len + 1..total])
+  saved_anchor := doc.anchor
+  saved_cursor := doc.cursor
+  buffer.checkpoint(doc)
+  doc.anchor = first_start
+  doc.cursor = next_end
+  if !buffer.replace(doc, out[..total]) {
+    doc.anchor = saved_anchor
+    doc.cursor = saved_cursor
+    return
+  }
+  delta := next_len + 1
+  doc.anchor = saved_anchor + delta
+  doc.cursor = saved_cursor + delta
+  buffer.checkpoint(doc)
+}
+// Duplicate the line(s) covering the primary selection above or below (Alt-Shift-Up / Alt-Shift-Down).
+fn duplicate_lines(app: *App, down: bool) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc == nil || doc.secondary.count > 0 { return }
+  low := buffer.start(doc)
+  high := buffer.end(doc)
+  high_adj := high
+  first_start := buffer.line_start(doc, low)
+  if high > low && high > first_start && buffer.byte_at(doc, high - 1) == 10 {
+    high_adj = high - 1
+  }
+  last_end := buffer.line_end(doc, high_adj)
+  block_len := last_end - first_start
+  total := block_len + 1
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  if total + 16 > mem.arena_room(app.scratch) { return }
+  out := mem.push_bytes(app.scratch, total)
+  out[0] = 10
+  if block_len > 0 {
+    buffer.copy_range(doc, first_start, last_end, out[1..total])
+  }
+  saved_anchor := doc.anchor
+  saved_cursor := doc.cursor
+  buffer.checkpoint(doc)
+  doc.anchor = last_end
+  doc.cursor = last_end
+  if !buffer.replace(doc, out[..total]) {
+    doc.anchor = saved_anchor
+    doc.cursor = saved_cursor
+    return
+  }
+  if down {
+    doc.anchor = saved_anchor + total
+    doc.cursor = saved_cursor + total
+  } else {
+    doc.anchor = saved_anchor
+    doc.cursor = saved_cursor
+  }
+  buffer.checkpoint(doc)
+}
+// Report lines, words, characters, and bytes for the active selection or full buffer (:wc).
+fn word_count_report(app: *App) {
+  doc := app.documents.current
+  if doc == nil { return }
+  low: usize = 0
+  high: usize = doc.length
+  selected := false
+  sel_low := buffer.start(doc)
+  sel_high := buffer.end(doc)
+  if sel_high > sel_low && sel_high - sel_low > 1 && (!app.config.vim_keys || app.vim.mode != .Normal) {
+    low = sel_low
+    high = sel_high
+    selected = true
+  }
+  bytes := high - low
+  lines: usize = 0
+  words: usize = 0
+  chars: usize = 0
+  in_word := false
+  chunk: [16384]u8
+  at := low
+  for at < high {
+    take := high - at
+    if take > chunk.len {
+      take = chunk.len
+    }
+    buffer.copy_range(doc, at, at + take, chunk[..take])
+    for i in 0..take {
+      b := chunk[i]
+      if (b & 192) != 128 {
+        chars += 1
+      }
+      if b == 10 {
+        lines += 1
+      }
+      is_ws := b == 32 || b == 9 || b == 10 || b == 13
+      if is_ws {
+        in_word = false
+      } else if !in_word {
+        words += 1
+        in_word = true
+      }
+    }
+    at += take
+  }
+  if bytes > 0 && buffer.byte_at(doc, high - 1) != 10 {
+    lines += 1
+  }
+  msg: [128]u8
+  used: usize = 0
+  if selected {
+    add_text(msg[..], &used, "Selection: ")
+  }
+  add_number(msg[..], &used, lines)
+  add_text(msg[..], &used, " lines, ")
+  add_number(msg[..], &used, words)
+  add_text(msg[..], &used, " words, ")
+  add_number(msg[..], &used, chars)
+  add_text(msg[..], &used, " chars (")
+  add_number(msg[..], &used, bytes)
+  add_text(msg[..], &used, " B)")
+  status_note(app, msg[..used])
+}
+// Strip trailing spaces and tabs on every line of the active document (:trim).
+fn trim_trailing_whitespace(app: *App) {
+  doc := app.documents.current
+  if doc == nil || doc.length == 0 {
+    status_note(app, "No trailing whitespace.")
+    return
+  }
+  if doc.length > 16777216 {
+    status_error(app, "Document too large for :trim.")
+    return
+  }
+  allocated := arena_owner.try_create(doc.length + 64)
+  if allocated == nil {
+    status_error(app, "Out of memory during :trim.")
+    return
+  }
+  defer arena_owner.release(allocated)
+  host.small_pages(allocated.data)
+  out := mem.push_bytes(allocated, doc.length)
+  source := buffer.all(doc)
+  used: usize = 0
+  trimmed_lines: usize = 0
+  at: usize = 0
+  for at < source.len {
+    end := at
+    for end < source.len && source[end] != 10 {
+      end += 1
+    }
+    has_cr := end > at && source[end - 1] == 13
+    content_end := end
+    if has_cr {
+      content_end -= 1
+    }
+    clean := content_end
+    for clean > at && (source[clean - 1] == 32 || source[clean - 1] == 9) {
+      clean -= 1
+    }
+    if clean < content_end {
+      trimmed_lines += 1
+    }
+    if clean > at {
+      _ = slice.copy(out[used..used + (clean - at)], source[at..clean])
+      used += clean - at
+    }
+    if has_cr {
+      out[used] = 13
+      used += 1
+    }
+    if end < source.len {
+      out[used] = 10
+      used += 1
+    }
+    at = end + 1
+  }
+  if trimmed_lines == 0 {
+    status_note(app, "No trailing whitespace.")
+    return
+  }
+  saved_cursor := doc.cursor
+  buffer.checkpoint(doc)
+  doc.secondary.count = 0
+  doc.anchor = 0
+  doc.cursor = doc.length
+  if !buffer.replace(doc, out[..used]) {
+    status_error(app, "Trim failed.")
+    return
+  }
+  if saved_cursor > doc.length {
+    saved_cursor = doc.length
+  }
+  doc.anchor = saved_cursor
+  doc.cursor = saved_cursor
+  buffer.checkpoint(doc)
+  msg: [96]u8
+  msg_len := copy_text(msg[..], "Trimmed trailing whitespace on ")
+  add_number(msg[..], &msg_len, trimmed_lines)
+  if trimmed_lines == 1 {
+    add_text(msg[..], &msg_len, " line.")
+  } else {
+    add_text(msg[..], &msg_len, " lines.")
+  }
+  status_note(app, msg[..msg_len])
+}
+struct LineSpan { start: usize, length: usize }
+fn line_span_less(src: []const u8, a: LineSpan, b: LineSpan) bool {
+  limit := a.length
+  if b.length < limit {
+    limit = b.length
+  }
+  for i in 0..limit {
+    ab := src[a.start + i]
+    bb := src[b.start + i]
+    if ab != bb { return ab < bb }
+  }
+  return a.length < b.length
+}
+fn line_span_equal(src: []const u8, a: LineSpan, b: LineSpan) bool {
+  if a.length != b.length { return false }
+  return buffer.equal(src[a.start..a.start + a.length], src[b.start..b.start + b.length])
+}
+fn line_spans_sift_down(src: []const u8, spans: []LineSpan, root_in: usize, end: usize) {
+  root := root_in
+  for root * 2 + 1 < end {
+    child := root * 2 + 1
+    swap := root
+    if line_span_less(src, spans[swap], spans[child]) {
+      swap = child
+    }
+    if child + 1 < end && line_span_less(src, spans[swap], spans[child + 1]) {
+      swap = child + 1
+    }
+    if swap == root { return }
+    tmp := spans[root]
+    spans[root] = spans[swap]
+    spans[swap] = tmp
+    root = swap
+  }
+}
+// Line transforms for selection (when spanning > 1 line) or whole buffer:
+// mode 0 = :sort-lines, mode 1 = :uniq, mode 2 = :reverse-lines.
+fn transform_lines(app: *App, mode: u8) {
+  doc := app.documents.current
+  if doc == nil || doc.length == 0 {
+    status_note(app, "Buffer is empty.")
+    return
+  }
+  if doc.length > 16777216 {
+    status_error(app, "Document too large.")
+    return
+  }
+  low: usize = 0
+  high: usize = doc.length
+  sel_low := buffer.start(doc)
+  sel_high := buffer.end(doc)
+  if sel_high > sel_low {
+    first_start := buffer.line_start(doc, sel_low)
+    high_adj := sel_high
+    if sel_high > first_start && buffer.byte_at(doc, sel_high - 1) == 10 {
+      high_adj = sel_high - 1
+    }
+    last_start := buffer.line_start(doc, high_adj)
+    if last_start > first_start {
+      low = first_start
+      high = buffer.line_end(doc, high_adj)
+      if high < doc.length && buffer.byte_at(doc, high) == 10 {
+        high += 1
+      }
+    }
+  }
+  span_len := high - low
+  if span_len == 0 { return }
+  src_arena := arena_owner.try_create(span_len + 64)
+  if src_arena == nil {
+    status_error(app, "Out of memory.")
+    return
+  }
+  defer arena_owner.release(src_arena)
+  host.small_pages(src_arena.data)
+  src := mem.push_bytes(src_arena, span_len)
+  buffer.copy_range(doc, low, high, src)
+  line_count: usize = 0
+  for i in 0..span_len {
+    if src[i] == 10 {
+      line_count += 1
+    }
+  }
+  had_newline := span_len > 0 && src[span_len - 1] == 10
+  if !had_newline {
+    line_count += 1
+  }
+  if line_count < 2 {
+    status_note(app, "Need at least 2 lines.")
+    return
+  }
+  work_arena := arena_owner.try_create(line_count * #sizeof(LineSpan) + span_len + 128)
+  if work_arena == nil {
+    status_error(app, "Out of memory.")
+    return
+  }
+  defer arena_owner.release(work_arena)
+  host.small_pages(work_arena.data)
+  spans := mem.push_array<LineSpan>(work_arena, line_count)
+  out := mem.push_bytes(work_arena, span_len + 1)
+  n: usize = 0
+  at: usize = 0
+  for at < span_len && n < line_count {
+    end := at
+    for end < span_len && src[end] != 10 {
+      end += 1
+    }
+    spans[n] = LineSpan{ start: at, length: end - at }
+    n += 1
+    at = end + 1
+  }
+  removed: usize = 0
+  out_count := n
+  if mode == 0 {
+    // Heapsort: O(N log N) worst case, zero recursion.
+    start := n / 2
+    for start > 0 {
+      start -= 1
+      line_spans_sift_down(src, spans[..n], start, n)
+    }
+    end := n
+    for end > 1 {
+      end -= 1
+      tmp := spans[end]
+      spans[end] = spans[0]
+      spans[0] = tmp
+      line_spans_sift_down(src, spans[..n], 0, end)
+    }
+  } else if mode == 1 {
+    write: usize = 0
+    for i in 0..n {
+      if write == 0 || !line_span_equal(src, spans[write - 1], spans[i]) {
+        spans[write] = spans[i]
+        write += 1
+      } else {
+        removed += 1
+      }
+    }
+    out_count = write
+  } else {
+    left: usize = 0
+    right := n - 1
+    for left < right {
+      tmp := spans[left]
+      spans[left] = spans[right]
+      spans[right] = tmp
+      left += 1
+      right -= 1
+    }
+  }
+  used: usize = 0
+  for i in 0..out_count {
+    item := spans[i]
+    if item.length > 0 {
+      _ = slice.copy(out[used..used + item.length], src[item.start..item.start + item.length])
+      used += item.length
+    }
+    if had_newline || i + 1 < out_count {
+      out[used] = 10
+      used += 1
+    }
+  }
+  buffer.checkpoint(doc)
+  doc.secondary.count = 0
+  doc.anchor = low
+  doc.cursor = high
+  if !buffer.replace(doc, out[..used]) {
+    status_error(app, "Line transform failed.")
+    return
+  }
+  doc.anchor = low
+  doc.cursor = low
+  buffer.checkpoint(doc)
+  msg: [96]u8
+  mlen: usize = 0
+  if mode == 0 {
+    mlen = copy_text(msg[..], "Sorted ")
+    add_number(msg[..], &mlen, out_count)
+    add_text(msg[..], &mlen, " lines.")
+  } else if mode == 1 {
+    if removed == 0 {
+      mlen = copy_text(msg[..], "No adjacent duplicate lines.")
+    } else {
+      mlen = copy_text(msg[..], "Removed ")
+      add_number(msg[..], &mlen, removed)
+      if removed == 1 {
+        add_text(msg[..], &mlen, " duplicate line.")
+      } else {
+        add_text(msg[..], &mlen, " duplicate lines.")
+      }
+    }
+  } else {
+    mlen = copy_text(msg[..], "Reversed ")
+    add_number(msg[..], &mlen, out_count)
+    add_text(msg[..], &mlen, " lines.")
+  }
+  status_note(app, msg[..mlen])
+}
+// Multi-cursor select next occurrence (Ctrl-n / :select-next):
+// first press on a collapsed/1-char selection selects the word under cursor;
+// subsequent presses add the next non-overlapping occurrence as a new cursor.
+fn selection_overlaps_any(doc: *const buffer.Document, start: usize, end: usize) bool {
+  p_low := buffer.start(doc)
+  p_high := buffer.end(doc)
+  if start < p_high && end > p_low { return true }
+  for i in 0..doc.secondary.count {
+    s := buffer.ordered(doc.secondary.ranges[i])
+    if start < s.cursor && end > s.anchor { return true }
+  }
+  return false
+}
+fn find_literal_next(doc: *const buffer.Document, needle: []const u8, from: usize, limit: usize) usize {
+  if needle.len == 0 || limit < needle.len || from + needle.len > limit { return doc.length + 1 }
+  first := needle[0]
+  at := from
+  stop := limit - needle.len
+  for at <= stop {
+    if buffer.byte_at(doc, at) == first {
+      matched := true
+      for j in 1..needle.len {
+        if buffer.byte_at(doc, at + j) != needle[j] {
+          matched = false
+          break
+        }
+      }
+      if matched && !selection_overlaps_any(doc, at, at + needle.len) { return at }
+    }
+    at += 1
+  }
+  return doc.length + 1
+}
+fn select_next_occurrence(app: *App) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc == nil || doc.length == 0 { return }
+  low := buffer.start(doc)
+  high := buffer.end(doc)
+  if doc.secondary.count == 0 && high <= low + 1 {
+    head := buffer.head(doc)
+    if head < doc.length && word_byte(buffer.byte_at(doc, head)) {
+      w_start := head
+      for w_start > 0 && word_byte(buffer.byte_at(doc, w_start - 1)) {
+        w_start -= 1
+      }
+      w_end := head + 1
+      for w_end < doc.length && word_byte(buffer.byte_at(doc, w_end)) {
+        w_end += 1
+      }
+      if w_end > w_start {
+        buffer.checkpoint(doc)
+        doc.anchor = w_start
+        doc.cursor = w_end
+        target.extend.* = false
+        return
+      }
+    }
+  }
+  if high <= low { return }
+  if doc.secondary.count + 1 >= buffer.SelectionCapacity {
+    status_note(app, "Maximum cursors reached.")
+    return
+  }
+  needle_len := high - low
+  if needle_len > 256 {
+    status_error(app, "Selection too long for select-next.")
+    return
+  }
+  needle: [256]u8
+  buffer.copy_range(doc, low, high, needle[..needle_len])
+  found := find_literal_next(doc, needle[..needle_len], high, doc.length)
+  if found > doc.length {
+    wrap_limit := low + needle_len
+    if wrap_limit > doc.length {
+      wrap_limit = doc.length
+    }
+    found = find_literal_next(doc, needle[..needle_len], 0, wrap_limit)
+  }
+  if found > doc.length {
+    status_note(app, "All occurrences selected.")
+    return
+  }
+  buffer.checkpoint(doc)
+  doc.secondary.ranges[doc.secondary.count] = buffer.Selection{ anchor: doc.anchor, cursor: doc.cursor }
+  doc.secondary.count += 1
+  doc.anchor = found
+  doc.cursor = found + needle_len
+  target.extend.* = false
+}
+// Insert text in file insert mode, auto-dedenting closing brackets and handling
+// optional auto_pairs (skip-over closing delimiter or insert matching pair).
+fn insert_typed_text(app: *App, text: []const u8) {
+  target := active_target(app)
+  doc := target.doc
+  if !target.explorer && !snippet_valid(app) && text.len == 1 && doc.secondary.count == 0 && doc.cursor == doc.anchor {
+    ch := text[0]
+    if app.config.auto_pairs {
+      // Skip over an existing closing delimiter directly under the caret.
+      if (ch == ')' || ch == ']' || ch == '}' || ch == '"' || ch == '\'') && doc.cursor < doc.length && buffer.byte_at(doc, doc.cursor) == ch {
+        doc.cursor += 1
+        doc.anchor = doc.cursor
+        return
+      }
+      // Auto-close opening brackets/quotes when followed by whitespace/delimiter/EOL.
+      close_ch := auto_pair_close(ch)
+      if close_ch != 0 && auto_pair_can_follow(doc, doc.cursor) {
+        allow := true
+        if ch == '"' || ch == '\'' {
+          if doc.cursor > 0 {
+            prev := buffer.byte_at(doc, doc.cursor - 1)
+            if word_byte(prev) || prev == '\\' || prev == ch {
+              allow = false
+            }
+          }
+        }
+        if allow {
+          pair: [2]u8 = [ch, close_ch]
+          changed(app, pair[..])
+          if doc.cursor > 0 {
+            doc.cursor -= 1
+            doc.anchor = doc.cursor
+          }
+          return
+        }
+      }
+    }
+    open_ch := bracket_pair_close(ch)
+    if open_ch != 0 {
+      line_begin := buffer.line_start(doc, doc.cursor)
+      cur_indent := doc.cursor - line_begin
+      if cur_indent > 0 && cur_indent <= 128 {
+        only_ws := true
+        for idx in line_begin..doc.cursor {
+          b := buffer.byte_at(doc, idx)
+          if b != 32 && b != 9 {
+            only_ws = false
+            break
+          }
+        }
+        if only_ws {
+          out: [132]u8
+          used: usize = 0
+          matched := find_enclosing_opener(doc, doc.cursor, open_ch, ch, true)
+          if matched.found {
+            open_line := buffer.line_start(doc, matched.open_pos)
+            if open_line < line_begin {
+              open_indent := open_line
+              for open_indent < doc.length {
+                b := buffer.byte_at(doc, open_indent)
+                if b != 32 && b != 9 { break }
+                open_indent += 1
+              }
+              want := open_indent - open_line
+              if want < cur_indent {
+                for idx in 0..want {
+                  out[used] = buffer.byte_at(doc, open_line + idx)
+                  used += 1
+                }
+                out[used] = ch
+                used += 1
+                doc.anchor = line_begin
+                if !buffer.replace(doc, out[..used]) {
+                  doc.anchor = doc.cursor
+                  changed(app, text)
+                }
+                return
+              }
+            }
+          } else {
+            strip: usize = 1
+            if buffer.byte_at(doc, doc.cursor - 1) != 9 {
+              step := indent_width(app)
+              strip = 0
+              for strip < step && strip < cur_indent && buffer.byte_at(doc, doc.cursor - 1 - strip) == 32 {
+                strip += 1
+              }
+            }
+            if strip > 0 {
+              doc.anchor = doc.cursor - strip
+              if !buffer.replace(doc, text) {
+                doc.anchor = doc.cursor
+                changed(app, text)
+              }
+              return
+            }
+          }
+        }
+      }
+    }
+  }
+  changed(app, text)
+}
+fn open_line_smart(app: *App, above: bool, count: usize) bool {
+  target := active_target(app)
+  doc := target.doc
+  if count != 1 || target.explorer || doc.secondary.count > 0 {
+    return buffer.open_lines_count(doc, above, count)
+  }
+  head := buffer.head(doc)
+  line_begin := buffer.line_start(doc, head)
+  line_finish := buffer.line_end(doc, head)
+  indent_end := line_begin
+  for indent_end < line_finish {
+    b := buffer.byte_at(doc, indent_end)
+    if b != 32 && b != 9 { break }
+    indent_end += 1
+  }
+  lead := indent_end - line_begin
+  if lead > 128 {
+    lead = 128
+  }
+  extra := false
+  if !above {
+    scan := line_finish
+    for scan > line_begin {
+      scan -= 1
+      b := buffer.byte_at(doc, scan)
+      if b == 32 || b == 9 { continue }
+      extra = b == '{' || b == '[' || b == '('
+      break
+    }
+  }
+  out: [160]u8
+  used: usize = 0
+  if !above {
+    out[used] = 10
+    used += 1
+  }
+  for idx in 0..lead {
+    out[used] = buffer.byte_at(doc, line_begin + idx)
+    used += 1
+  }
+  if extra {
+    if use_tabs(app) {
+      out[used] = 9
+      used += 1
+    } else {
+      step := indent_width(app)
+      if step > 16 {
+        step = 16
+      }
+      for fill in 0..step {
+        out[used] = 32
+        used += 1
+      }
+    }
+  }
+  if above {
+    out[used] = 10
+    used += 1
+  }
+  buffer.checkpoint(doc)
+  point := line_finish
+  if above {
+    point = line_begin
+  }
+  doc.anchor = point
+  doc.cursor = point
+  if !buffer.replace(doc, out[..used]) { return false }
+  if above {
+    doc.cursor -= 1
+    doc.anchor = doc.cursor
+  }
+  return true
+}
+fn edit_key(app: *App, key: u32, modifiers: u16) {
+  target := active_target(app)
+  doc := target.doc
+  if (modifiers & ModAlt) != 0 && (modifiers & ModCtrl) == 0 && (key == KeyUp || key == KeyDown) {
+    if (modifiers & ModShift) != 0 {
+      duplicate_lines(app, key == KeyDown)
+    } else {
+      move_lines(app, key == KeyDown)
+    }
+    return
+  }
+  if !target.insert.* && (modifiers & ModAlt) != 0 {
+    if key == KeyPeriod && (modifiers & ModShift) == 0 {
+      repeat_find(app, doc, target.extend.*)
       return
     }
     if key == KeyMinus || key == KeyUnderscore {
-      buffer.merge_selections(app.documents.current, key == KeyUnderscore || (modifiers & ModShift) != 0)
+      buffer.merge_selections(doc, key == KeyUnderscore || (modifiers & ModShift) != 0)
       return
     }
     if key == KeyColon || (key == KeySemicolon && (modifiers & ModShift) != 0) {
-      buffer.forward_selections(app.documents.current)
+      buffer.forward_selections(doc)
       return
     }
   }
-  if !app.view.insert && (modifiers & ModAlt) != 0 && (modifiers & ModCtrl) == 0 && (key == KeyA && (modifiers & ModShift) == 0 || key == KeyI && (modifiers & ModShift) != 0) && app.prompt_state.panel != .Directory {
+  if !target.insert.* && (modifiers & ModAlt) != 0 && (modifiers & ModCtrl) == 0 && (key == KeyA && (modifiers & ModShift) == 0 || key == KeyI && (modifiers & ModShift) != 0) && !target.explorer {
     syntax_select_all(app, key == KeyI)
     return
   }
-  if !app.view.insert && (modifiers & ModAlt) != 0 && (key == KeyO || key == KeyI || key == KeyP || key == KeyN) {
+  if !target.insert.* && (modifiers & ModAlt) != 0 && (key == KeyO || key == KeyI || key == KeyP || key == KeyN) {
     mode: u32 = 0
     if key == KeyI {
       mode = 1
@@ -36,44 +965,44 @@ fn edit_key(app: *App, key: u32, modifiers: u16) {
     syntax_selection(app, mode)
     return
   }
-  if !app.view.insert && key == KeyC && (modifiers & ModShift) != 0 {
-    buffer.checkpoint(app.documents.current)
+  if !target.insert.* && key == KeyC && (modifiers & ModShift) != 0 {
+    buffer.checkpoint(doc)
     copies := app.input_state.repeat_count
     if copies == 0 {
       copies = 1
     }
     app.input_state.repeat_count = 0
     for copied in 0..copies {
-      if !buffer.add_cursor(app.documents.current, (modifiers & ModAlt) == 0) { break }
+      if !buffer.add_cursor(doc, (modifiers & ModAlt) == 0) { break }
     }
     return
   }
-  if !app.view.insert && key == KeyComma && (modifiers & ModShift) == 0 {
-    if (modifiers & ModAlt) != 0 && app.documents.current.secondary.count > 0 {
-      app.documents.current.secondary.count -= 1
-      remaining := app.documents.current.secondary.ranges[app.documents.current.secondary.count]
-      app.documents.current.cursor = remaining.cursor
-      app.documents.current.anchor = remaining.anchor
+  if !target.insert.* && key == KeyComma && (modifiers & ModShift) == 0 {
+    if (modifiers & ModAlt) != 0 && doc.secondary.count > 0 {
+      doc.secondary.count -= 1
+      remaining := doc.secondary.ranges[doc.secondary.count]
+      doc.cursor = remaining.cursor
+      doc.anchor = remaining.anchor
     } else {
-      app.documents.current.secondary.count = 0
+      doc.secondary.count = 0
     }
     return
   }
-  if !app.view.insert && (key == KeyI || key == KeyA) && (modifiers & ModShift) != 0 {
-    buffer.checkpoint(app.documents.current)
-    buffer.insert_line_positions(app.documents.current, key == KeyA)
-    app.view.insert = true
-    app.view.extend = false
+  if !target.insert.* && (key == KeyI || key == KeyA) && (modifiers & ModShift) != 0 {
+    buffer.checkpoint(doc)
+    buffer.insert_line_positions(doc, key == KeyA)
+    target.insert.* = true
+    target.extend.* = false
     return
   }
-  if !app.view.insert && (key == KeyI || key == KeyA) && (modifiers & ModShift) == 0 && app.documents.current.secondary.count > 0 {
-    buffer.checkpoint(app.documents.current)
-    buffer.insert_positions(app.documents.current, key == KeyA)
-    app.view.insert = true
-    app.view.extend = false
+  if !target.insert.* && (key == KeyI || key == KeyA) && (modifiers & ModShift) == 0 && doc.secondary.count > 0 {
+    buffer.checkpoint(doc)
+    buffer.insert_positions(doc, key == KeyA)
+    target.insert.* = true
+    target.extend.* = false
     return
   }
-  if !app.view.insert && (modifiers & ModShift) == 0 && key >= Key0 && key <= Key9 && (key != Key0 || app.input_state.repeat_count > 0) {
+  if !target.insert.* && (modifiers & ModShift) == 0 && key >= Key0 && key <= Key9 && (key != Key0 || app.input_state.repeat_count > 0) {
     app.input_state.repeat_count = app.input_state.repeat_count * 10 + (key - 48)
     if app.input_state.repeat_count > 999 {
       app.input_state.repeat_count = 999
@@ -86,27 +1015,27 @@ fn edit_key(app: *App, key: u32, modifiers: u16) {
   if count == 0 {
     count = 1
   }
-  if !app.view.insert && key == KeyO && (modifiers & ModAlt) == 0 {
-    if !buffer.open_lines_count(app.documents.current, (modifiers & ModShift) != 0, count) {
+  if !target.insert.* && key == KeyO && (modifiers & ModAlt) == 0 {
+    if !open_line_smart(app, (modifiers & ModShift) != 0, count) {
       notice(app, "Opening lines exceeds document capacity.")
       return
     }
-    app.view.insert = true
-    app.view.extend = false
+    target.insert.* = true
+    target.extend.* = false
     return
   }
-  if !app.view.insert && (key == KeyLeftParen || key == KeyRightParen || ((modifiers & ModShift) != 0 && (key == Key9 || key == Key0))) {
+  if !target.insert.* && (key == KeyLeftParen || key == KeyRightParen || ((modifiers & ModShift) != 0 && (key == Key9 || key == Key0))) {
     backward := key == KeyLeftParen || key == Key9
     if (modifiers & ModAlt) != 0 {
-      if !buffer.rotate_contents(app.documents.current, backward, count) {
+      if !buffer.rotate_contents(doc, backward, count) {
         notice(app, "Cannot rotate overlapping selections or allocate rotation storage.")
       }
     } else {
-      buffer.rotate_selections(app.documents.current, backward, count)
+      buffer.rotate_selections(doc, backward, count)
     }
     return
   }
-  if !app.view.insert && (key == KeyF || key == KeyT || key == KeyR) && (modifiers & ModAlt) == 0 {
+  if !target.insert.* && (key == KeyF || key == KeyT || key == KeyR) && (modifiers & ModAlt) == 0 {
     app.input_state.pending = 1
     if key == KeyT {
       app.input_state.pending = 3
@@ -125,76 +1054,77 @@ fn edit_key(app: *App, key: u32, modifiers: u16) {
     app.input_state.pending_count = count
     return
   }
-  if !app.view.insert && key == KeyG && (modifiers & ModShift) != 0 {
+  if !target.insert.* && key == KeyG && (modifiers & ModShift) != 0 {
     jump_push(app)
-    destination := app.documents.current.length
+    destination := doc.length
     if counted {
-      destination = buffer.line_position(app.documents.current, count)
+      destination = buffer.line_position(doc, count)
     }
-    buffer.move_to(app.documents.current, destination, app.view.extend)
+    buffer.move_to(doc, destination, target.extend.*)
     return
   }
-  if !app.view.insert && key == KeyEquals && (modifiers & (ModShift | ModCtrl | ModAlt)) == 0 && app.prompt_state.panel == .None {
+  if !target.insert.* && key == KeyEquals && (modifiers & (ModShift | ModCtrl | ModAlt)) == 0 && !target.explorer {
     format_start(app, false, "")
     return
   }
-  if !app.view.insert && (key == KeyGreater || key == KeyLess || ((key == KeyPeriod || key == KeyComma) && (modifiers & ModShift) != 0)) {
-    if !buffer.indent_lines_by(app.documents.current, key == KeyLess || key == KeyComma, count, indent_width(app), use_tabs(app)) {
+  if !target.insert.* && (key == KeyGreater || key == KeyLess || ((key == KeyPeriod || key == KeyComma) && (modifiers & ModShift) != 0)) {
+    if !buffer.indent_lines_by(doc, key == KeyLess || key == KeyComma, count, indent_width(app), use_tabs(app)) {
       notice(app, "Indentation exceeds document capacity.")
     }
     return
   }
   repeatable := key == KeyW || key == KeyB || key == KeyE || key == KeyH || key == KeyJ || key == KeyK || key == KeyL || key == KeyX
-  if !repeatable || app.view.insert {
+  if !repeatable || target.insert.* {
     count = 1
   }
-  original := app.documents.current.cursor
-  extending := app.view.extend
+  original := doc.cursor
+  extending := target.extend.*
   secondary_origins: [31]usize
   step: usize = 0
   for step < count {
     edit_key_once(app, key, modifiers)
     if step == 0 && !extending && (key == KeyW || key == KeyB || key == KeyE) {
-      original = app.documents.current.anchor
+      original = doc.anchor
     }
     movement := key == KeyH || key == KeyJ || key == KeyK || key == KeyL || key == KeyW || key == KeyB || key == KeyE || key == KeyX || key == KeyV || key == KeySemicolon || key == KeyUnderscore || (key == KeyMinus && (modifiers & ModShift) != 0) || key == Key0 || key == KeyDollar || (key == Key4 && (modifiers & ModShift) != 0) || (key >= KeyHome && key <= KeyUp)
     if movement && !(key == KeyJ && (modifiers & ModShift) != 0) {
-      primary := buffer.Selection{ cursor: app.documents.current.cursor, anchor: app.documents.current.anchor }
-      primary_extend := app.view.extend
-      for index in 0..app.documents.current.secondary.count {
-        selection := app.documents.current.secondary.ranges[index]
-        app.documents.current.cursor = selection.cursor
-        app.documents.current.anchor = selection.anchor
+      primary := buffer.Selection{ cursor: doc.cursor, anchor: doc.anchor }
+      primary_extend := target.extend.*
+      for index in 0..doc.secondary.count {
+        selection := doc.secondary.ranges[index]
+        doc.cursor = selection.cursor
+        doc.anchor = selection.anchor
         if key == KeyV {
-          app.view.extend = !primary_extend
+          target.extend.* = !primary_extend
         }
         edit_key_once(app, key, modifiers)
         if !extending && (key == KeyW || key == KeyB || key == KeyE) {
           if step == 0 {
-            secondary_origins[index] = app.documents.current.anchor
+            secondary_origins[index] = doc.anchor
           } else {
-            app.documents.current.anchor = secondary_origins[index]
+            doc.anchor = secondary_origins[index]
           }
         }
-        app.documents.current.secondary.ranges[index] = buffer.Selection{ cursor: app.documents.current.cursor, anchor: app.documents.current.anchor }
+        doc.secondary.ranges[index] = buffer.Selection{ cursor: doc.cursor, anchor: doc.anchor }
       }
-      app.documents.current.cursor = primary.cursor
-      app.documents.current.anchor = primary.anchor
-      app.view.extend = primary_extend
+      doc.cursor = primary.cursor
+      doc.anchor = primary.anchor
+      target.extend.* = primary_extend
     }
     step += 1
     if key == KeyW || key == KeyB || key == KeyE {
       if !extending {
-        app.documents.current.anchor = original
+        doc.anchor = original
       }
     }
   }
 }
 fn edit_key_once(app: *App, key: u32, modifiers: u16) {
-  doc := app.documents.current
+  target := active_target(app)
+  doc := target.doc
   shift := (modifiers & ModShift) != 0
-  extend := app.view.extend || shift
-  if !app.view.insert && (key == KeyH || key == KeyL || key == KeyJ || key == KeyK || (key >= KeyRight && key <= KeyUp)) && !(shift && (key == KeyJ || key == KeyK)) {
+  extend := target.extend.* || shift
+  if !target.insert.* && (key == KeyH || key == KeyL || key == KeyJ || key == KeyK || (key >= KeyRight && key <= KeyUp)) && !(shift && (key == KeyJ || key == KeyK)) {
     buffer.checkpoint(doc)
     if key == KeyJ || key == KeyK || key == KeyDown || key == KeyUp {
       buffer.select_vertical_visual(doc, key == KeyJ || key == KeyDown, extend, indent_width(app))
@@ -209,31 +1139,31 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
     }
     return
   }
-  if !app.view.insert && (key == KeyHome || key == KeyEnd || key == Key0 || key == KeyDollar || (key == Key4 && shift)) {
+  if !target.insert.* && (key == KeyHome || key == KeyEnd || key == Key0 || key == KeyDollar || (key == Key4 && shift)) {
     line_key: u32 = KeyH
     if key == KeyEnd || key == KeyDollar || key == Key4 {
       line_key = KeyL
     }
-    goto_motion(doc, line_key, 0, app.view.extend)
+    goto_motion(doc, line_key, 0, target.extend.*)
     return
   }
-  if !app.view.insert && key == KeyJ && shift && (modifiers & ModAlt) != 0 && doc == app.documents.current {
+  if !target.insert.* && key == KeyJ && shift && (modifiers & ModAlt) != 0 && !target.explorer {
     join_select_spaces(app)
     return
   }
-  if !app.view.insert && key == KeyJ && shift {
+  if !target.insert.* && key == KeyJ && shift {
     buffer.join_lines(doc)
     return
   }
-  if !app.view.insert && key == KeyX && shift {
+  if !target.insert.* && key == KeyX && shift {
     buffer.extend_line_above(doc)
     return
   }
-  if !app.view.insert && (key == KeyUnderscore || (key == KeyMinus && shift)) {
+  if !target.insert.* && (key == KeyUnderscore || (key == KeyMinus && shift)) {
     buffer.trim_selection(doc)
     return
   }
-  if !app.view.insert && (key == KeyTilde || key == KeyGrave) {
+  if !target.insert.* && (key == KeyTilde || key == KeyGrave) {
     mode: u8 = 0
     if key == KeyGrave && !shift {
       mode = 1
@@ -244,18 +1174,38 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
     buffer.change_case(doc, mode)
     return
   }
-  if key == KeyLeft || (!app.view.insert && key == KeyH) {
+  if key == KeyLeft || (!target.insert.* && key == KeyH) {
     buffer.checkpoint(doc)
     buffer.move_to(doc, buffer.previous(doc, doc.cursor), extend)
-  } else if key == KeyRight || (!app.view.insert && key == KeyL) {
+  } else if key == KeyRight || (!target.insert.* && key == KeyL) {
     buffer.checkpoint(doc)
     buffer.move_to(doc, buffer.next(doc, doc.cursor), extend)
-  } else if key == KeyUp || (!app.view.insert && key == KeyK) {
+  } else if key == KeyUp || (!target.insert.* && key == KeyK) {
     buffer.checkpoint(doc)
     buffer.vertical_visual(doc, false, extend, indent_width(app))
-  } else if key == KeyDown || (!app.view.insert && key == KeyJ) {
+    if !target.explorer && app.documents.count > 0 {
+      folds := app.documents.slots[app.documents.active].folds
+      if folds != nil && folds.count > 0 {
+        for fold_hidden(folds, buffer.row_at(doc, buffer.head(doc))) {
+          before := doc.cursor
+          buffer.vertical_visual(doc, false, extend, indent_width(app))
+          if doc.cursor == before { break }
+        }
+      }
+    }
+  } else if key == KeyDown || (!target.insert.* && key == KeyJ) {
     buffer.checkpoint(doc)
     buffer.vertical_visual(doc, true, extend, indent_width(app))
+    if !target.explorer && app.documents.count > 0 {
+      folds := app.documents.slots[app.documents.active].folds
+      if folds != nil && folds.count > 0 {
+        for fold_hidden(folds, buffer.row_at(doc, buffer.head(doc))) {
+          before := doc.cursor
+          buffer.vertical_visual(doc, true, extend, indent_width(app))
+          if doc.cursor == before { break }
+        }
+      }
+    }
   } else if key == KeyHome {
     buffer.move_to(doc, buffer.line_start(doc, doc.cursor), extend)
   } else if key == KeyEnd {
@@ -265,14 +1215,18 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
     for count in 0..20 {
       buffer.vertical_visual(doc, key == KeyPageDown, extend, indent_width(app))
     }
-  } else if app.view.insert {
+  } else if target.insert.* {
     if key == KeyBackspace {
-      buffer.erase_all(doc, true)
+      insert_backspace(app)
     } else if key == KeyDelete {
       buffer.erase_all(doc, false)
     } else if key == KeyReturn {
-      changed(app, "\n")
+      insert_newline(app)
     } else if key == KeyTab {
+      if shift {
+        insert_shift_line(app, true)
+        return
+      }
       if use_tabs(app) {
         changed(app, "\t")
         return
@@ -292,11 +1246,11 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
     } else if key == KeyE {
       direction = 2
     }
-    buffer.word(doc, direction, shift, app.view.extend)
+    buffer.word(doc, direction, shift, target.extend.*)
   } else if key == KeyPercent || (key == Key5 && shift) {
     doc.anchor = 0
     doc.cursor = doc.length
-    app.view.extend = true
+    target.extend.* = true
   } else if key == KeySemicolon {
     if (modifiers & ModAlt) != 0 {
       saved := doc.anchor
@@ -304,12 +1258,12 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
       doc.cursor = saved
     } else {
       buffer.select_to(doc, buffer.head(doc), false)
-      app.view.extend = false
+      target.extend.* = false
     }
   } else if key == Key0 {
-    buffer.move_to(doc, buffer.line_start(doc, doc.cursor), app.view.extend)
+    buffer.move_to(doc, buffer.line_start(doc, doc.cursor), target.extend.*)
   } else if key == KeyDollar || (key == Key4 && shift) {
-    buffer.move_to(doc, buffer.line_end(doc, doc.cursor), app.view.extend)
+    buffer.move_to(doc, buffer.line_end(doc, doc.cursor), target.extend.*)
   } else if key == KeyI {
     position := buffer.start(doc)
     if shift {
@@ -317,8 +1271,8 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
     }
     buffer.move_to(doc, position, false)
     buffer.checkpoint(doc)
-    app.view.insert = true
-    app.view.extend = false
+    target.insert.* = true
+    target.extend.* = false
   } else if key == KeyA {
     position_after := buffer.end(doc)
     if doc.cursor == doc.anchor {
@@ -329,18 +1283,18 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
     }
     buffer.move_to(doc, position_after, false)
     buffer.checkpoint(doc)
-    app.view.insert = true
-    app.view.extend = false
+    target.insert.* = true
+    target.extend.* = false
   } else if key == KeyO {
     if !buffer.open_lines(doc, shift) {
       notice(app, "Opening lines exceeds document capacity.")
       return
     }
-    app.view.insert = true
-    app.view.extend = false
+    target.insert.* = true
+    target.extend.* = false
   } else if key == KeyV {
-    app.view.extend = !app.view.extend
-    if app.view.extend {
+    target.extend.* = !target.extend.*
+    if target.extend.* {
       buffer.select_current(doc)
     }
   } else if key == KeyX {
@@ -369,9 +1323,9 @@ fn edit_key_once(app: *App, key: u32, modifiers: u16) {
     if key != KeyC {
       buffer.checkpoint(doc)
     }
-    app.view.extend = false
+    target.extend.* = false
     if key == KeyC {
-      app.view.insert = true
+      target.insert.* = true
     }
   } else if key == KeyU {
     if shift {

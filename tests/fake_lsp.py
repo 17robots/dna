@@ -30,7 +30,7 @@ while True:
         key,value=line.decode().split(':',1);headers[key.lower()]=value.strip()
     message=json.loads(sys.stdin.buffer.read(int(headers['content-length'])))
     method=message.get('method');params=message.get('params',{});ident=message.get('id')
-    if method=='initialize':initialize_params=params;result={'capabilities':{'positionEncoding':'utf-16','textDocumentSync':{'openClose':True,'change':2,'save':{'includeText':True}},'completionProvider':{'triggerCharacters':['/', '😀']},'hoverProvider':True,'definitionProvider':True,'referencesProvider':True,'renameProvider':True,'codeActionProvider':True}}
+    if method=='initialize':initialize_params=params;result={'capabilities':{'positionEncoding':'utf-16','textDocumentSync':{'openClose':True,'change':2,'save':{'includeText':True}},'completionProvider':{'triggerCharacters':['/', '😀']},'hoverProvider':True,'definitionProvider':True,'referencesProvider':True,'renameProvider':True,'codeActionProvider':True,'documentFormattingProvider':True,'inlayHintProvider':True}}
     elif method in ('textDocument/didOpen','textDocument/didChange'):
         doc=params['textDocument'];uri=doc['uri'];versions[uri]=doc['version']
         if method.endswith('didOpen'):texts[uri]=doc['text']
@@ -58,6 +58,7 @@ while True:
         assert params['options']['tabSize'] > 0
         result=[edit('formatted')]
     elif method=='textDocument/hover':result={'contents':{'kind':'markdown','value':'**fixture hover**'}}
+    elif method=='textDocument/inlayHint':result=[{'position':{'line':0,'character':0},'label':': Str','kind':1}]
     elif method=='textDocument/documentSymbol':
         # Nested DocumentSymbols: every line naming 'fn NAME' becomes a symbol,
         # and lines naming 'method NAME' become its children.
@@ -95,9 +96,10 @@ while True:
     elif method=='textDocument/rename':result={'changes':{params['textDocument']['uri']:[edit(params['newName'])]}}
     elif method=='textDocument/codeAction':
         uri=params['textDocument']['uri']
-        result=[{'title':'Fixture fix','edit':{'changes':{uri:[edit('fixed')]}}},
-                {'title':'Resolve fixture','data':{'uri':uri}},
-                {'title':'Execute fixture','command':'fixture.apply','arguments':[uri]}]
+        assert isinstance(params.get('context',{}).get('diagnostics'), list)
+        result=[{'title':'Fixture fix','disabled':None,'edit':{'changes':{uri:[edit('fixed')]}}},
+                {'title':'Resolve fixture','disabled':None,'edit':None,'data':{'uri':uri}},
+                {'title':'Execute fixture','disabled':None,'edit':None,'command':'fixture.apply','arguments':[uri]}]
     elif method=='codeAction/resolve':result=dict(params,edit={'changes':{params['data']['uri']:[edit('resolved')]}})
     elif method=='workspace/executeCommand':
         assert params['command']=='fixture.apply'

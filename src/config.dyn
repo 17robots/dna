@@ -79,8 +79,13 @@ fn config_location(app: *App) {
   add_text(app.configuration.path[..], &app.configuration.path_length, "/dna/config.dcf")
   dcf_meta := files.metadata(app.configuration.path[..app.configuration.path_length]) catch fs.Metadata{}
   if (dcf_meta.mode & 61440) == 32768 { return }
-  app.configuration.path_length = base_length
-  add_text(app.configuration.path[..], &app.configuration.path_length, "/dna/config.toml")
+  toml_path: [4096]u8
+  toml_length := copy_text(toml_path[..], app.configuration.path[..base_length])
+  add_text(toml_path[..], &toml_length, "/dna/config.toml")
+  toml_meta := files.metadata(toml_path[..toml_length]) catch fs.Metadata{}
+  if (toml_meta.mode & 61440) == 32768 {
+    app.configuration.path_length = copy_text(app.configuration.path[..], toml_path[..toml_length])
+  }
 }
 
 struct PreparedConfig {
@@ -89,6 +94,42 @@ struct PreparedConfig {
   error_line: usize,
 }
 
+// Pre-read font path, family, size, and line height from global config before
+// creating the initial font so startup does not open a fallback font only to
+// discard and reopen the user's configured font immediately afterward.
+fn startup_font_preference(app: *App, font_path: []u8, points: *f32, line_height: *f32) bool {
+  env_configured := load_configured_font_path(font_path)
+  if app.configuration.path_length == 0 { return env_configured }
+  path := app.configuration.path[..app.configuration.path_length]
+  meta := files.metadata(path) catch fs.Metadata{}
+  if (meta.mode & 61440) != 32768 { return env_configured }
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  read := fs.read_all(app.scratch, path, 16384) catch { return env_configured }
+  prepared := config_prepare_source(app, path, read)
+  if !prepared.ok { return env_configured }
+  parsed := scratch_settings(app)
+  settings.defaults(parsed)
+  layer := settings.Layer{}
+  if !settings.parse_layer(prepared.text, parsed, &layer) { return env_configured }
+  points.* = parsed.font_size
+  line_height.* = parsed.line_height
+  if env_configured { return true }
+  if parsed.font.len > 0 {
+    expanded: [4096]u8
+    resolved := expand_home(parsed.font, expanded[..])
+    if resolved.len > 0 && resolved.len < font_path.len {
+      _ = copy_text(font_path, resolved)
+      return true
+    }
+  }
+  if parsed.font_family.len > 0 {
+    family: [257]u8
+    _ = copy_text(family[..], parsed.font_family)
+    if match_system_font(&family[0], &font_path[0], font_path.len) != 0 { return true }
+  }
+  return false
+}
 fn config_prepare_source(app: *App, path: []const u8, raw: []const u8) PreparedConfig {
   if raw.len == 0 || !settings.is_dcf_path(path) { return PreparedConfig{ ok: true, text: raw } }
   normalized := mem.push_bytes(app.scratch, 32768)
@@ -327,7 +368,7 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
   if replacement != nil {
     terminal_fonts_changed(app)
     pane_text_font(typography, replacement)
-    if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) || !ttf.set_font(typography.syntax_text, replacement) {
+    if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) {
       #panic("font replacement failed")
     }
     release_config_font(typography)
@@ -444,6 +485,7 @@ fn font_picker(app: *App) {
     notice(app, "TUI fonts and size are set in your terminal emulator. Choose a Nerd Font there for icons.")
     return
   }
+  if !resource_list_ensure(app) { return }
   app.resource_state.font_list_length = system_fonts(&app.resource_state.font_list[0], 65536)
   app.resource_state.kind = .None
   app.resource_state.fonts = true
@@ -467,7 +509,7 @@ fn font_select(app: *App, typography: *Typography, path: []const u8) {
   }
   terminal_fonts_changed(app)
   pane_text_font(typography, replacement)
-  if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) || !ttf.set_font(typography.syntax_text, replacement) {
+  if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) {
     #panic("font replacement failed")
   }
   release_config_font(typography)
@@ -617,8 +659,6 @@ fn configured_key(app: *App, typography: *Typography, key: u32, modifiers: u16) 
   if app.binding_state.bypass || binding_replaying_mapping(app) || vim_replaying(app) {
     return false
   }
-  explorer_borrow := explorer_vim_begin(app)
-  defer explorer_vim_finish(app, typography, &explorer_borrow)
   scope := binding_scope(app)
   state := &app.binding_state
   if state.count > 0 && scope != state.scope {
@@ -748,11 +788,7 @@ fn binding_run(app: *App, typography: *Typography, index: usize) {
   app.prompt_state.panel = .Commands
   app.prompt_state.length = copy_text(app.prompt_state.text[..], command)
   app.prompt_state.selected = 0
-  if app.explorer.vim_borrowed {
-    app.explorer.dispatch_pending = 2
-  } else {
-    command_execute(app, typography)
-  }
+  command_execute(app, typography)
 }
 fn cleanup_config_fonts(typography: *Typography) {
   release_pane_text(typography)
@@ -763,7 +799,6 @@ fn cleanup_config_fonts(typography: *Typography) {
     _ = ttf.set_font(typography.directory_text, typography.original_font)
     _ = ttf.set_font(typography.primary_caret, typography.original_font)
     _ = ttf.set_font(typography.preview_text, typography.original_font)
-    _ = ttf.set_font(typography.syntax_text, typography.original_font)
   }
   release_config_font(typography)
 }
