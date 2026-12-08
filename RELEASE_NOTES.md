@@ -1,3 +1,29 @@
+# DNA 0.1.0-preview.34
+
+Experimental Linux x86-64 preview built with the published Dyn
+**0.1.0-preview.68** compiler, SDK and runtime (`dna --version` reports
+`dna 0.1.0-preview.34`). The package still needs only glibc 2.38 (Ubuntu 24.04,
+Debian 13, Fedora 40 and current Arch).
+
+## Since preview 33
+
+- **Shared `$dna` schemas:** DNA installs `config.schema.dcf` and
+  `theme.schema.dcf` in `~/.dna/schemas`, where `dcf check` and `dcf lsp`
+  resolve the `$dna` prefix. Configs and themes start with
+  `//@schema $dna/config` or `//@schema $dna/theme` wherever they live, with no
+  schema copy beside them.
+  - `--init-config` and `:config` install the schemas; the starter config uses
+    `//@schema $dna/config`.
+  - With a `.dcf` config, DNA installs missing schemas at startup and replaces
+    them after an upgrade (`~/.dna/schemas/.version`).
+  - `config.example.dcf` and `themes/*.dcf` use the prefix, so copies validate.
+
+## Verification
+
+- `dyn vet src`, `just fmt-check`, `just check-targets` (all 13 targets),
+  debug/release/minimal/terminal builds, and `just smoke`: pass with Dyn
+  `0.1.0-preview.68`.
+
 # DNA 0.1.0-preview.33
 
 Experimental Linux x86-64 preview built with the published Dyn

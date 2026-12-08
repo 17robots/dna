@@ -30,19 +30,22 @@ with tempfile.TemporaryDirectory(prefix='dna-version-') as directory:
             assert result.stderr == '', result.stderr
         print('PASS headless version command: '+binary.name)
     assert not (work/'state').exists() and not (work/'config').exists(), 'version touched editor state'
-    # --init-config creates config.dcf referencing config.schema.dcf and writes DNA's schemas beside it.
+    # --init-config creates config.dcf referencing $dna/config and installs DNA's
+    # schemas in ~/.dna/schemas (where dcf resolves $dna), not beside the config.
     init_env = dict(env, XDG_CONFIG_HOME=str(work/'init-config'))
     init_env.pop('DNA_CONFIG', None)
     init_bin = args.binary[0].resolve()
     init_res = subprocess.run([str(init_bin), '--init-config'], cwd=work, env=init_env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
     assert init_res.returncode == 0, init_res.stderr
+    assert init_res.stderr == '', init_res.stderr
     cfg_dir = work / 'init-config' / 'dna'
     cfg_file = cfg_dir / 'config.dcf'
-    schema_file = cfg_dir / 'config.schema.dcf'
-    theme_schema_file = cfg_dir / 'theme.schema.dcf'
+    schema_dir = work / '.dna' / 'schemas'
     assert cfg_file.is_file(), 'init-config must create config.dcf'
-    assert '//@schema config.schema.dcf' in cfg_file.read_text(), 'config.dcf must reference config.schema.dcf'
-    assert schema_file.is_file() and schema_file.read_text() == (ROOT / 'config.schema.dcf').read_text(), 'config.schema.dcf mismatch'
-    assert theme_schema_file.is_file() and theme_schema_file.read_text() == (ROOT / 'theme.schema.dcf').read_text(), 'theme.schema.dcf mismatch'
-    print('PASS --init-config creates config.dcf with embedded schemas')
+    assert cfg_file.read_text().startswith('//@schema $dna/config\n'), 'config.dcf must reference $dna/config'
+    assert not (cfg_dir / 'config.schema.dcf').exists(), 'no schema copy beside config.dcf'
+    assert (schema_dir / 'config.schema.dcf').read_text() == (ROOT / 'config.schema.dcf').read_text(), 'config.schema.dcf mismatch'
+    assert (schema_dir / 'theme.schema.dcf').read_text() == (ROOT / 'theme.schema.dcf').read_text(), 'theme.schema.dcf mismatch'
+    assert (schema_dir / '.version').read_text() == version, '.version stamp mismatch'
+    print('PASS --init-config creates config.dcf and installs $dna schemas')
