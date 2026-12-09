@@ -42,7 +42,7 @@ fn dna_tty_enter() i32 { if !tty_enter_host() { return 0 }
   return 1 }
 read_result:i32=100
 read_started:atomic.AtomicU32
-fn read_worker(context:*u8)isize {
+fn read_worker(context:*u8) {
   _=context
   bytes:[64]u8
   atomic.store_u32(&read_started,1, atomic.SeqCst)
@@ -50,7 +50,6 @@ fn read_worker(context:*u8)isize {
     read_result=tty_read_host(&bytes[0],64,-1)
     if read_result!=-2 || atomic.exchange_u32(&tty_resize_pending,0, atomic.SeqCst)==0 { break }
   }
-  return 0
 }
 fn expect_bytes(actual:[]const u8,expected:[]const u8) {
   if actual.len!=expected.len { #panic("console input length") }
@@ -193,7 +192,8 @@ fn main() {
   if tty_read_host(&bytes[0],64,100)!=-2 || atomic.exchange_u32(&tty_resize_pending,0, atomic.SeqCst)!=1 { #panic("resize-only read") }
   _=flush_input(input)
   owner:=mem.arena_alloc(8192)
-  worker:=thread.spawn_with_size(owner,1048576,read_worker,nil) catch { #panic("pending reader thread") }
+  worker_context:u8=0
+  worker:=thread.spawn(owner,read_worker,&worker_context,thread.SpawnOptions{ stack_size: 1048576 }) catch { #panic("pending reader thread") }
   for atomic.load_u32(&read_started, atomic.SeqCst)==0 { sleep(1) }
   deadline:=win_tty_api.ticks()+1000
   for {
@@ -205,7 +205,7 @@ fn main() {
     sleep(1)
   }
   tty_leave_host()
-  _ = thread.join(worker) catch { #panic("leave must release pending reader") }
+  thread.join(worker) catch { #panic("leave must release pending reader") }
   if read_result!=-1 && read_result!=-2 { #panic("leave must release pending reader") }
   mem.arena_release(owner)
   if win_tty_api.mode(input,&mode)==0 || mode!=before_input || win_tty_api.input_page()!=before_input_page || win_tty_api.output_page()!=before_output_page { #panic("input mode and page restoration") }

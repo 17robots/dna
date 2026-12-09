@@ -5,7 +5,7 @@
 DNA pins one Dyn preview at a time and ports in batches; see
 [dyn-versions.md](dyn-versions.md).
 
-Current source uses **Dyn 0.1.0-preview.37**, pinned with verified platform
+Current source uses **Dyn 0.1.0-preview.72**, pinned with verified platform
 checksums in `mise.toml`. Its installed SDK includes the required `heap/ui/box`,
 native window bridge sources, and runtime objects; a sibling checkout is optional.
 
@@ -98,7 +98,7 @@ the user can fix (no terminal for `--tui`, no display, no font) print a
 `just build`, `just run`, and `just run-release` now use the native Linux GUI:
 Dyn `heap/ui` windowing/rendering and native HarfBuzz/FreeType/FriBidi text.
 Wayland is selected when `WAYLAND_DISPLAY` is set; otherwise X11 is used.
-These binaries do not link SDL or SDL_ttf. Dyn preview.28 or newer is required. To explicitly select a backend, run
+These binaries do not link SDL or SDL_ttf. Dyn preview.72, the version pinned in `mise.toml`, is required. To explicitly select a backend, run
 `python3 scripts/build_native.py --backend wayland --release` (or `x11`).
 The GUI draws rectangles, selections, triangles, and text directly through
 OpenGL 3.3. Glyph masks use a bounded 1 MiB atlas; vertices use a fixed-size
@@ -121,7 +121,7 @@ use the native implementation. The SDL compatibility backend and dependency
 builder have been removed. Direct source builds select Wayland; use the build
 helper's `--backend x11` option for X11.
 
-Requirements: Linux x86-64, Dyn preview.28 or newer, Wayland/EGL or X11,
+Requirements: Linux x86-64, Dyn preview.72 (pinned in `mise.toml`), Wayland/EGL or X11,
 FreeType, HarfBuzz, FriBidi, PCRE2, utf8proc, libvterm, Tree-sitter (0.25+), and Fontconfig development libraries, CMake, Python 3.12+, a C compiler,
 GNU binutils (`nm`, `ar`, `objcopy`), and `just`. Native dependencies are built locally with `just deps`; graphics and text
 providers come from the selected SDK and system packages.

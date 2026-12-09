@@ -64,7 +64,8 @@ fn main() {
  text := ttf_create(renderer,font,&bytes[0],8)
  check(text!=nil)
  owned:=#cast(*NativeText,text)
- if mem.arena_used(owned.owner)+mem.arena_room(owned.owner)>1048576 || mem.arena_used(owned.payload)+mem.arena_room(owned.payload)>1048576 {#panic("text arena startup budget")}
+ // backing counts every block; arena_room is #max(usize) for these growing arenas.
+ if owned.owner.backing>1048576 || owned.payload.backing>1048576 {#panic("text arena startup budget")}
  build_count:=native_build_count
  payload_before:=owned.payload
  check(ttf_set(text,&bytes[0],8) && ttf_set_font(text,font) && ttf_wrap(text,0))
