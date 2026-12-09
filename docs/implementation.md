@@ -334,7 +334,7 @@ Pthread-backed Dyn wrappers intentionally retain libc TLS setup; the current
 raw-clone `std/thread` API does not provide that setup. External SDL, Tree-sitter,
 libvterm, PCRE2 and other dependencies retain their original languages.
 
-The SDK is pinned to the tested Dyn 0.1.0-preview.14 release. Native builds check
+The SDK is pinned in `mise.toml` (Dyn 0.1.0-preview.71). Native builds check
 Linux x86-64 structure layouts, callback records, constants and libvterm bitfields
 before linking. Shared native libraries reject unresolved symbols. Runtime
 `memcpy`, `memmove` and `memset` stay hidden in both the production library and
