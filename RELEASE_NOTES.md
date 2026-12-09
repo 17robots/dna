@@ -1,3 +1,26 @@
+# DNA 0.1.0-preview.35
+
+Experimental Linux x86-64 preview built with the published Dyn
+**0.1.0-preview.72** compiler, SDK and runtime (`dna --version` reports
+`dna 0.1.0-preview.35`). The package still needs only glibc 2.38 (Ubuntu 24.04,
+Debian 13, Fedora 40 and current Arch).
+
+## Since preview 34
+
+- **Dyn preview 72:** DNA builds with Dyn 0.1.0-preview.72, where integer
+  overflow panics. The file, head and line hashes in the Git gutter and the
+  fold signature wrap on purpose (`#wrapping`).
+- **Unknown command ids panic:** a command id past the built-in commands is a bug,
+  so DNA panics instead of quietly running Open File.
+- **Text arena budget check:** `tests/native_text.py` compares each arena's
+  backing bytes with the 1 MiB budget. The old sum wrapped, so the check never
+  fired.
+
+## Verification
+
+- `dyn vet src`, `just fmt-check`, `just check-targets` (all 13 targets),
+  `just test` and `just smoke`: pass with Dyn `0.1.0-preview.72`.
+
 # DNA 0.1.0-preview.34
 
 Experimental Linux x86-64 preview built with the published Dyn
