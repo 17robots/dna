@@ -1,0 +1,239 @@
+// LSP semantic tokens (textDocument/semanticTokens/full). Lazily allocated per
+// buffer only when an attached language server advertises semanticTokensProvider.
+// Decoded relative tokens become sorted byte spans overlaid onto syntax styles
+// during rendering (and work even when no Tree-sitter grammar is installed).
+
+const SemanticTokenLimit: usize = 4096
+
+struct SemanticSpan {
+  start: u32,
+  end: u32,
+  style: u8,
+}
+
+struct SemanticTokens {
+  owner: *mem.Arena,
+  spans: [4096]SemanticSpan,
+  count: usize,
+  revision: u64,
+  requested_revision: u64,
+}
+
+fn semantic_tokens_ensure(slot: *Slot) bool {
+  if slot.semantic_tokens != nil { return true }
+  owner := arena_owner.try_create(#sizeof(SemanticTokens) + 64)
+  if owner == nil { return false }
+  host.small_pages(owner.data)
+  slot.semantic_tokens = mem.push<SemanticTokens>(owner)
+  slot.semantic_tokens.owner = owner
+  return true
+}
+
+fn semantic_tokens_release(slot: *Slot) {
+  if slot.semantic_tokens == nil { return }
+  owner := slot.semantic_tokens.owner
+  slot.semantic_tokens = nil
+  arena_owner.release(owner)
+}
+
+fn semantic_token_style_for_name(name: []const u8) u8 {
+  case name {
+    "comment" => { return 1 }
+    "string", "regexp" => { return 2 }
+    "keyword", "modifier" => { return 3 }
+    "function", "method" => { return 4 }
+    "type", "class", "struct", "enum", "interface", "namespace", "typeParameter", "decorator" => { return 5 }
+    "number", "enumMember", "macro" => { return 6 }
+    _ => { return 0 }
+  }
+}
+
+fn semantic_tokens_capabilities(server: *LanguageServer, provider: *const json.Value) {
+  server.supports_semantic_tokens = false
+  server.semantic_token_count = 0
+  if !json.is_object(provider) { return }
+  full := json.object_get(provider, "full")
+  has_full := json.is_object(full) || (json.is_bool(full) && full.boolean)
+  if !has_full { return }
+  legend := json.object_get(provider, "legend")
+  types := json.object_get(legend, "tokenTypes")
+  if !json.is_array(types) { return }
+  entry := types.first
+  for entry != nil && server.semantic_token_count < 64 {
+    if json.is_string(entry) {
+      server.semantic_token_styles[server.semantic_token_count] = semantic_token_style_for_name(entry.text)
+    } else {
+      server.semantic_token_styles[server.semantic_token_count] = 0
+    }
+    server.semantic_token_count += 1
+    entry = entry.next
+  }
+  server.supports_semantic_tokens = server.semantic_token_count > 0
+}
+
+// Convert UTF-16 code units from line start into a UTF-8 byte offset within the line.
+fn semantic_utf16_offset(doc: *const buffer.Document, line_start: usize, line_end: usize, utf16_col: usize) usize {
+  pos := line_start
+  units: usize = 0
+  for pos < line_end && units < utf16_col {
+    next_pos := buffer.next(doc, pos)
+    if next_pos <= pos { break }
+    // A 4-byte UTF-8 sequence is a supplementary scalar (2 UTF-16 code units).
+    if next_pos - pos >= 4 {
+      units += 2
+    } else {
+      units += 1
+    }
+    pos = next_pos
+  }
+  return pos
+}
+
+fn semantic_tokens_handle_response(app: *App, server_idx: usize, result: *const json.Value) {
+  slot_idx := app.lsp.semantic_slot
+  if slot_idx >= app.documents.slots.len || server_idx >= 8 { return }
+  slot := app.documents.slots[slot_idx]
+  if slot.document == nil || slot.identity != app.lsp.semantic_identity || slot.document.revision != app.lsp.semantic_revision {
+    return
+  }
+  data := json.object_get(result, "data")
+  if !json.is_array(data) || data.first == nil {
+    if slot.semantic_tokens != nil {
+      slot.semantic_tokens.count = 0
+      slot.semantic_tokens.revision = slot.document.revision
+    }
+    return
+  }
+  if !semantic_tokens_ensure(slot) { return }
+  tokens := slot.semantic_tokens
+  tokens.count = 0
+  tokens.revision = slot.document.revision
+  server := &app.lsp.servers[server_idx]
+  doc := slot.document
+  line: usize = 0
+  col: usize = 0
+  cached_line: usize = #cast(usize, -1)
+  line_start: usize = 0
+  line_end: usize = 0
+  node := data.first
+  for node != nil && tokens.count < SemanticTokenLimit {
+    n0 := lsp.number(node)
+    if node.next == nil { break }
+    node = node.next
+    n1 := lsp.number(node)
+    if node.next == nil { break }
+    node = node.next
+    n2 := lsp.number(node)
+    if node.next == nil { break }
+    node = node.next
+    n3 := lsp.number(node)
+    if node.next == nil { break }
+    node = node.next
+    _ = lsp.number(node)
+    node = node.next
+    if !n0.valid || !n1.valid || !n2.valid || !n3.valid { break }
+    if n0.value > 0 {
+      line += n0.value
+      col = n1.value
+    } else {
+      col += n1.value
+    }
+    if line >= doc.line_count || n2.value == 0 { continue }
+    if n3.value >= server.semantic_token_count { continue }
+    style := server.semantic_token_styles[n3.value]
+    if style == 0 { continue }
+    if line != cached_line {
+      cached_line = line
+      line_start = buffer.row_start(doc, line)
+      line_end = buffer.line_end(doc, line_start)
+    }
+    start := semantic_utf16_offset(doc, line_start, line_end, col)
+    end := semantic_utf16_offset(doc, start, line_end, n2.value)
+    if end > start {
+      tokens.spans[tokens.count] = SemanticSpan{ start: #cast(u32, start), end: #cast(u32, end), style: style }
+      tokens.count += 1
+    }
+  }
+}
+
+fn semantic_tokens_tick(app: *App) bool {
+  if !app.config.semantic_tokens || !app.config.syntax_enabled || app.lsp.semantic_pending != 0 {
+    return false
+  }
+  if app.documents.count == 0 || app.documents.current == nil { return false }
+  slot_idx := app.documents.active
+  slot := app.documents.slots[slot_idx]
+  if slot.terminal.handle != nil || slot.file.length == 0 { return false }
+  server_idx := lsp_for(app)
+  if server_idx == 8 { return false }
+  server := &app.lsp.servers[server_idx]
+  if !server.ready || !server.supports_semantic_tokens || server.process == nil { return false }
+  if (slot.lsp_attached_mask & (#cast(u32, 1) << #cast(u32, server_idx))) == 0 { return false }
+  if (slot.lsp_dirty_mask & (#cast(u32, 1) << #cast(u32, server_idx))) != 0 { return false }
+  doc := slot.document
+  if doc.length >= buffer.LargeFile { return false }
+  if slot.semantic_tokens != nil && slot.semantic_tokens.requested_revision == doc.revision {
+    return false
+  }
+  uri_buf: [16384]u8
+  uri := lsp.uri(files.name(&slot.file), uri_buf[..])
+  if uri.len == 0 { return false }
+  if !semantic_tokens_ensure(slot) { return false }
+  slot.semantic_tokens.requested_revision = doc.revision
+  app.lsp.serial += 1
+  if app.lsp.serial <= 1 {
+    app.lsp.serial = 2
+  }
+  id := app.lsp.serial
+  body: [20480]u8
+  escaped: [16384]u8
+  used := copy_text(body[..], "{\"jsonrpc\":\"2.0\",\"id\":")
+  add_number(body[..], &used, id)
+  add_text(body[..], &used, ",\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":")
+  add_text(body[..], &used, lsp_json_string(escaped[..], uri))
+  add_text(body[..], &used, "}}}")
+  if !lsp_send(app, server_idx, body[..used]) { return false }
+  app.lsp.semantic_pending = id
+  app.lsp.semantic_server = server_idx
+  app.lsp.semantic_slot = slot_idx
+  app.lsp.semantic_identity = slot.identity
+  app.lsp.semantic_revision = doc.revision
+  return true
+}
+
+// Lookup style for byte offset `at` using binary search / monotonic cursor.
+fn semantic_style_at(tokens: *const SemanticTokens, at: usize, cursor: *usize) u8 {
+  if tokens == nil || tokens.count == 0 { return 0 }
+  idx := cursor.*
+  if idx > tokens.count {
+    idx = 0
+  }
+  if idx < tokens.count && at < tokens.spans[idx].start {
+    idx = 0
+  }
+  // Binary search when jumping forward significantly (e.g. start of viewport).
+  if idx < tokens.count && at >= tokens.spans[idx].end {
+    if idx + 1 < tokens.count && at >= tokens.spans[idx + 1].end {
+      lo := idx
+      hi := tokens.count
+      for lo < hi {
+        mid := lo + (hi - lo) / 2
+        if tokens.spans[mid].end <= at {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+      idx = lo
+    } else {
+      for idx < tokens.count && tokens.spans[idx].end <= at {
+        idx += 1
+      }
+    }
+  }
+  cursor.* = idx
+  if idx < tokens.count && at >= tokens.spans[idx].start && at < tokens.spans[idx].end {
+    return tokens.spans[idx].style
+  }
+  return 0
+}

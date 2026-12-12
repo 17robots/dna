@@ -261,7 +261,7 @@ Supported settings include `font_size` (8–72), `line_height` (1–3), `font` (
 file path), optional `fallback_font` for missing Unicode glyphs, `indent_width`
 (1–16), `ruler` (0–400 vertical column guide), `soft_wrap` (visual line wrapping,
 toggled via `:wrap`), `buffer_bar` (optional slim clickable buffer bar at the top, toggled via `:buffer-bar`), `auto_pairs` (optional bracket/quote auto-closing),
-`inlay_hints` (LSP type/parameter hints, toggled via `:inlay-hints`), `theme`
+`inlay_hints` (LSP type/parameter hints, toggled via `:inlay-hints`), `semantic_tokens` (LSP semantic token highlighting overlay, toggled via `:semantic-tokens`), `theme`
 (`charcoal`, `light`, or a theme file path), line-number/status options,
 `reduced_motion`, `shell`, and `terminal_escape` (default `ctrl-backslash`).
 In the GUI, `:font` opens a searchable list of installed monospace fonts; `:font /path/font.ttf`

@@ -417,12 +417,22 @@ struct SyntaxDisplayInk {
   slot: *const Slot,
   change: buffer.ChangedRange,
   current: bool,
+  has_treesitter: bool,
+  semantic: *const SemanticTokens,
+  semantic_cursor: usize,
   offset: usize,
   palette: [7]u32,
 }
 fn syntax_display_ink(data: rawptr, offset: usize) u32 {
   state := #cast(*SyntaxDisplayInk, data)
-  style := syntax_display_style(state.slot, state.change, state.current, state.offset + offset)
+  at := state.offset + offset
+  style: u8 = 0
+  if state.semantic != nil {
+    style = semantic_style_at(state.semantic, at, &state.semantic_cursor)
+  }
+  if style == 0 && state.has_treesitter {
+    style = syntax_display_style(state.slot, state.change, state.current, at)
+  }
   if style > 6 {
     style = 0
   }
@@ -432,9 +442,13 @@ fn draw_syntax(renderer: rawptr, app: *App, typography: *Typography, viewport: T
   if !app.config.syntax_enabled { return false }
   slot := app.documents.slots[app.documents.active]
   doc := app.documents.current
-  if slot.syntax == nil { return false }
+  semantic: *const SemanticTokens = nil
+  if app.config.semantic_tokens && slot.semantic_tokens != nil && slot.semantic_tokens.count > 0 && slot.semantic_tokens.revision == doc.revision {
+    semantic = slot.semantic_tokens
+  }
+  has_ts := slot.syntax != nil
   large := doc.length >= buffer.LargeFile
-  if large {
+  if has_ts && large {
     // Remember what is drawn so the next tick parses around it.
     writable := #cast(*Slot, slot)
     writable.syntax_view_low = viewport.start
@@ -450,30 +464,33 @@ fn draw_syntax(renderer: rawptr, app: *App, typography: *Typography, viewport: T
       }
     }
   }
-  if slot.syntax_revision == 0 || (large && slot.syntax_revision != doc.revision) { return false }
-  current := slot.syntax_revision == doc.revision
+  if has_ts && (slot.syntax_revision == 0 || (large && slot.syntax_revision != doc.revision)) {
+    has_ts = false
+  }
+  current := has_ts && slot.syntax_revision == doc.revision
   display_change := buffer.ChangedRange{}
-  if !current {
+  if has_ts && !current {
     display_change = buffer.changes_since(doc, slot.syntax_revision)
     // Never reuse unrelated/stale offsets when history was lost or a complete
     // replacement cannot be mapped safely. A fresh parse restores its colors.
     if !display_change.found || display_change.low > display_change.old_high || display_change.old_high > display_change.old_length || display_change.low > display_change.high || display_change.high > doc.length || display_change.old_length > slot.colors.len || doc.length > slot.colors.len {
-      return false
+      has_ts = false
+    } else if display_change.old_length - display_change.old_high != doc.length - display_change.high {
+      has_ts = false
+    } else {
+      // Undo deltas can start/end inside a shared UTF-8 encoding. Suppress the
+      // whole touched scalar so provisional spans never split a codepoint.
+      display_change.low = buffer.boundary(doc, display_change.low)
+      end := display_change.high
+      for end < doc.length && (buffer.byte_at(doc, end) & 192) == 128 {
+        end += 1
+      }
+      display_change.old_high += end - display_change.high
+      display_change.high = end
     }
-    if display_change.old_length - display_change.old_high != doc.length - display_change.high {
-      return false
-    }
-    // Undo deltas can start/end inside a shared UTF-8 encoding. Suppress the
-    // whole touched scalar so provisional spans never split a codepoint.
-    display_change.low = buffer.boundary(doc, display_change.low)
-    end := display_change.high
-    for end < doc.length && (buffer.byte_at(doc, end) & 192) == 128 {
-      end += 1
-    }
-    display_change.old_high += end - display_change.high
-    display_change.high = end
   }
-  state := SyntaxDisplayInk{ slot: slot, change: display_change, current: current }
+  if !has_ts && semantic == nil { return false }
+  state := SyntaxDisplayInk{ slot: slot, change: display_change, current: current, has_treesitter: has_ts, semantic: semantic }
   state.palette[0] = rgb_value(theme().text)
   is_tui := platform.tui_active()
   for style in 1..7 {

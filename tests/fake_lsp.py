@@ -30,7 +30,7 @@ while True:
         key,value=line.decode().split(':',1);headers[key.lower()]=value.strip()
     message=json.loads(sys.stdin.buffer.read(int(headers['content-length'])))
     method=message.get('method');params=message.get('params',{});ident=message.get('id')
-    if method=='initialize':initialize_params=params;result={'capabilities':{'positionEncoding':'utf-16','textDocumentSync':{'openClose':True,'change':2,'save':{'includeText':True}},'completionProvider':{'triggerCharacters':['/', '😀']},'hoverProvider':True,'definitionProvider':True,'referencesProvider':True,'renameProvider':True,'codeActionProvider':True,'documentFormattingProvider':True,'inlayHintProvider':True}}
+    if method=='initialize':initialize_params=params;result={'capabilities':{'positionEncoding':'utf-16','textDocumentSync':{'openClose':True,'change':2,'save':{'includeText':True}},'completionProvider':{'triggerCharacters':['/', '😀']},'hoverProvider':True,'definitionProvider':True,'referencesProvider':True,'renameProvider':True,'codeActionProvider':True,'documentFormattingProvider':True,'inlayHintProvider':True,'semanticTokensProvider':{'legend':{'tokenTypes':['keyword','function','type','comment','string','number'],'tokenModifiers':[]},'full':True}}}
     elif method in ('textDocument/didOpen','textDocument/didChange'):
         doc=params['textDocument'];uri=doc['uri'];versions[uri]=doc['version']
         if method.endswith('didOpen'):texts[uri]=doc['text']
@@ -59,6 +59,7 @@ while True:
         result=[edit('formatted')]
     elif method=='textDocument/hover':result={'contents':{'kind':'markdown','value':'**fixture hover**'}}
     elif method=='textDocument/inlayHint':result=[{'position':{'line':0,'character':0},'label':': Str','kind':1}]
+    elif method=='textDocument/semanticTokens/full':result={'data':[0,0,2,0,0,0,3,4,1,0]}
     elif method=='textDocument/documentSymbol':
         # Nested DocumentSymbols: every line naming 'fn NAME' becomes a symbol,
         # and lines naming 'method NAME' become its children.
