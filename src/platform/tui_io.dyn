@@ -1,0 +1,949 @@
+// Terminal ANSI frame presenter and raw TTY input/mouse decoder.
+
+// Present: write what changed since the last frame.
+
+fn emit(bytes: []const u8) {
+  if bytes.len == 0 { return }
+  if output_used + bytes.len > output.len {
+    tty_write(&output[0], output_used)
+    output_used = 0
+  }
+  _ = slice.copy(output[output_used..], bytes)
+  output_used += bytes.len
+}
+fn emit_number(value: u32) {
+  digits: [12]u8
+  count: usize = 0
+  remaining := value
+  for {
+    digits[11 - count] = #cast(u8, (remaining % 10)) + '0'
+    count += 1
+    remaining /= 10
+    if remaining == 0 { break }
+  }
+  emit(digits[12 - count..])
+}
+fn emit_character(character: u32) {
+  if character < 128 {
+    if output_used == output.len {
+      tty_write(&output[0], output_used)
+      output_used = 0
+    }
+    output[output_used] = #cast(u8, character)
+    output_used += 1
+    return
+  }
+  encoded: [4]u8
+  emit(encoded[..encode(character, encoded[..])])
+}
+fn emit_color(background: bool, color: u32) {
+  if background {
+    emit_sgr_color("\x1b[48;5;", "\x1b[48;2;", ";", color)
+  } else {
+    emit_sgr_color("\x1b[38;5;", "\x1b[38;2;", ";", color)
+  }
+}
+// SGR 58: the underline's own color, colon form as terminals expect.
+fn emit_underline_color(color: u32) {
+  emit_sgr_color("\x1b[58:5:", "\x1b[58:2::", ":", color)
+}
+// An indexed color when truecolor is off, else direct RGB.
+fn emit_sgr_color(indexed: []const u8, direct: []const u8, separator: []const u8, color: u32) {
+  if !state.truecolor {
+    emit(indexed)
+    emit_number(nearest_256(color))
+    emit("m")
+    return
+  }
+  emit(direct)
+  emit_number(color >> 16)
+  emit(separator)
+  emit_number((color >> 8) & 255)
+  emit(separator)
+  emit_number(color & 255)
+  emit("m")
+}
+// The closest xterm-256 color: the 6x6x6 cube (16-231) or the gray ramp
+// (232-255), whichever is nearer.
+fn cube_level(value: u32) u32 {
+  if value < 48 { return 0 }
+  if value < 115 { return 1 }
+  return (value - 35) / 40
+}
+fn cube_value(level: u32) u32 {
+  if level == 0 { return 0 }
+  return level * 40 + 55
+}
+fn distance(red: u32, green: u32, blue: u32, other_red: u32, other_green: u32, other_blue: u32) u32 {
+  dr := #cast(i32, red) - #cast(i32, other_red)
+  dg := #cast(i32, green) - #cast(i32, other_green)
+  db := #cast(i32, blue) - #cast(i32, other_blue)
+  return #cast(u32, (dr * dr + dg * dg + db * db))
+}
+fn nearest_256(color: u32) u32 {
+  red := color >> 16
+  green := (color >> 8) & 255
+  blue := color & 255
+  r := cube_level(red)
+  g := cube_level(green)
+  b := cube_level(blue)
+  cube := distance(red, green, blue, cube_value(r), cube_value(g), cube_value(b))
+  average := (red + green + blue) / 3
+  step: u32 = 0
+  if average > 8 {
+    step = (average - 8) / 10
+  }
+  if step > 23 {
+    step = 23
+  }
+  gray_value := step * 10 + 8
+  gray := distance(red, green, blue, gray_value, gray_value, gray_value)
+  if gray < cube { return step + 232 }
+  return r * 36 + g * 6 + b + 16
+}
+fn box_character(flags: u8) u32 {
+  horizontal := (flags & (LineLeft | LineRight)) != 0
+  vertical := (flags & (LineUp | LineDown)) != 0
+  if horizontal && vertical {
+    // Corners from the sides each line reaches.
+    if (flags & LineRight) != 0 && (flags & LineDown) != 0 && (flags & LineLeft) == 0 && (flags & LineUp) == 0 {
+      return 9484
+    }
+    if (flags & LineLeft) != 0 && (flags & LineDown) != 0 && (flags & LineRight) == 0 && (flags & LineUp) == 0 {
+      return 9488
+    }
+    if (flags & LineRight) != 0 && (flags & LineUp) != 0 && (flags & LineLeft) == 0 && (flags & LineDown) == 0 {
+      return 9492
+    }
+    if (flags & LineLeft) != 0 && (flags & LineUp) != 0 && (flags & LineRight) == 0 && (flags & LineDown) == 0 {
+      return 9496
+    }
+    return 9532
+  }
+  if horizontal { return 9472 }
+  return 9474
+}
+pub fn tui_present() {
+  if tty_resized() != 0 {
+    tui_measure()
+    state.full_redraw = true
+  }
+  // Skip writing empty sync/cursor frames when neither the grid nor cursor changed.
+  if !state.full_redraw && state.bar_column == state.last_bar_column && state.bar_row == state.last_bar_row && state.bar_block == state.last_bar_block {
+    any_dirty := false
+    if state.columns > 0 {
+      row_bytes := #cast(usize, state.columns) * #sizeof(Cell)
+      for row in 0..state.rows {
+        row_base := #cast(usize, row) * MaxColumns
+        if !slice.equal(#slice(#cast(*const u8, &grid[row_base]), row_bytes), #slice(#cast(*const u8, &shown[row_base]), row_bytes)) {
+          any_dirty = true
+          break
+        }
+      }
+    }
+    if !any_dirty { return }
+  }
+  output_used = 0
+  // DEC synchronized output (mode 2026) prevents partial-frame tearing in
+  // modern terminals; terminals that do not implement it ignore the sequence.
+  emit("\x1b[?2026h\x1b[?25l")
+  // Start every frame from plain attributes so none leak from the last one.
+  emit("\x1b[0m")
+  if state.full_redraw {
+    emit("\x1b[2J")
+  }
+  current_foreground: u32 = #max(u32)
+  current_background: u32 = #max(u32)
+  current_underline: u8 = 0
+  current_underline_color: u32 = #max(u32)
+  current_italic := false
+  current_bold := false
+  cursor_column: i32 = -1
+  cursor_row: i32 = -1
+  for row in 0..state.rows {
+    row_base := #cast(usize, row) * MaxColumns
+    if !state.full_redraw && state.columns > 0 {
+      row_bytes := #cast(usize, state.columns) * #sizeof(Cell)
+      if slice.equal(#slice(#cast(*const u8, &grid[row_base]), row_bytes), #slice(#cast(*const u8, &shown[row_base]), row_bytes)) {
+        continue
+      }
+    }
+    for column in 0..state.columns {
+      index := row_base + #cast(usize, column)
+      cell := grid[index]
+      character := cell.character
+      if character == 32 && (cell.flags & 15) != 0 {
+        character = box_character(cell.flags)
+      }
+      if character == 0 {
+        // The right half of a wide character draws nothing.
+        shown[index] = cell
+        continue
+      }
+      before := shown[index]
+      if !state.full_redraw && before.character == cell.character && before.foreground == cell.foreground && before.background == cell.background && before.flags == cell.flags && before.underline == cell.underline {
+        continue
+      }
+      shown[index] = cell
+      if cursor_row != row || cursor_column != column {
+        emit("\x1b[")
+        emit_number(#cast(u32, row) + 1)
+        emit(";")
+        emit_number(#cast(u32, column) + 1)
+        emit("H")
+      }
+      if cell.background != current_background {
+        emit_color(true, cell.background)
+        current_background = cell.background
+      }
+      if cell.foreground != current_foreground {
+        emit_color(false, cell.foreground)
+        current_foreground = cell.foreground
+      }
+      underline: u8 = 0
+      if (cell.flags & Curl) != 0 {
+        underline = 2
+      } else if (cell.flags & Underline) != 0 {
+        underline = 1
+      }
+      if underline != current_underline {
+        if underline == 2 {
+          emit("\x1b[4:3m")
+        } else if underline == 1 {
+          emit("\x1b[4m")
+        } else {
+          emit("\x1b[24m")
+        }
+        current_underline = underline
+      }
+      if underline == 2 && cell.underline != current_underline_color {
+        emit_underline_color(cell.underline)
+        current_underline_color = cell.underline
+      }
+      bold := (cell.flags & Bold) != 0
+      if bold != current_bold {
+        if bold {
+          emit("\x1b[1m")
+        } else {
+          emit("\x1b[22m")
+        }
+        current_bold = bold
+      }
+      italic := (cell.flags & Italic) != 0
+      if italic != current_italic {
+        if italic {
+          emit("\x1b[3m")
+        } else {
+          emit("\x1b[23m")
+        }
+        current_italic = italic
+      }
+      if character < 32 {
+        character = 32
+      }
+      emit_character(character)
+      cursor_column = column + display_width(character)
+      cursor_row = row
+    }
+  }
+  state.full_redraw = false
+  // The insert-mode bar is the terminal's own cursor; block cursors are cells.
+  if state.bar_column >= 0 {
+    emit("\x1b[")
+    emit_number(#cast(u32, state.bar_row) + 1)
+    emit(";")
+    emit_number(#cast(u32, state.bar_column) + 1)
+    if state.bar_block {
+      emit("H\x1b[2 q\x1b[?25h")
+    } else {
+      emit("H\x1b[6 q\x1b[?25h")
+    }
+  }
+  state.last_bar_column = state.bar_column
+  state.last_bar_row = state.bar_row
+  state.last_bar_block = state.bar_block
+  emit("\x1b[?2026l")
+  if output_used > 0 {
+    tty_write(&output[0], output_used)
+  }
+  output_used = 0
+}
+pub fn tui_title(title: *const u8, length: usize) {
+  output_used = 0
+  emit("\x1b]2;")
+  emit(#slice(title, length))
+  emit("\x1b\\")
+  tty_write(&output[0], output_used)
+  output_used = 0
+}
+// OSC 52 copies to the terminal's clipboard; DNA keeps its own copy to read.
+pub fn tui_clipboard_set(text: *const u8, length: usize) {
+  if state.clipboard != nil {
+    heap_free(state.clipboard)
+  }
+  state.clipboard = heap_alloc(length + 1)
+  if state.clipboard != nil {
+    copy := #slice(#cast(*u8, state.clipboard), length + 1)
+    if length > 0 {
+      _ = native_span_copy(&copy[0], text, length, length + 1)
+    }
+    copy[length] = 0
+  }
+  alphabet: []const u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  output_used = 0
+  emit("\x1b]52;c;")
+  bytes := #slice(text, length)
+  at: usize = 0
+  for at < length {
+    a := #cast(u32, bytes[at])
+    b: u32 = 0
+    ch: u32 = 0
+    if at + 1 < length {
+      b = bytes[at + 1]
+    }
+    if at + 2 < length {
+      ch = bytes[at + 2]
+    }
+    group := (a << 16) | (b << 8) | ch
+    quad: [4]u8 = [alphabet[(group >> 18) & 63], alphabet[(group >> 12) & 63], alphabet[(group >> 6) & 63], alphabet[group & 63]]
+    if at + 1 >= length {
+      quad[2] = '='
+    }
+    if at + 2 >= length {
+      quad[3] = '='
+    }
+    emit(quad[..])
+    at += 3
+  }
+  emit("\x07")
+  tty_write(&output[0], output_used)
+  output_used = 0
+}
+// A heap copy, released through the platform free function.
+pub fn tui_clipboard_get() *const u8 {
+  length: usize = 0
+  if state.clipboard != nil {
+    for #slice((#cast(*const u8, state.clipboard)), length + 1)[length] != 0 {
+      length += 1
+    }
+  }
+  copy := heap_alloc(length + 1)
+  if copy == nil { return nil }
+  target := #slice((#cast(*u8, copy)), length + 1)
+  if length > 0 {
+    _ = native_span_copy(&target[0], #cast(*const u8, state.clipboard), length, length + 1)
+  }
+  target[length] = 0
+  return #cast(*const u8, copy)
+}
+pub fn tui_free(pointer: rawptr) {
+  heap_free(pointer)
+}
+pub fn tui_text_input(active: bool) {
+  state.text_input = active
+}
+pub fn tui_last_character() u32 {
+  return state.last_character
+}
+
+// ---------------------------------------------------------------------------
+// Input: terminal bytes to internal events.
+
+const ModShift: u16 = 3
+const ModAlt: u16 = 768
+const ModCtrl: u16 = 192
+
+fn queue(event: Event) {
+  if state.event_count == 64 { return }
+  state.events[(state.event_head + state.event_count) % 64] = event
+  state.event_count += 1
+}
+fn queue_key(key: u32, modifiers: u16, character: u32) {
+  event := Event{}
+  key_event := #cast(*KeyEvent, &event)
+  key_event.kind = 768
+  key_event.key = key
+  key_event.modifiers = modifiers
+  key_event.down = true
+  key_event.scancode = character
+  queue(event)
+}
+// Typed text is queued whatever the text-input state is when it is parsed:
+// one read can hold a key that starts text input (O, :) and the text after
+// it. take delivers it only if text input was on when its key was taken.
+const PendingText: u64 = 0x10303
+fn queue_text(bytes: []const u8) {
+  if bytes.len == 0 || bytes.len >= 256 { return }
+  slot_index := state.text_next
+  state.text_next = (state.text_next + 1) % 64
+  _ = slice.copy(state.texts[slot_index][..], bytes)
+  state.texts[slot_index][bytes.len] = 0
+  event := Event{}
+  text := #cast(*TextEvent, &event)
+  text.text = &state.texts[slot_index][0]
+  event.words[0] = (event.words[0] & 0xFFFFFFFF00000000) | PendingText
+  queue(event)
+}
+// A typed character: a key event, then text while text input is on.
+fn queue_character(character: u32, modifiers: u16, bytes: []const u8) {
+  key := character
+  extra := modifiers
+  if character >= 'A' && character <= 'Z' {
+    key = character + 32
+    extra = extra | ModShift
+  }
+  queue_key(key, extra, character)
+  if (modifiers & (ModCtrl | ModAlt)) == 0 {
+    queue_text(bytes)
+  }
+}
+fn kitty_modifiers(value: u32) u16 {
+  // 1 + bit flags; 0 is malformed and means none.
+  if value == 0 { return 0 }
+  bits := value - 1
+  modifiers: u16 = 0
+  if (bits & 1) != 0 {
+    modifiers = modifiers | ModShift
+  }
+  if (bits & 2) != 0 {
+    modifiers = modifiers | ModAlt
+  }
+  if (bits & 4) != 0 {
+    modifiers = modifiers | ModCtrl
+  }
+  return modifiers
+}
+// Internal keycodes for special keys (scancode | 1 << 30).
+fn special_key(final: u8, number: u32) u32 {
+  case final {
+    'A' => { return 1073741906 }
+    'B' => { return 1073741905 }
+    'C' => { return 1073741903 }
+    'D' => { return 1073741904 }
+    'H' => { return 1073741898 }
+    'F' => { return 1073741901 }
+    'P' => { return 1073741882 }
+    '~' => {
+      case number {
+        1, 7 => { return 1073741898 }
+        4, 8 => { return 1073741901 }
+        5 => { return 1073741899 }
+        6 => { return 1073741902 }
+        3 => { return 127 }
+        2 => { return 1073741897 }
+        11..=15 => { return 1073741882 + (number - 11) }
+        17..=21 => { return 1073741887 + (number - 17) }
+        23, 24 => { return 1073741892 + (number - 23) }
+        _ => { return 0 }
+      }
+    }
+    _ => { return 0 }
+  }
+}
+fn mouse_event(kind: u32, button: u8, column: i32, row: i32, down: bool) {
+  event := Event{}
+  x := #cast(f32, column) * CellWidth + CellWidth * 0.5
+  y := #cast(f32, row) * CellHeight + CellHeight * 0.5
+  if kind == 1024 {
+    motion := #cast(*MouseMotion, &event)
+    motion.kind = 1024
+    motion.state = state.buttons
+    motion.x = x
+    motion.y = y
+  } else if kind == 1027 {
+    wheel := #cast(*MouseWheel, &event)
+    wheel.kind = 1027
+    wheel.y = 1.0
+    if button == 1 {
+      wheel.y = -1.0
+    }
+    wheel.mouse_x = x
+    wheel.mouse_y = y
+  } else {
+    press := #cast(*MouseButton, &event)
+    press.kind = kind
+    press.button = button
+    press.down = down
+    press.x = x
+    press.y = y
+    press.clicks = 1
+    if down {
+      now := ticks()
+      if button == state.last_click_button && column == state.last_click_column && row == state.last_click_row && now - state.last_click_time < 400 {
+        state.clicks += 1
+      } else {
+        state.clicks = 1
+      }
+      state.last_click_time = now
+      state.last_click_button = button
+      state.last_click_column = column
+      state.last_click_row = row
+    }
+    press.clicks = state.clicks
+  }
+  queue(event)
+}
+// Pastes past this size keep their first 64 MiB.
+const PasteLimit: usize = 67108864
+pub const PasteEvent: u32 = 32769
+fn paste_append(bytes: []const u8) {
+  if bytes.len == 0 || state.paste_length + bytes.len > PasteLimit { return }
+  if state.paste_length + bytes.len > state.paste_capacity {
+    capacity := state.paste_capacity * 2
+    if capacity < 65536 {
+      capacity = 65536
+    }
+    for capacity < state.paste_length + bytes.len {
+      capacity *= 2
+    }
+    grown := heap_alloc(capacity)
+    if grown == nil { return }
+    if state.paste != nil {
+      if state.paste_length > 0 {
+        _ = native_span_copy(#cast(*u8, grown), #cast(*const u8, state.paste), state.paste_length, state.paste_length + 1)
+      }
+      heap_free(state.paste)
+    }
+    state.paste = grown
+    state.paste_capacity = capacity
+  }
+  _ = native_span_copy(&#slice(#cast(*u8, state.paste), state.paste_capacity)[state.paste_length], &bytes[0], bytes.len, bytes.len + 1)
+  state.paste_length += bytes.len
+}
+// Inside a paste: everything up to ESC [201~ is text, never keys, however
+// many reads it spans. Holds back a possible partial terminator.
+fn paste_finish() {
+  state.pasting = false
+  event := Event{}
+  event.words[0] = PasteEvent
+  queue(event)
+}
+fn paste_continue(bytes: []const u8) usize {
+  terminator := find(bytes, "\x1b[201~", 0)
+  if terminator < bytes.len {
+    paste_append(bytes[..terminator])
+    paste_finish()
+    return terminator + 6
+  }
+  if bytes.len <= 5 { return 0 }
+  keep := bytes.len - 5
+  paste_append(bytes[..keep])
+  return keep
+}
+// The finished paste, valid until tui_paste_clear.
+pub fn tui_paste() []const u8 {
+  if state.paste == nil { return "" }
+  return #slice((#cast(*const u8, state.paste)), state.paste_length)
+}
+pub fn tui_paste_clear() {
+  state.paste_length = 0
+  if state.paste_capacity > 1048576 {
+    heap_free(state.paste)
+    state.paste = nil
+    state.paste_capacity = 0
+  }
+}
+// Parse one sequence from the front of bytes. Returns bytes consumed, or
+// 0 when the sequence is incomplete.
+fn parse_one(bytes: []const u8, force_escape: bool) usize {
+  if state.pasting { return paste_continue(bytes) }
+  first := bytes[0]
+  if first != 27 {
+    case first {
+      13, 10 => {
+        queue_key(13, 0, 0)
+        return 1
+      }
+      9 => {
+        queue_key(9, 0, 0)
+        return 1
+      }
+      127, 8 => {
+        queue_key(8, 0, 0)
+        return 1
+      }
+      0 => {
+        queue_key(32, ModCtrl, 0)
+        return 1
+      }
+      _ => {}
+    }
+    if first < 27 {
+      queue_key(#cast(u32, first) + 96, ModCtrl, 0)
+      return 1
+    }
+    if first < 32 {
+      // Ctrl-\ ] ^ _
+      queue_key(#cast(u32, first) + 64, ModCtrl, 0)
+      return 1
+    }
+    width: usize = 1
+    if first >= 192 {
+      width = 2
+      if first >= 224 {
+        width = 3
+      }
+      if first >= 240 {
+        width = 4
+      }
+      if bytes.len < width { return 0 }
+    }
+    decoded_width: usize = 1
+    character := decode(bytes, 0, &decoded_width)
+    queue_character(character, 0, bytes[..width])
+    return width
+  }
+  if bytes.len == 1 {
+    if !force_escape { return 0 }
+    queue_key(27, 0, 0)
+    return 1
+  }
+  second := bytes[1]
+  if second != '[' && second != 'O' {
+    // Alt plus a key.
+    if second == 27 {
+      queue_key(27, 0, 0)
+      return 1
+    }
+    if second < 27 && second != 13 && second != 9 {
+      queue_key(#cast(u32, second) + 96, ModCtrl | ModAlt, 0)
+      return 2
+    }
+    if second == 13 {
+      queue_key(13, ModAlt, 0)
+      return 2
+    }
+    // DEL is the Backspace key in terminals; Alt-Backspace deletes a word.
+    if second == 127 {
+      queue_key(8, ModAlt, 0)
+      return 2
+    }
+    if second < 128 {
+      character := #cast(u32, second)
+      modifiers := ModAlt
+      if character >= 'A' && character <= 'Z' {
+        character += 32
+        modifiers = modifiers | ModShift
+      }
+      queue_key(character, modifiers, second)
+      return 2
+    }
+    queue_key(27, 0, 0)
+    return 1
+  }
+  // CSI / SS3: parameters, then a final byte in 64..126.
+  end: usize = 2
+  for end < bytes.len && (bytes[end] < 64 || bytes[end] > 126) {
+    end += 1
+  }
+  if end == bytes.len {
+    if bytes.len > 64 || force_escape {
+      // Unterminated: drop it.
+      return bytes.len
+    }
+    return 0
+  }
+  final := bytes[end]
+  parameters := bytes[2..end]
+  // Bracketed paste: gathered by paste_continue until ESC [201~.
+  if final == '~' && slice.equal(parameters, "200") {
+    state.pasting = true
+    state.paste_length = 0
+    state.paste_since = ticks()
+    return end + 1
+  }
+  // SGR mouse: ESC [ < b ; x ; y M|m
+  if parameters.len > 0 && parameters[0] == '<' && (final == 'M' || final == 'm') {
+    values: [3]u32
+    count := numbers(parameters[1..], values[..])
+    if count == 3 {
+      button := values[0]
+      column := #cast(i32, values[1]) - 1
+      row := #cast(i32, values[2]) - 1
+      // Held modifiers ride along in the button code: 4 Shift, 8 Alt, 16 Ctrl.
+      held: u16 = 0
+      if (button & 4) != 0 {
+        held = held | ModShift
+      }
+      if (button & 8) != 0 {
+        held = held | ModAlt
+      }
+      if (button & 16) != 0 {
+        held = held | ModCtrl
+      }
+      state.mouse_modifiers = held
+      if (button & 64) != 0 {
+        mouse_event(1027, button & 1, column, row, true)
+      } else if (button & 32) != 0 {
+        mouse_event(1024, 0, column, row, true)
+      } else {
+        gui_button: u8 = 1
+        if (button & 3) == 1 {
+          gui_button = 2
+        } else if (button & 3) == 2 {
+          gui_button = 3
+        }
+        bit := #cast(u32, 1) << (#cast(u32, gui_button) - 1)
+        if final == 'M' {
+          state.buttons = state.buttons | bit
+          mouse_event(1025, gui_button, column, row, true)
+        } else {
+          state.buttons = state.buttons & ~bit
+          mouse_event(1026, gui_button, column, row, false)
+        }
+      }
+    }
+    return end + 1
+  }
+  values: [3]u32 = [1, 1, 0]
+  count := numbers(parameters, values[..])
+  modifiers: u16 = 0
+  if count >= 2 {
+    modifiers = kitty_modifiers(values[1])
+  }
+  // kitty keyboard: ESC [ code ; modifiers u
+  if final == 'u' {
+    code := values[0]
+    if code == 27 || code == 13 || code == 9 || code == 127 || code == 8 {
+      key := code
+      if code == 127 {
+        key = 8
+      }
+      queue_key(key, modifiers, 0)
+    } else if code < 1114112 {
+      character := code
+      if (modifiers & ModShift) != 0 && code >= 'a' && code <= 'z' && (modifiers & (ModCtrl | ModAlt)) == 0 {
+        character = code - 32
+      }
+      queue_key(code, modifiers, character)
+      if (modifiers & (ModCtrl | ModAlt)) == 0 && code >= 32 {
+        encoded: [4]u8
+        queue_text(encoded[..encode(character, encoded[..])])
+      }
+    }
+    return end + 1
+  }
+  if final == 'Z' {
+    queue_key(9, ModShift, 0)
+    return end + 1
+  }
+  key := special_key(final, values[0])
+  if key != 0 {
+    queue_key(key, modifiers, 0)
+  }
+  return end + 1
+}
+fn encode(character: u32, encoded: []u8) usize {
+  if character < 128 {
+    encoded[0] = #cast(u8, character)
+    return 1
+  }
+  if character < 2048 {
+    encoded[0] = #cast(u8, ((character >> 6) | 192))
+    encoded[1] = #cast(u8, ((character & 63) | 128))
+    return 2
+  }
+  if character < 65536 {
+    encoded[0] = #cast(u8, ((character >> 12) | 224))
+    encoded[1] = #cast(u8, (((character >> 6) & 63) | 128))
+    encoded[2] = #cast(u8, ((character & 63) | 128))
+    return 3
+  }
+  encoded[0] = #cast(u8, ((character >> 18) | 240))
+  encoded[1] = #cast(u8, (((character >> 12) & 63) | 128))
+  encoded[2] = #cast(u8, (((character >> 6) & 63) | 128))
+  encoded[3] = #cast(u8, ((character & 63) | 128))
+  return 4
+}
+fn find(bytes: []const u8, pattern: []const u8, from: usize) usize {
+  at := from
+  for at + pattern.len <= bytes.len {
+    if slice.equal(bytes[at..at + pattern.len], pattern) { return at }
+    at += 1
+  }
+  return bytes.len
+}
+fn numbers(text: []const u8, values: []u32) usize {
+  count: usize = 0
+  value: u32 = 0
+  digits := false
+  for byte in text {
+    if byte >= '0' && byte <= '9' {
+      if value < 100000000 {
+        value = value * 10 + (byte - '0')
+      }
+      digits = true
+    } else if byte == ';' || byte == ':' {
+      if count < values.len && digits {
+        values[count] = value
+      }
+      count += 1
+      value = 0
+      digits = false
+    }
+  }
+  if digits && count < values.len {
+    values[count] = value
+    count += 1
+  }
+  return count
+}
+fn parse_input(force_escape: bool) {
+  // A character queues a key and a text event; stop while the queue lacks
+  // room and leave the rest of the bytes for after it drains.
+  head: usize = 0
+  for head < state.input_used && state.event_count + 4 <= 64 {
+    used := parse_one(state.input[head..state.input_used], force_escape)
+    if used == 0 { break }
+    head += used
+  }
+  if head == 0 { return }
+  remaining := state.input_used - head
+  if remaining > 0 {
+    _ = slice.move(state.input[..], state.input[head..state.input_used])
+  }
+  state.input_used = remaining
+}
+fn read_input(timeout: i32) i32 {
+  if state.input_used >= state.input.len { return 0 }
+  count := tty_read(&state.input[state.input_used], #cast(i32, (state.input.len - state.input_used)), timeout)
+  if count > 0 {
+    state.input_used += #cast(usize, count)
+    if state.pasting {
+      state.paste_since = ticks()
+    }
+    if state.input_used > 0 && state.input[0] == 27 {
+      state.escape_since = ticks()
+    }
+  }
+  return count
+}
+fn take(event: *Event) bool {
+  for {
+    if state.event_count == 0 { return false }
+    event.* = state.events[state.event_head]
+    state.event_head = (state.event_head + 1) % 64
+    state.event_count -= 1
+    if (event.words[0] & 4294967295) != PendingText { break }
+    if state.key_text_input {
+      event.words[0] = (event.words[0] & 0xFFFFFFFF00000000) | 771
+      break
+    }
+  }
+  if (event.words[0] & 4294967295) == 768 {
+    key := #cast(*KeyEvent, event)
+    if key.scancode != 0 {
+      state.last_character = key.scancode
+    } else {
+      state.last_character = 0
+    }
+    key.scancode = 0
+    // The key's text follows it; it counts as typed only if text input was
+    // already on when the key was handed out, before the key could change it.
+    state.key_text_input = state.text_input
+  }
+  return true
+}
+// Wait up to milliseconds (-1 forever) for an event, with a bounded native wait.
+pub fn tui_wait(event: *Event, milliseconds: i32) bool {
+  // Thread wake-ups and pushed events arrive through the native queue.
+  if gui_poll(event) { return true }
+  if take(event) { return true }
+  // Bytes left over when the queue filled come before any new read.
+  if state.input_used > 0 {
+    parse_input(false)
+    if take(event) { return true }
+  }
+  if tty_resized() != 0 {
+    tui_measure()
+    state.full_redraw = true
+    resize := Event{}
+    resize.words[0] = 518
+    event.* = resize
+    return true
+  }
+  // A lone Escape becomes a key after a short pause; anything else waits.
+  wait := milliseconds
+  escape_pending := state.input_used > 0 && !state.pasting
+  if escape_pending && (wait < 0 || wait > 25) {
+    wait = 25
+  }
+  if state.pasting {
+    if ticks() - state.paste_since > 1000 {
+      // The end marker never came: keep what arrived and end the paste.
+      paste_append(state.input[..state.input_used])
+      state.input_used = 0
+      paste_finish()
+      return take(event)
+    }
+    if wait < 0 || wait > 200 {
+      wait = 200
+    }
+  }
+  count := read_input(wait)
+  // Woken by a worker thread: consume a queued native event or synthesize
+  // a user event so either frontend runs its pending service work.
+  if count == -2 {
+    if gui_poll(event) { return true }
+    wake := Event{}
+    wake.words[0] = WorkerWakeEvent
+    event.* = wake
+    return true
+  }
+  if count < 0 {
+    quit := Event{}
+    quit.words[0] = 256
+    event.* = quit
+    return true
+  }
+  parse_input(count == 0 && escape_pending)
+  if take(event) { return true }
+  return gui_poll(event)
+}
+pub fn tui_poll(event: *Event) bool {
+  return tui_wait(event, 0)
+}
+pub fn tui_push(event: *const Event) {
+  queue(event.*)
+}
+// Internal keyboard modifier masks. Terminals only say
+// what was held with a mouse report, so that is what this answers.
+pub fn tui_modifiers() u16 {
+  return state.mouse_modifiers
+}
+extern fn tty_suspend "dna_tty_suspend"() i32
+// Stop DNA as a shell job; on `fg`, redraw everything at the current size.
+pub fn tui_suspend() bool {
+  if !state.active || tty_suspend() == 0 { return false }
+  tui_measure()
+  state.full_redraw = true
+  return true
+}
+
+// Borrowed until the next text mutation or destruction.
+pub fn tui_text_bytes(handle: rawptr) []const u8 {
+  if handle == nil { return "" }
+  text := #cast(*TuiText, handle)
+  if !text.alive { return "" }
+  return text_bytes(text)
+}
+// Linear cell walk for selection and other read-only geometry consumers.
+pub fn tui_text_visit(handle: rawptr, callback: fn(rawptr, usize, usize, i32, i32, i32, i32, i32)bool, data: rawptr) bool {
+  if handle == nil || callback == nil { return false }
+  text := #cast(*TuiText, handle)
+  if !text.alive { return false }
+  step := LayoutStep{}
+  for layout_next(text, &step) {
+    width := step.width
+    if step.character == 9 {
+      width = (step.column / 4 + 1) * 4 - step.column
+    }
+    if step.character == 10 || step.character == 13 {
+      width = 0
+    }
+    if !callback(data, step.offset, step.bytes, step.row, step.column * #cast(i32, CellWidth), step.row * #cast(i32, CellHeight), width * #cast(i32, CellWidth), #cast(i32, CellHeight)) {
+      return false
+    }
+  }
+  return true
+}

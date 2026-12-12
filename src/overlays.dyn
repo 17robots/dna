@@ -84,6 +84,16 @@ fn panel(app: *App, kind: Panel) {
   }
 }
 
+fn submit_split(app: *App, typography: *Typography, vertical: bool) {
+  kind := app.prompt_state.panel
+  can_split := kind == .Buffers || kind == .ProjectSearch || (kind == .Open && !app.resource_state.fonts && (app.resource_state.kind == .None || app.resource_state.kind == .VcsStatus || app.resource_state.kind == .Diagnostics || app.resource_state.kind == .Jumps))
+  if can_split {
+    pane_split(app, vertical)
+    app.prompt_state.panel = kind
+  }
+  submit(app, typography)
+}
+
 fn submit(app: *App, typography: *Typography) {
   case app.prompt_state.panel {
     .ProjectSearch => { project_search_accept(app) }
@@ -154,7 +164,8 @@ fn submit(app: *App, typography: *Typography) {
 
 // Early overlay keys that take priority before keymap bindings (e.g., Settings,
 // file conflict, LSP lists/diagnostics/completion/edits).
-fn overlay_key_early(app: *App, key: u32) bool {
+fn overlay_key_early(app: *App, key: u32, modifiers: u16) bool {
+  control := (modifiers & ModCtrl) != 0
   case app.prompt_state.panel {
     .Setting => {
       if key == KeyEscape {
@@ -189,6 +200,14 @@ fn overlay_key_early(app: *App, key: u32) bool {
         app.prompt_state.panel = .None
         return true
       }
+      alt := (modifiers & ModAlt) != 0
+      lsp_nav := app.prompt_state.panel == .LspResults && (app.lsp.results.kind == .References || app.lsp.results.kind == .DocumentSymbol || app.lsp.results.kind == .WorkspaceSymbol || app.lsp.results.kind == .Definition || app.lsp.results.kind == .TypeDefinition || app.lsp.results.kind == .Implementation)
+      if lsp_nav && ((alt && (key == KeyV || key == KeyS)) || (control && key == KeyS)) {
+        pane_split(app, key == KeyV)
+        app.prompt_state.panel = .LspResults
+        lsp_accept(app)
+        return true
+      }
       if key == KeyReturn || (key == KeyTab && app.prompt_state.panel == .LspResults && app.lsp.results.kind == .Completion) {
         if app.prompt_state.panel == .LspEdit {
           lsp_apply(app)
@@ -209,7 +228,13 @@ fn overlay_key_early(app: *App, key: u32) bool {
         }
         return true
       }
-      if key == KeyBackspace && app.prompt_state.panel == .LspResults && (app.lsp.results.kind == .DocumentSymbol || app.lsp.results.kind == .WorkspaceSymbol) {
+      symbol_filter := app.prompt_state.panel == .LspResults && (app.lsp.results.kind == .DocumentSymbol || app.lsp.results.kind == .WorkspaceSymbol)
+      if symbol_filter && key == KeyBackspace {
+        lsp_symbol_query(app, "", true)
+        return true
+      }
+      if symbol_filter && control && key == KeyU {
+        app.lsp.symbol_query_length = 0
         lsp_symbol_query(app, "", true)
         return true
       }
@@ -217,11 +242,17 @@ fn overlay_key_early(app: *App, key: u32) bool {
       if app.prompt_state.panel == .Diagnostics {
         count = app.documents.slots[app.documents.active].diagnostics.count
       }
-      if key == KeyDown && app.prompt_state.selected + 1 < count {
+      plain_jk := !symbol_filter && !(app.prompt_state.panel == .LspResults && app.lsp.results.kind == .Completion) && modifiers == 0
+      move_down := key == KeyDown || (control && (key == KeyN || key == KeyJ)) || (plain_jk && key == KeyJ)
+      move_up := key == KeyUp || (control && (key == KeyP || key == KeyK)) || (plain_jk && key == KeyK)
+      if move_down && app.prompt_state.selected + 1 < count {
         app.prompt_state.selected += 1
       }
-      if key == KeyUp && app.prompt_state.selected > 0 {
+      if move_up && app.prompt_state.selected > 0 {
         app.prompt_state.selected -= 1
+      }
+      if plain_jk && (key == KeyJ || key == KeyK) {
+        app.binding_state.swallow = key
       }
       return true
     }
@@ -230,7 +261,8 @@ fn overlay_key_early(app: *App, key: u32) bool {
 }
 
 // Confirmation/preview modals handled right before user keybindings.
-fn overlay_key_modal(app: *App, key: u32) bool {
+fn overlay_key_modal(app: *App, key: u32, modifiers: u16) bool {
+  control := (modifiers & ModCtrl) != 0
   case app.prompt_state.panel {
     .PluginGrant, .PluginEdit => {
       if key == KeyEscape {
@@ -245,6 +277,8 @@ fn overlay_key_modal(app: *App, key: u32) bool {
       return true
     }
     .ReplacePreview => {
+      move_down := key == KeyDown || (control && (key == KeyN || key == KeyJ)) || (modifiers == 0 && key == KeyJ)
+      move_up := key == KeyUp || (control && (key == KeyP || key == KeyK)) || (modifiers == 0 && key == KeyK)
       if key == KeyEscape {
         replace_release(app)
         app.prompt_state.panel = .None
@@ -252,10 +286,13 @@ fn overlay_key_modal(app: *App, key: u32) bool {
         replace_apply(app)
       } else if key == KeySpace && app.prompt_state.selected < app.replacement.plan.count {
         app.replacement.plan.files[app.prompt_state.selected].enabled = !app.replacement.plan.files[app.prompt_state.selected].enabled
-      } else if key == KeyDown && app.prompt_state.selected + 1 < app.replacement.plan.count {
+      } else if move_down && app.prompt_state.selected + 1 < app.replacement.plan.count {
         app.prompt_state.selected += 1
-      } else if key == KeyUp && app.prompt_state.selected > 0 {
+      } else if move_up && app.prompt_state.selected > 0 {
         app.prompt_state.selected -= 1
+      }
+      if modifiers == 0 && (key == KeyJ || key == KeyK) {
+        app.binding_state.swallow = key
       }
       return true
     }
@@ -360,13 +397,16 @@ fn overlay_key_active(app: *App, typography: *Typography, key: u32, modifiers: u
       return true
     }
     .DirectoryApply => {
+      control := (modifiers & ModCtrl) != 0
+      move_down := key == KeyDown || (control && (key == KeyN || key == KeyJ)) || (modifiers == 0 && key == KeyJ)
+      move_up := key == KeyUp || (control && (key == KeyP || key == KeyK)) || (modifiers == 0 && key == KeyK)
       if key == KeyEscape {
         app.prompt_state.panel = .Directory
       } else if key == KeyReturn {
         explorer_apply(app)
-      } else if key == KeyDown && app.explorer.preview_row + 1 < app.explorer.edit_count {
+      } else if move_down && app.explorer.preview_row + 1 < app.explorer.edit_count {
         app.explorer.preview_row += 1
-      } else if key == KeyUp && app.explorer.preview_row > 0 {
+      } else if move_up && app.explorer.preview_row > 0 {
         app.explorer.preview_row -= 1
       }
       return true

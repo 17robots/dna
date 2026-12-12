@@ -15,6 +15,7 @@ struct SyntaxRange { start, end, kind: u32 }
 struct SyntaxChange { revision: u64, low, old_high, high, old_length, row, column: u32 }
 struct SyntaxWorker {
   name: [65]u8, library, parser, query, published, objects: rawptr,
+  root: []u8, root_len: usize,
   query_predicates, object_predicates: *Predicates,
   // Text-object ranges of the published tree: object_count SyntaxRange
   // entries in byte storage, swapped in whole like colors.
@@ -282,6 +283,7 @@ fn syntax_worker(context: rawptr) i32 {
   scratch_ranges: []u8 = scratch_empty[..]
   retained: rawptr = nil
   stream_cache := SyntaxStreamCache{}
+  inject_cache := InjectCache{}
   if input == nil || previous == nil {
     dna_memory_free(#cast(rawptr, input))
     dna_memory_free(#cast(rawptr, previous))
@@ -303,6 +305,7 @@ fn syntax_worker(context: rawptr) i32 {
       worker.pending = false
       atomic.store_u32(&worker.cancel, 0, atomic.SeqCst)
       dna_mutex_unlock(worker.mutex)
+      inject_cache_release(&inject_cache)
       syntax_tree_delete(retained)
       retained = nil
       syntax_stream_run(worker, &request, &stream_cache)
@@ -377,12 +380,16 @@ fn syntax_worker(context: rawptr) i32 {
     source := SyntaxSource{ payload: #cast(rawptr, input), read: syntax_read }
     options := SyntaxParseOptions{ payload: #cast(rawptr, &deadline), progress: syntax_progress }
     tree := syntax_parse(worker.parser, retained, source, options)
+    inject_cache_release(&inject_cache)
     syntax_tree_delete(retained)
     retained = tree
     complete := tree != nil
     if tree != nil {
       text := PredicateSource{ context: #cast(rawptr, &input.text[0]), length: input.length, range: pred_contiguous }
       complete = syntax_query_colors(worker, tree, &deadline, &text, 0, input.length, false, &scratch_colors[0])
+      if complete {
+        syntax_apply_injections(worker, &inject_cache, input.text[..input.length], &deadline, &scratch_colors[0])
+      }
     } else {
       syntax_parser_reset(worker.parser)
     }
@@ -440,6 +447,7 @@ fn syntax_worker(context: rawptr) i32 {
     }
     dna_mutex_unlock(worker.mutex)
   }
+  inject_cache_release(&inject_cache)
   syntax_tree_delete(retained)
   syntax_tree_delete(stream_cache.tree)
   syntax_buffer_free(previous.text)
@@ -508,6 +516,7 @@ fn syntax_release(worker: *SyntaxWorker) {
   syntax_buffer_free(worker.text)
   syntax_buffer_free(worker.colors)
   syntax_buffer_free(worker.ranges)
+  syntax_buffer_free(worker.root)
   dna_memory_free(#cast(rawptr, worker))
 }
 fn syntax_open(root: *const u8, filename: *const u8, selected: *const u8) *SyntaxWorker {
@@ -589,6 +598,12 @@ fn syntax_open(root: *const u8, filename: *const u8, selected: *const u8) *Synta
       name_length = 64
     }
     _ = copy(&worker.name[0], name, name_length)
+    root_len := string_length(root)
+    if root_len > 0 && syntax_reserve(&worker.root, root_len) {
+      _ = copy(&worker.root[0], root, root_len)
+      worker.root[root_len] = 0
+      worker.root_len = root_len
+    }
     worker.library = library
     worker.parser = syntax_parser_new()
     query := #cast(*u8, dna_memory_alloc(262144, 0))

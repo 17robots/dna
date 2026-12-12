@@ -1,0 +1,382 @@
+// Bounded Tree-sitter language injections for Markdown fenced code blocks and
+// HTML / Vue / Svelte <script> and <style> regions.
+//
+// Runs on the SyntaxWorker background thread right after primary highlight
+// queries finish. Caches at most 4 secondary grammars per worker and frees
+// every parser, query, predicate table and library handle before the worker
+// exits so native memory accounting stays strictly balanced.
+
+const InjectCacheLimit: usize = 4
+const InjectRegionMaxBytes: usize = 262144
+
+struct InjectGrammar {
+  name: [65]u8,
+  name_len: usize,
+  library: rawptr,
+  parser: rawptr,
+  query: rawptr,
+  predicates: *Predicates,
+  failed: bool,
+}
+
+struct InjectCache {
+  entries: [4]InjectGrammar,
+  count: usize,
+}
+
+struct InjectSlice {
+  data: *const u8,
+  length: u32,
+}
+
+fn inject_read(context: rawptr, byte: u32, position: SyntaxPoint, length: *u32) *const u8 {
+  src := #cast(*InjectSlice, context)
+  length.* = 0
+  if byte < src.length {
+    length.* = src.length - byte
+    return &#slice(src.data, src.length)[byte]
+  }
+  return src.data
+}
+
+fn inject_cache_release(cache: *InjectCache) {
+  for i in 0..cache.count {
+    entry := &cache.entries[i]
+    predicates_free(entry.predicates)
+    syntax_query_delete(entry.query)
+    syntax_parser_delete(entry.parser)
+    if entry.library != nil {
+      _ = syntax_dlclose(entry.library)
+    }
+  }
+  cache.count = 0
+}
+
+fn inject_ascii_lower(byte: u8) u8 {
+  if byte >= 'A' && byte <= 'Z' { return byte + 32 }
+  return byte
+}
+
+fn inject_eq_ci(a: []const u8, b: []const u8) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if inject_ascii_lower(a[i]) != inject_ascii_lower(b[i]) { return false }
+  }
+  return true
+}
+
+fn inject_contains_ci(haystack: []const u8, needle: []const u8) bool {
+  if needle.len == 0 || haystack.len < needle.len { return false }
+  for i in 0..=haystack.len - needle.len {
+    if inject_eq_ci(haystack[i..i + needle.len], needle) { return true }
+  }
+  return false
+}
+
+// Map common Markdown fence tags and HTML script/style tags to DNA grammar names.
+fn inject_canonical_name(raw: []const u8, out: []u8) []const u8 {
+  lower: [64]u8
+  if raw.len == 0 || raw.len > 64 { return out[..0] }
+  for i in 0..raw.len {
+    ch := inject_ascii_lower(raw[i])
+    if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '+') {
+      return out[..0]
+    }
+    lower[i] = ch
+  }
+  tag := lower[..raw.len]
+  mapped: []const u8 = tag
+  if pred_equal(tag, "rs") {
+    mapped = "rust"
+  } else if pred_equal(tag, "py") || pred_equal(tag, "py3") || pred_equal(tag, "python3") {
+    mapped = "python"
+  } else if pred_equal(tag, "js") || pred_equal(tag, "jsx") || pred_equal(tag, "mjs") || pred_equal(tag, "cjs") {
+    mapped = "javascript"
+  } else if pred_equal(tag, "ts") || pred_equal(tag, "mts") || pred_equal(tag, "cts") {
+    mapped = "typescript"
+  } else if pred_equal(tag, "sh") || pred_equal(tag, "shell") || pred_equal(tag, "zsh") {
+    mapped = "bash"
+  } else if pred_equal(tag, "yml") {
+    mapped = "yaml"
+  } else if pred_equal(tag, "c++") || pred_equal(tag, "cxx") || pred_equal(tag, "cc") || pred_equal(tag, "hpp") {
+    mapped = "cpp"
+  } else if pred_equal(tag, "md") {
+    mapped = "markdown"
+  } else if pred_equal(tag, "htm") {
+    mapped = "html"
+  } else if pred_equal(tag, "dy") {
+    mapped = "dyn"
+  } else if pred_equal(tag, "jsonc") {
+    mapped = "json"
+  }
+  // Reject names containing '-' or '+' after alias mapping (grammar dirs use [a-z0-9_]).
+  for byte in mapped {
+    if !((byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '_') {
+      return out[..0]
+    }
+  }
+  if mapped.len == 0 || mapped.len > out.len { return out[..0] }
+  _ = copy(&out[0], &mapped[0], mapped.len)
+  return out[..mapped.len]
+}
+
+fn inject_load_grammar(worker: *SyntaxWorker, cache: *InjectCache, lang: []const u8) *InjectGrammar {
+  if lang.len == 0 || lang.len > 64 || worker.root.len == 0 { return nil }
+  for i in 0..cache.count {
+    entry := &cache.entries[i]
+    if entry.name_len == lang.len && pred_equal(entry.name[..entry.name_len], lang) {
+      if entry.failed || entry.parser == nil || entry.query == nil { return nil }
+      return entry
+    }
+  }
+  if cache.count >= InjectCacheLimit { return nil }
+  entry := &cache.entries[cache.count]
+  cache.count += 1
+  entry.* = InjectGrammar{ name_len: lang.len, failed: true }
+  _ = copy(&entry.name[0], &lang[0], lang.len)
+  entry.name[lang.len] = 0
+
+  package: [4096]u8
+  version_directory: [4096]u8
+  root_text := worker.root[..worker.root_len]
+  if !install_path(package[..], root_text, "/", lang, "") || dna_language_resolve_directory(&package[0], &version_directory[0], version_directory.len) < 0 {
+    return nil
+  }
+  path: [4096]u8
+  if !syntax_path(path[..], &version_directory[0], "parser.so") { return nil }
+  library := syntax_dlopen(&path[0], 2)
+  if library == nil { return nil }
+
+  symbol: [300]u8
+  used: usize = 0
+  _ = syntax_put(symbol[..], &used, "tree_sitter_")
+  _ = syntax_put(symbol[..], &used, lang)
+  symbol[used] = 0
+  language := #cast(fn() rawptr, proc_symbol(library, &symbol[0]))
+  if language == nil {
+    _ = syntax_dlclose(library)
+    return nil
+  }
+  parser := syntax_parser_new()
+  if parser == nil || !syntax_language(parser, language()) {
+    syntax_parser_delete(parser)
+    _ = syntax_dlclose(library)
+    return nil
+  }
+  query_buf := #cast(*u8, dna_memory_alloc(262144, 0))
+  qlen: i32 = -1
+  if query_buf != nil && syntax_path(path[..], &version_directory[0], "highlights.scm") {
+    qlen = syntax_readfile(&path[0], query_buf, 262144)
+  }
+  offset: u32 = 0
+  err: u32 = 0
+  query: rawptr = nil
+  if qlen > 0 {
+    query = syntax_query_new(language(), query_buf, #cast(u32, qlen), &offset, &err)
+  }
+  dna_memory_free(#cast(rawptr, query_buf))
+  if query == nil {
+    syntax_parser_delete(parser)
+    _ = syntax_dlclose(library)
+    return nil
+  }
+  preds := predicates_compile(query)
+  if preds == nil {
+    syntax_query_delete(query)
+    syntax_parser_delete(parser)
+    _ = syntax_dlclose(library)
+    return nil
+  }
+  entry.library = library
+  entry.parser = parser
+  entry.query = query
+  entry.predicates = preds
+  entry.failed = false
+  return entry
+}
+
+fn inject_highlight_region(worker: *SyntaxWorker, cache: *InjectCache, lang: []const u8, text: []const u8, start: usize, end: usize, deadline: *SyntaxDeadline, output: *u8) {
+  if end <= start || end - start > InjectRegionMaxBytes || end > text.len { return }
+  if syntax_cooperate(deadline) { return }
+  grammar := inject_load_grammar(worker, cache, lang)
+  if grammar == nil { return }
+  region_len := #cast(u32, end - start)
+  region := InjectSlice{ data: &text[start], length: region_len }
+  source := SyntaxSource{ payload: #cast(rawptr, &region), read: inject_read }
+  parse_opts := SyntaxParseOptions{ payload: #cast(rawptr, deadline), progress: syntax_progress }
+  syntax_parser_reset(grammar.parser)
+  tree := syntax_parse(grammar.parser, nil, source, parse_opts)
+  if tree == nil {
+    syntax_parser_reset(grammar.parser)
+    return
+  }
+  defer syntax_tree_delete(tree)
+  query_opts := SyntaxQueryOptions{ payload: #cast(rawptr, deadline), progress: syntax_query_progress }
+  cursor := syntax_query_start(grammar.query, tree, &query_opts, 0, region_len, false)
+  if cursor == nil { return }
+  defer syntax_cursor_delete(cursor)
+  pred_src := PredicateSource{ context: #cast(rawptr, &text[start]), length: region_len, range: pred_contiguous }
+  painted := #slice(output, text.len)
+  // Clear outer host color (e.g. markdown markup.raw string style) before painting injected tokens.
+  _ = syntax_fill(&painted[start], 0, end - start)
+  match := TsMatch{}
+  capture: u32 = 0
+  for !syntax_cooperate(deadline) && syntax_cursor_next(cursor, &match, &capture) {
+    if !predicates_pass_source(grammar.predicates, &match, &pred_src) { continue }
+    entry := #slice(match.captures, match.capture_count)[capture]
+    size: u32 = 0
+    name := syntax_capture_name(grammar.query, entry.index, &size)
+    color := syntax_style(#slice(name, size))
+    s := pred_start(entry.node)
+    e := pred_end(entry.node)
+    if e > region_len {
+      e = region_len
+    }
+    if color != 0 && s < e {
+      _ = syntax_fill(&painted[start + s], color, e - s)
+    }
+  }
+}
+
+fn inject_markdown_fences(worker: *SyntaxWorker, cache: *InjectCache, text: []const u8, deadline: *SyntaxDeadline, output: *u8) {
+  pos: usize = 0
+  in_fence := false
+  fence_char: u8 = 0
+  fence_len: usize = 0
+  body_start: usize = 0
+  lang_buf: [64]u8
+  lang_len: usize = 0
+  for pos < text.len && !syntax_cooperate(deadline) {
+    line_start := pos
+    line_end := pos
+    for line_end < text.len && text[line_end] != 10 {
+      line_end += 1
+    }
+    next_pos := line_end
+    if next_pos < text.len {
+      next_pos += 1
+    }
+    // Trim up to 3 leading spaces (CommonMark fence indentation).
+    i := line_start
+    spaces: usize = 0
+    for i < line_end && text[i] == ' ' && spaces < 3 {
+      i += 1
+      spaces += 1
+    }
+    if !in_fence {
+      if i + 2 < line_end && (text[i] == '`' || text[i] == '~') {
+        ch := text[i]
+        run: usize = 0
+        for i < line_end && text[i] == ch {
+          i += 1
+          run += 1
+        }
+        if run >= 3 {
+          for i < line_end && (text[i] == ' ' || text[i] == '\t') {
+            i += 1
+          }
+          tag_start := i
+          for i < line_end && text[i] != ' ' && text[i] != '\t' && text[i] != '\r' && text[i] != ',' && text[i] != '{' && text[i] != '`' {
+            i += 1
+          }
+          in_fence = true
+          fence_char = ch
+          fence_len = run
+          body_start = next_pos
+          canon := inject_canonical_name(text[tag_start..i], lang_buf[..])
+          lang_len = canon.len
+        }
+      }
+    } else {
+      closing := false
+      if i + fence_len <= line_end && text[i] == fence_char {
+        run: usize = 0
+        for i < line_end && text[i] == fence_char {
+          i += 1
+          run += 1
+        }
+        if run >= fence_len {
+          for i < line_end && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r') {
+            i += 1
+          }
+          if i == line_end {
+            closing = true
+          }
+        }
+      }
+      if closing {
+        if lang_len > 0 && line_start > body_start {
+          inject_highlight_region(worker, cache, lang_buf[..lang_len], text, body_start, line_start, deadline, output)
+        }
+        in_fence = false
+        lang_len = 0
+      }
+    }
+    pos = next_pos
+  }
+  if in_fence && lang_len > 0 && text.len > body_start {
+    inject_highlight_region(worker, cache, lang_buf[..lang_len], text, body_start, text.len, deadline, output)
+  }
+}
+
+fn inject_html_tags(worker: *SyntaxWorker, cache: *InjectCache, text: []const u8, deadline: *SyntaxDeadline, output: *u8) {
+  pos: usize = 0
+  for pos < text.len && !syntax_cooperate(deadline) {
+    if text[pos] != '<' {
+      pos += 1
+      continue
+    }
+    is_script := pos + 7 <= text.len && inject_eq_ci(text[pos..pos + 7], "<script") && (pos + 7 == text.len || text[pos + 7] == '>' || text[pos + 7] == ' ' || text[pos + 7] == '\t' || text[pos + 7] == '\n' || text[pos + 7] == '\r')
+    is_style := !is_script && pos + 6 <= text.len && inject_eq_ci(text[pos..pos + 6], "<style") && (pos + 6 == text.len || text[pos + 6] == '>' || text[pos + 6] == ' ' || text[pos + 6] == '\t' || text[pos + 6] == '\n' || text[pos + 6] == '\r')
+    if !is_script && !is_style {
+      pos += 1
+      continue
+    }
+    // Find closing '>' of opening tag.
+    open_end := pos + 6
+    for open_end < text.len && text[open_end] != '>' {
+      open_end += 1
+    }
+    if open_end >= text.len { break }
+    // Skip self-closing tags like <script .../>.
+    if open_end > pos && text[open_end - 1] == '/' {
+      pos = open_end + 1
+      continue
+    }
+    attrs := text[pos..open_end]
+    body_start := open_end + 1
+    close_tag: []const u8 = "</style"
+    lang: []const u8 = "css"
+    if is_script {
+      close_tag = "</script"
+      lang = "javascript"
+      if inject_contains_ci(attrs, "typescript") || inject_contains_ci(attrs, "\"ts\"") || inject_contains_ci(attrs, "'ts'") {
+        lang = "typescript"
+      }
+    }
+    close_pos := body_start
+    found := false
+    for close_pos + close_tag.len <= text.len {
+      if text[close_pos] == '<' && inject_eq_ci(text[close_pos..close_pos + close_tag.len], close_tag) {
+        found = true
+        break
+      }
+      close_pos += 1
+    }
+    if !found { break }
+    if close_pos > body_start {
+      inject_highlight_region(worker, cache, lang, text, body_start, close_pos, deadline, output)
+    }
+    pos = close_pos + close_tag.len
+  }
+}
+
+fn syntax_apply_injections(worker: *SyntaxWorker, cache: *InjectCache, text: []const u8, deadline: *SyntaxDeadline, output: *u8) {
+  if worker.root_len == 0 || text.len == 0 { return }
+  host_name := worker.name[..string_length(&worker.name[0])]
+  if pred_equal(host_name, "markdown") {
+    inject_markdown_fences(worker, cache, text, deadline, output)
+  } else if pred_equal(host_name, "html") || pred_equal(host_name, "vue") || pred_equal(host_name, "svelte") {
+    inject_html_tags(worker, cache, text, deadline, output)
+  }
+}

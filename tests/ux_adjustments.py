@@ -124,7 +124,45 @@ for binary in binaries:
             wait(lambda: 'New file' in screen(), 'create file prompt from refocused tree')
             session.send(b'added.txt\r', 0.3)
             wait(lambda: (project / 'added.txt').is_file(), 'created new file after refocusing tree')
-            print(f'PASS tree focus, rename cursor movement, and silent format_on_save ({binary.name})', flush=True)
+            # Return to editor, open a vertical split with a second buffer, and verify
+            # Ctrl-w w cycles through the splits into the docked tree explorer.
+            session.send(b'\x17', 0.15)
+            session.send(b'l', 0.2)
+            # Active buffer has the bullet indicator in the docked tree.
+            wait(lambda: any('• ' in row and 'exampl_name.txt' in row for row in session.rows()), 'tree marks active buffer with bullet')
+            # Toggle slim top buffer bar and verify open buffer tab appears.
+            session.send(b':buffer-bar\r', 0.25)
+            wait(lambda: 'Buffer bar enabled.' in screen(), 'buffer bar enabled')
+            session.send(b'\x17', 0.15)
+            session.send(b'v', 0.2)
+            session.send(b':e added.txt\r', 0.3)
+            wait(lambda: 'added.txt' in screen(), 'opened second buffer in split')
+            # Interactive split resize and swap (Ctrl-w >, Ctrl-w <, Ctrl-w x).
+            session.send(b'\x17>', 0.15)
+            session.send(b'\x17<', 0.15)
+            session.send(b'\x17x', 0.2)
+            # Open buffer picker and split-open with Alt-v.
+            session.send(b' b', 0.25)
+            wait(lambda: 'buffers >' in screen(), 'buffer picker opened')
+            session.send(b'\x1bv', 0.3)
+            wait(lambda: 'buffers >' not in screen() and 'NORMAL' in screen(), 'Alt-v split-opened from buffer picker')
+            # Close extra split back to two splits, then hop across splits into docked tree with Ctrl-w w.
+            session.send(b'\x17q', 0.2)
+            # Cycle from left split -> right split -> docked tree with Ctrl-w w.
+            session.send(b'\x17w', 0.15)
+            session.send(b'\x17w', 0.2)
+            session.send(b'a', 0.2)
+            wait(lambda: 'New file' in screen(), 'Ctrl-w w reached docked tree with multiple splits open')
+            session.send(b'\x1b', 0.15)
+            # In the focused tree, pressing 'v' on a file opens it in a vertical split;
+            # Space c from the tree closes the tree without closing the open buffer.
+            session.send(b'j', 0.1)
+            session.send(b'v', 0.3)
+            wait(lambda: 'NORMAL' in screen(), 'v opened tree file in vertical split')
+            session.send(b' E', 0.2)
+            session.send(b' c', 0.2)
+            wait(lambda: 'NORMAL' in screen(), 'Space c closed tree without exiting editor')
+            print(f'PASS tree focus, multi-pane window hop, resize/swap, buffer bar, Alt-v split, v-split, Space c, rename, and format_on_save ({binary.name})', flush=True)
         finally:
             session.close()
 
@@ -242,7 +280,29 @@ for binary in binaries:
             if shutil.which('dcf'):
                 dcf_check = subprocess.run(['dcf', 'check', str(cfg_dir / 'config.dcf')], env=env, capture_output=True, text=True)
                 assert dcf_check.returncode == 0, (dcf_check.stdout, dcf_check.stderr)
-            print(f'PASS :config defaults to config.dcf + installs $dna schemas ({binary.name})', flush=True)
+            # :config subcommands open or scaffold each configurable file and the config dir.
+            session.send(b':config project\r', 0.4)
+            wait(lambda: 'Project DNA configuration' in screen(), ':config project opened dna.dcf starter')
+            assert (directory / 'dna.dcf').is_file(), ':config project created dna.dcf'
+            session.send(b':config languages\r', 0.4)
+            wait(lambda: '//@schema $dna/languages' in screen(), ':config languages opened languages.dcf starter')
+            assert (cfg_dir / 'languages.dcf').is_file(), ':config languages created languages.dcf'
+            session.send(b':config lsp\r', 0.4)
+            wait(lambda: 'Language server overrides' in screen(), ':config lsp opened lsp.dcf starter')
+            assert (cfg_dir / 'lsp.dcf').is_file(), ':config lsp created lsp.dcf'
+            session.send(b':config plugins\r', 0.4)
+            wait(lambda: 'Local plugin catalog' in screen(), ':config plugins opened plugin-catalog.dcf starter')
+            assert (cfg_dir / 'plugin-catalog.dcf').is_file(), ':config plugins created plugin-catalog.dcf'
+            session.send(b':config theme nord\r', 0.4)
+            wait(lambda: 'base = nord' in screen(), ':config theme nord opened custom theme starter')
+            assert (cfg_dir / 'themes' / 'nord.dcf').is_file(), ':config theme nord created themes/nord.dcf'
+            if shutil.which('dcf'):
+                for path in (directory / 'dna.dcf', cfg_dir / 'languages.dcf', cfg_dir / 'themes' / 'nord.dcf'):
+                    check = subprocess.run(['dcf', 'check', str(path)], env=env, capture_output=True, text=True)
+                    assert check.returncode == 0, (str(path), check.stdout, check.stderr)
+            session.send(b':config dir\r', 0.4)
+            wait(lambda: 'config.dcf' in screen() and 'languages.dcf' in screen(), ':config dir opened config directory in explorer')
+            print(f'PASS :config + targets (project/languages/lsp/plugins/theme/dir) + $dna schemas ({binary.name})', flush=True)
         finally:
             session.close()
 

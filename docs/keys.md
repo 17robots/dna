@@ -157,7 +157,7 @@ Named registers, macros and syntax-aware selections are covered under Registers,
 macros, and syntax navigation below.
 The implementation queue and remaining compatibility work are tracked in
 [IMPLEMENTATION.md](implementation.md).
-Command-key overrides are supported through config. Picker arrows also accept Ctrl-N/J and Ctrl-P/K; Ctrl-U clears a prompt.
+Command-key overrides are supported through config. Picker arrows also accept Ctrl-N/J and Ctrl-P/K; Ctrl-U clears a prompt. File, buffer, project search, and LSP navigation pickers also accept Alt-V (vertical split) and Alt-S / Ctrl-S (horizontal split).
 
 Each document retains its text, undo history, cursor, selection, editing mode,
 and scroll position when switched away. Opening another file preserves the
@@ -173,7 +173,7 @@ changes the focused window. Views of the same buffer share edits and undo histor
 retained cursor positions follow insertions, deletions, and undo/redo. Closing a
 window leaves its buffer open, including unsaved edits. Closing a buffer updates
 all windows showing it. The focused window has an accent along its top edge.
-Use `:resize 25` to give the focused side 25% of its parent split, `:equalize`
+Use `:resize 25` to give the focused side 25% of its parent split, `Ctrl-w >` / `<` / `+` / `-` to step split width/height, `Ctrl-w x` to swap adjacent panes, `:equalize`
 (or Space w =) to balance splits, and `:layout-save path.toml` to save their shape.
 
 Line numbers are relative except for the current line, which shows its absolute

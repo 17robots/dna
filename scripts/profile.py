@@ -6,7 +6,7 @@ pickers). Dyn has no conditional compilation, so the build stages a copy of
 src/ without the files of modules left out, puts small stubs in their place
 (modules/stubs/), and writes build_profile.dyn listing what is included.
 
-Usage: profile.py NAME [MODE]      (profiles/NAME.toml or ~/.config/dna/profiles/NAME.toml)
+Usage: profile.py NAME [MODE]      (profiles/NAME.dcf or ~/.config/dna/profiles/NAME.dcf; .toml fallback)
        profile.py --keymaps helix,vim --frontends gui [--name custom] [MODE]
 """
 import os
@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 # Every module, its source files under src/, and stubs for files that other
 # code calls into. Modules without files are part of the shared core today.
 SLOTS = {
-    'keymaps': {'helix': [], 'vim': ['vim.dyn', 'vim_motions.dyn', 'vim_operators.dyn']},
+    'keymaps': {'helix': [], 'vim': ['vim.dyn', 'vim_dispatch.dyn', 'vim_motions.dyn', 'vim_operators.dyn']},
     'frontends': {'gui': ['platform/gui.dyn', 'text/native.dyn'], 'tui': []},
     'explorers': {'buffer': [], 'tree': ['tree_explorer.dyn', 'tree_view.dyn']},
     'pickers': {'full': [], 'compact': ['picker_compact.dyn'], 'dropdown': ['picker_dropdown.dyn']},
@@ -40,19 +40,20 @@ GUI_STUBS = {
 
 def load(name):
     for directory in (ROOT / 'profiles', Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'dna/profiles'):
-        path = directory / f'{name}.toml'
-        if path.is_file():
-            chosen = {}
-            for line in path.read_text().splitlines():
-                line = line.split('#', 1)[0].strip()
-                if not line:
-                    continue
-                key, _, value = line.partition('=')
-                key, value = key.strip(), value.strip()
-                if key not in SLOTS or not (value.startswith('[') and value.endswith(']')):
-                    raise SystemExit(f'{path}: expected slot = ["module", ...] lines, got: {line}')
-                chosen[key] = [item.strip().strip('"') for item in value[1:-1].split(',') if item.strip()]
-            return chosen
+        for suffix in ('.dcf', '.toml'):
+            path = directory / f'{name}{suffix}'
+            if path.is_file():
+                chosen = {}
+                for line in path.read_text().splitlines():
+                    line = line.split('//', 1)[0].split('#', 1)[0].strip()
+                    if not line:
+                        continue
+                    key, _, value = line.partition('=')
+                    key, value = key.strip(), value.strip()
+                    if key not in SLOTS or not (value.startswith('[') and value.endswith(']')):
+                        raise SystemExit(f'{path}: expected slot = [module, ...] lines, got: {line}')
+                    chosen[key] = [item.strip().strip('"') for item in value[1:-1].split(',') if item.strip()]
+                return chosen
     raise SystemExit(f'No profile {name!r} in profiles/ or ~/.config/dna/profiles/.')
 
 

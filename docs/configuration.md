@@ -6,10 +6,11 @@ Copy [config.example.dcf](../config.example.dcf) to `~/.config/dna/config.dcf`
 (or run `dna --init-config` or `:config` to scaffold a starter file without
 overwriting), validated by [config.schema.dcf](../config.schema.dcf) via
 `dcf check` and `dcf lsp`. DNA installs its schemas in `~/.dna/schemas`, where
-dcf resolves the `$dna` prefix, so a config or theme anywhere only needs
-`//@schema $dna/config` or `//@schema $dna/theme` as its first line, with no
-schema file beside it. `--init-config` and `:config` install them, and DNA
-refreshes them at startup after an upgrade whenever the active config is `.dcf`.
+dcf resolves the `$dna` prefix, so a config, theme, or language registry
+anywhere only needs `//@schema $dna/config`, `//@schema $dna/theme`, or
+`//@schema $dna/languages` as its first line, with no schema file beside it.
+`--init-config` and `:config` install them, and DNA refreshes them at startup
+after an upgrade whenever the active config is `.dcf`.
 Existing `~/.config/dna/config.toml` and `dna.toml` files remain supported for
 compatibility. Custom theme files also support both `.dcf` (see
 [theme.schema.dcf](../theme.schema.dcf)) and `.toml`. When both exist, `config.dcf`
@@ -17,7 +18,16 @@ takes priority (and in projects, `dna.dcf` takes priority over `dna.toml`).
 `XDG_CONFIG_HOME` and `DNA_CONFIG` override the global location. Config is loaded
 at startup; `:config-check` validates config files without mutating active settings,
 `:config-reload` applies edits without restarting, and `:config` opens or initializes
-your config file. DNA does not overwrite your personal config.
+your config file without overwriting existing files. Pass a target to open other
+configurable files directly (with palette completion after `:config `):
+
+- `:config` / `:config global` — `~/.config/dna/config.dcf`
+- `:config project` — current project's `dna.dcf` (or existing `dna.toml`)
+- `:config languages` — `~/.config/dna/languages.dcf` (or existing `languages.toml`)
+- `:config lsp` — `~/.config/dna/lsp.dcf` (or existing `lsp.json`)
+- `:config plugins` — `~/.config/dna/plugin-catalog.dcf` (or existing `plugin-catalog.json`)
+- `:config theme [name]` — active custom theme file, or `~/.config/dna/themes/<name>.dcf`
+- `:config dir` — opens `~/.config/dna` in the explorer
 `:format` (`Space F`, and `=` in Helix mode) formats via the active LSP server when
 available, and falls back to `dyn fmt -` for Dyn and `dcf fmt -` for DCF when no
 custom formatter is configured. Set `files { format_on_save = true }` (or
@@ -46,24 +56,25 @@ can pin any slot.
 
 A build profile chooses which modules are compiled in. `just build` includes
 everything; `just build-profile minimal` builds `build/dna-minimal` from
-[profiles/minimal.toml](../profiles/minimal.toml) (Helix keys only). Profiles are
-files like:
+[profiles/minimal.dcf](../profiles/minimal.dcf) (Helix keys only). Profiles are
+DCF files like:
 
-```toml
-keymaps = ["helix", "vim"]
-frontends = ["gui", "tui"]
-explorers = ["buffer"]
-pickers = ["full"]
+```dcf
+keymaps = [helix, vim]
+frontends = [gui, tui]
+explorers = [buffer]
+pickers = [full]
 ```
 
-in `profiles/` or `~/.config/dna/profiles/`. `scripts/profile.py --keymaps helix
+in `profiles/` or `~/.config/dna/profiles/` (legacy `.toml` profiles remain
+supported). `scripts/profile.py --keymaps helix
 --name small` builds one without a file. Dyn has no conditional compilation, so
 a profile build stages `src/` without the modules left out and puts stubs from
 `modules/stubs/` in their place; a left-out module's code is not in the binary.
 Helix keys, the editable explorer and the full picker are the shared base and
 stay in every profile; a profile needs at least one frontend.
 
-`just build-profile terminal` ([profiles/terminal.toml](../profiles/terminal.toml))
+`just build-profile terminal` ([profiles/terminal.dcf](../profiles/terminal.dcf))
 builds `build/dna-terminal` with only the terminal frontend. The GUI backend
 (`src/platform/gui.dyn`, `src/text/native.dyn`) is replaced by concrete native interface stubs and
 the native library is built without GUI or Fontconfig code, so the binary links
@@ -79,9 +90,9 @@ docks it elsewhere or floats it). Like NERDTree, a docked tree stays beside the
 panes after you open a file, with focus on the file. **Space e** toggles the
 tree from anywhere: it closes an open tree, focused or not, and otherwise opens
 it on the current file. **Space E**, **Ctrl-w h** (moving toward the docked edge),
-**Ctrl-w w** (when a single editor pane is open), or a click moves focus back to an
+**Ctrl-w w** (cycles across splits and into the docked tree), or a click moves focus back to an
 open tree; **Ctrl-w l** / **Ctrl-w w** / **Esc** returns focus to the editor without
-closing it. Set `explorer { close_on_open = true }` to close the tree whenever
+closing it, and **Space c** closes the focused tree. The active buffer is marked with `• ` in the tree. Set `explorer { close_on_open = true }` to close the tree whenever
 you open a file from it. The first row is the root folder itself: select it and
 press `a` to create a file or folder directly in the root. `:cd` moves the
 tree's root along with the project directory.
@@ -91,6 +102,7 @@ tree's root along with the project directory.
 | `j` `k` / arrows, `g` `G` (Vim: `gg` / `G` and counts), PageUp/PageDown, Ctrl+d/u | move |
 | `/`, Enter; `n` / `N` | search visible filenames; confirm, then next / previous match |
 | Enter | open a file, or fold/unfold a folder |
+| `v` / `s` | open the selected file in a vertical / horizontal split |
 | `l` / Right | unfold, then step into a folder; open a file |
 | `h` / Left | fold, or go to the parent folder |
 | `-` / Backspace | make the root's parent the root |
@@ -248,8 +260,8 @@ for the launch they are given on.
 Supported settings include `font_size` (8–72), `line_height` (1–3), `font` (font
 file path), optional `fallback_font` for missing Unicode glyphs, `indent_width`
 (1–16), `ruler` (0–400 vertical column guide), `soft_wrap` (visual line wrapping,
-toggled via `:wrap`), `auto_pairs` (optional bracket/quote auto-closing),
-`inlay_hints` (LSP type/parameter hints, toggled via `:inlay-hints`), `theme`
+toggled via `:wrap`), `buffer_bar` (optional slim clickable buffer bar at the top, toggled via `:buffer-bar`), `auto_pairs` (optional bracket/quote auto-closing),
+`inlay_hints` (LSP type/parameter hints, toggled via `:inlay-hints`), `semantic_tokens` (LSP semantic token highlighting overlay, toggled via `:semantic-tokens`), `theme`
 (`charcoal`, `light`, or a theme file path), line-number/status options,
 `reduced_motion`, `shell`, and `terminal_escape` (default `ctrl-backslash`).
 In the GUI, `:font` opens a searchable list of installed monospace fonts; `:font /path/font.ttf`
