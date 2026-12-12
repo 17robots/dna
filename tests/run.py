@@ -40,7 +40,6 @@ ALONE = {
 }
 TEST = [
     'tests/sdk_requirements.py',
-    'tests/sdk_compat.py',
     'tests/process_macos.py',
     'tests/disk_macos.py',
     'tests/host_environment.py',

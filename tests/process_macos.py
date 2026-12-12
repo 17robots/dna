@@ -15,7 +15,6 @@ import private_display  # hides the desktop display; see tests/private_display.p
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from dyn_path import real_dyn
-from sdk_compat import environment as sdk_environment
 
 NATIVE = ROOT / 'src/native/dyn'
 NATIVE_MAIN = r'''
@@ -46,12 +45,10 @@ def main():
     compiler = real_dyn()
     if compiler is None:
         raise SystemExit('Install the pinned Dyn SDK first.')
-    environment = sdk_environment(compiler)
-
     def build(stage, mode, output, *arguments):
         subprocess.run([sys.executable, str(ROOT / 'scripts/compile.py'), str(compiler),
                         'build', str(stage), '--' + mode, '--quiet', '--output', str(output),
-                        *arguments], env=environment, check=True, timeout=120)
+                        *arguments], check=True, timeout=120)
 
     with tempfile.TemporaryDirectory(prefix='dna-process-macos-') as directory:
         work = Path(directory)

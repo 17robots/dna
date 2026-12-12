@@ -49,16 +49,24 @@ fn trim(text: []const u8) []const u8 {
   return text[first..last]
 }
 fn string(value: []const u8) []const u8 {
-  if value.len < 2 || value[0] != 34 || value[value.len - 1] != 34 {
-    #panic("registry strings need double quotes")
+  if value.len >= 2 && value[0] == 34 && value[value.len - 1] == 34 {
+    text := value[1..value.len - 1]
+    for byte in text {
+      if byte < 32 || byte == 34 || byte == 92 {
+        #panic("registry string escapes/control bytes unsupported")
+      }
+    }
+    return text
   }
-  text := value[1..value.len - 1]
-  for byte in text {
-    if byte < 32 || byte == 34 || byte == 92 {
-      #panic("registry string escapes/control bytes unsupported")
+  if value.len == 0 {
+    #panic("registry string value cannot be empty")
+  }
+  for byte in value {
+    if byte <= 32 || byte == 34 || byte == 92 || byte == 91 || byte == 93 || byte == 123 || byte == 125 {
+      #panic("registry strings with spaces or punctuation need double quotes")
     }
   }
-  return text
+  return value
 }
 fn identifier(text: []const u8) bool {
   if text.len == 0 || text.len > 64 { return false }
@@ -80,10 +88,28 @@ fn relative(path: []const u8) bool {
   }
   return true
 }
+fn register_language(registry: *Registry, name: []const u8) usize {
+  if !identifier(name) {
+    #panic("invalid registry language name")
+  }
+  current: usize = 0
+  for current < registry.count && !equal(registry.entries[current].name, name) {
+    current += 1
+  }
+  if current == 64 {
+    #panic("registry supports 64 languages")
+  }
+  if current == registry.count {
+    registry.count += 1
+  }
+  registry.entries[current] = Language{ name: name }
+  return current
+}
 fn load_registry(registry: *Registry, text: []const u8) {
   at: usize = 0
   current: usize = 64
   seen: u32 = 0
+  depth: u32 = 0
   for at < text.len {
     end := at
     for end < text.len && text[end] != 10 {
@@ -91,28 +117,43 @@ fn load_registry(registry: *Registry, text: []const u8) {
     }
     line := trim(text[at..end])
     at = end + 1
-    if line.len == 0 || line[0] == 35 { continue }
-    if line[0] == 91 && line[line.len - 1] == 93 {
-      name := line[1..line.len - 1]
-      if !identifier(name) {
-        #panic("invalid registry language name")
+    if line.len == 0 || line[0] == 35 || (line.len >= 2 && line[0] == 47 && line[1] == 47) { continue }
+    if equal(line, "}") {
+      if depth == 2 {
+        current = 64
+        seen = 0
+        depth = 1
+        continue
       }
-      current = 0
-      for current < registry.count && !equal(registry.entries[current].name, name) {
-        current += 1
+      if depth == 1 {
+        current = 64
+        seen = 0
+        depth = 0
+        continue
       }
-      if current == 64 {
-        #panic("registry supports 64 languages")
+      #panic("unexpected closing brace in registry")
+    }
+    if line[line.len - 1] == 123 {
+      header := trim(line[..line.len - 1])
+      if depth == 0 && equal(header, "languages") {
+        depth = 1
+        continue
       }
-      if current == registry.count {
-        registry.count += 1
+      if depth == 1 {
+        current = register_language(registry, header)
+        seen = 0
+        depth = 2
+        continue
       }
-      registry.entries[current] = Language{name: name}
+      #panic("invalid registry block nesting")
+    }
+    if depth == 0 && line[0] == 91 && line[line.len - 1] == 93 {
+      current = register_language(registry, line[1..line.len - 1])
       seen = 0
       continue
     }
     if current == 64 {
-      #panic("registry settings require [language] section")
+      #panic("registry settings require a language block")
     }
     split: usize = 0
     for split < line.len && line[split] != 61 {
@@ -218,20 +259,31 @@ fn filenames(item: *const Language, output: []u8) usize {
       at += 1
     }
     if at == text.len - 1 { break }
-    if text[at] != 34 {
-      #panic("file name needs quotes")
-    }
-    at += 1
-    start := at
-    for at < text.len && text[at] != 34 {
+    start: usize = 0
+    stop: usize = 0
+    if text[at] == 34 {
       at += 1
+      start = at
+      for at < text.len - 1 && text[at] != 34 {
+        at += 1
+      }
+      if at == text.len - 1 {
+        #panic("unterminated quoted file name")
+      }
+      stop = at
+      at += 1
+    } else {
+      start = at
+      for at < text.len - 1 && text[at] != 32 && text[at] != 44 {
+        at += 1
+      }
+      stop = at
     }
-    if at == text.len || !file_name(text[start..at]) {
+    if !file_name(text[start..stop]) {
       #panic("invalid file name")
     }
-    add(output, &used, text[start..at])
+    add(output, &used, text[start..stop])
     add(output, &used, "\n")
-    at += 1
   }
   return used
 }
@@ -247,20 +299,31 @@ fn extensions(item: *const Language, output: []u8) usize {
       at += 1
     }
     if at == text.len - 1 { break }
-    if text[at] != 34 {
-      #panic("extension needs quotes")
-    }
-    at += 1
-    start := at
-    for at < text.len && text[at] != 34 {
+    start: usize = 0
+    stop: usize = 0
+    if text[at] == 34 {
       at += 1
+      start = at
+      for at < text.len - 1 && text[at] != 34 {
+        at += 1
+      }
+      if at == text.len - 1 {
+        #panic("unterminated quoted extension")
+      }
+      stop = at
+      at += 1
+    } else {
+      start = at
+      for at < text.len - 1 && text[at] != 32 && text[at] != 44 {
+        at += 1
+      }
+      stop = at
     }
-    if at == text.len || !identifier(text[start..at]) {
+    if !identifier(text[start..stop]) {
       #panic("invalid extension")
     }
-    add(output, &used, text[start..at])
+    add(output, &used, text[start..stop])
     add(output, &used, "\n")
-    at += 1
   }
   if used == 0 {
     #panic("language needs an extension")
@@ -430,25 +493,38 @@ fn main() {
     #panic("registry path unavailable")
   }
   registry := Registry{}
-  read := std_fs.read_all(arena, path[..c.string_length(&path[0], 4096)], 65536) catch {
+  read := std_fs.read_all(arena, path[..c.string_length(&path[0], 4096)], 131072) catch {
     #panic("cannot read bundled registry")
   }
   load_registry(&registry, read)
   empty: []u8
   home := process.environment(arena, "HOME") catch empty
   config := process.environment(arena, "XDG_CONFIG_HOME") catch empty
-  config_path: [4096]u8
-  config_length: usize = 0
+  config_base: [4096]u8
+  base_length: usize = 0
   if config.len > 0 {
-    add(config_path[..], &config_length, config)
+    add(config_base[..], &base_length, config)
   } else if home.len > 0 {
-    add(config_path[..], &config_length, home)
-    add(config_path[..], &config_length, "/.config")
+    add(config_base[..], &base_length, home)
+    add(config_base[..], &base_length, "/.config")
   }
-  add(config_path[..], &config_length, "/dna/languages.toml")
-  custom := std_fs.read_all(arena, config_path[..config_length], 65536) catch empty
-  if custom.len > 0 {
-    load_registry(&registry, custom)
+  if base_length > 0 {
+    toml_path: [4096]u8
+    toml_length: usize = 0
+    add(toml_path[..], &toml_length, config_base[..base_length])
+    add(toml_path[..], &toml_length, "/dna/languages.toml")
+    custom_toml := std_fs.read_all(arena, toml_path[..toml_length], 131072) catch empty
+    if custom_toml.len > 0 {
+      load_registry(&registry, custom_toml)
+    }
+    dcf_path: [4096]u8
+    dcf_length: usize = 0
+    add(dcf_path[..], &dcf_length, config_base[..base_length])
+    add(dcf_path[..], &dcf_length, "/dna/languages.dcf")
+    custom_dcf := std_fs.read_all(arena, dcf_path[..dcf_length], 131072) catch empty
+    if custom_dcf.len > 0 {
+      load_registry(&registry, custom_dcf)
+    }
   }
   root_storage: [4096]u8
   root_length: usize = 0
@@ -548,5 +624,5 @@ fn main() {
     }
     selected += 1
   }
-  #panic("unknown language; use :languages or add it to ~/.config/dna/languages.toml")
+  #panic("unknown language; use :languages or add it to ~/.config/dna/languages.dcf")
 }

@@ -61,7 +61,7 @@ Applications emitting explicit truecolour RGB retain those colours.
   latest task terminal. `:error-next` and `:error-prev` navigate `path:line:column`
   output relative to that task's starting directory.
 - **Discovery:** `:themes`, `:layouts`, and `:settings` are searchable pickers.
-  Custom theme/layout files live beside config.toml in `themes/` and `layouts/`.
+  Custom theme/layout files live beside `config.dcf` in `themes/` and `layouts/`.
   Settings opens the selected key in an existing config; reload with `:config-reload`.
 - **Relative layouts:** `tree = "v70(f,h50(f,f))"` means a 70/30 vertical split,
   with the right side split horizontally 50/50. `f` is a view, `v` is vertical,
@@ -69,7 +69,7 @@ Applications emitting explicit truecolour RGB retain those colours.
   extra leaves show the active buffer. `tree = "f"` returns to one view.
   Use `:layout path.toml` or `:layouts`, and `:layout-save path.toml`.
 - **Sessions:** `:session-save [path]` / `:session-load [path]`; default is
-  `config.toml.session` beside your config (its parent must exist). Snapshots
+  `<config>.session` (e.g. `config.dcf.session`) beside your config (its parent must exist). Snapshots
   include text, saved baselines, unnamed buffers, filetypes, project directory,
   split ratios, and primary cursors. Restore refuses dirty buffers and running
   terminals. Terminal panes restore as empty buffers, not running processes.

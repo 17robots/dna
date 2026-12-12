@@ -14,7 +14,6 @@ import private_display  # hides the desktop display; see tests/private_display.p
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from dyn_path import real_dyn
-from sdk_compat import environment as sdk_environment
 
 FIXTURE = r'''use "core/io"
 pub fn test_system(command:*const u8) i32 { return system(command) }
@@ -166,7 +165,7 @@ def main():
     compiler = real_dyn()
     if compiler is None:
         raise SystemExit('Install the pinned Dyn SDK first.')
-    environment = sdk_environment(compiler)
+    environment = dict(os.environ)
     with tempfile.TemporaryDirectory(prefix='dna-installer-windows-') as temporary:
         work = Path(temporary)
         helpers = work / 'helpers'

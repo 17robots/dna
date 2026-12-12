@@ -146,7 +146,7 @@ def main():
     window_bridge(compiler)
     (DEPS / 'install/bin').mkdir(parents=True, exist_ok=True)
     (DEPS / 'install/share/dna').mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / 'languages/registry.toml', DEPS / 'install/share/dna/languages.toml')
+    shutil.copyfile(ROOT / 'languages/registry.dcf', DEPS / 'install/share/dna/languages.dcf')
     shutil.copytree(ROOT / 'languages/queries', DEPS / 'install/share/dna/queries', dirs_exist_ok=True)
     run([sys.executable, ROOT / 'scripts/compile.py', compiler, 'build', ROOT / 'installer',
          '--debug', '--output', DEPS / 'install/bin/dna-language', '--link', destination,

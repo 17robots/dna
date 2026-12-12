@@ -35,9 +35,9 @@ def main():
             parser.error('cannot locate the selected compiler SDK; set DYN_SDK explicitly')
     preview = ROOT / 'build/sdk-preview'
     preview.mkdir(parents=True, exist_ok=True)
-    config = preview / 'config.toml'
+    config = preview / 'config.dcf'
     if not config.exists():
-        config.write_text('font_size = 18\nreduced_motion = true\nrelative_numbers = false\n')
+        config.write_text('//@schema $dna/config\nfont_size = 18\nreduced_motion = true\nrelative_numbers = false\n')
     environment = dict(os.environ, DYN=str(compiler),
                        DYN_LIBRARY_PATH=str(ROOT / 'build/deps/install/lib'),
                        LD_LIBRARY_PATH=str(ROOT / 'build/deps/install/lib'),

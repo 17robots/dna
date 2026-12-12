@@ -37,7 +37,7 @@ are not copied; package these into the executable or use development loading.
 
 ## Local discovery
 
-Copy [plugin-catalog.example.json](plugin-catalog.example.json) beside config.toml
+Copy [plugin-catalog.example.json](plugin-catalog.example.json) beside `config.dcf`
 as `plugin-catalog.json`. Map names to absolute manifest paths. Then use
 `:plugins` to discover entries and `:plugin-install uppercase` to install one.
 Installation copies files without executing them; `:plugin-load uppercase` opens

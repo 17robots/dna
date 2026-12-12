@@ -111,10 +111,10 @@ shows the key part only. Both are ordinary buffers; search them with `/` and
 close them with `:q`.
 
 `:set KEY VALUE` changes any option for this session through the same parser
-and checks as `config.toml` (`:set line_numbers false`, `:set font_size 18`,
+and checks as `config.dcf` (`:set line_numbers false`, `:set font_size 18`,
 `:set explorer tree`). `:set KEY?` describes an option and `:set KEY&` returns
 it to the files' value. Session values apply over the global and project
-config, survive config reloads, and respect `lock`; add them to `config.toml`
+config, survive config reloads, and respect `lock`; add them to `config.dcf`
 to keep them. `:theme`, `:keymap`, `:module` and placement changes (`:place` or
 the mouse) are session values too, so `:config-reload` or a later `:set` keeps
 them.

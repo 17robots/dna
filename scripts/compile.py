@@ -39,10 +39,6 @@ def main():
     if os.name == 'nt' and len(command) > 1 and command[1] in ('build', 'run') and '--target' not in command:
         from windows_target import link_arguments
         command.extend(link_arguments())
-    target = command[command.index('--target') + 1] if '--target' in command else ''
-    if os.name == 'nt' or sys.platform == 'darwin' or target.endswith(('-windows', '-macos')):
-        from sdk_compat import environment
-        os.environ.update(environment(executable))
     if (len(command) > 2 and command[1] in ('build', 'run', 'check')
             and Path(command[2]).resolve() == ROOT / 'src'):
         from sdk_check import require_ui_sdk

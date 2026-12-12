@@ -47,5 +47,6 @@ with tempfile.TemporaryDirectory(prefix='dna-version-') as directory:
     assert not (cfg_dir / 'config.schema.dcf').exists(), 'no schema copy beside config.dcf'
     assert (schema_dir / 'config.schema.dcf').read_text() == (ROOT / 'config.schema.dcf').read_text(), 'config.schema.dcf mismatch'
     assert (schema_dir / 'theme.schema.dcf').read_text() == (ROOT / 'theme.schema.dcf').read_text(), 'theme.schema.dcf mismatch'
+    assert (schema_dir / 'languages.schema.dcf').read_text() == (ROOT / 'languages.schema.dcf').read_text(), 'languages.schema.dcf mismatch'
     assert (schema_dir / '.version').read_text() == version, '.version stamp mismatch'
     print('PASS --init-config creates config.dcf and installs $dna schemas')

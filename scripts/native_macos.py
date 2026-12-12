@@ -9,7 +9,6 @@ import sys
 
 from dyn_path import real_dyn
 from sdk_check import window_builder
-from sdk_compat import environment as sdk_environment
 from build_limits import compiler_lock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +22,7 @@ def run(command, **kwargs):
 
 
 def linker_environment(compiler):
-    environment = sdk_environment(compiler)
+    environment = dict(os.environ)
     sdk = subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()
     linker = DEPS/'macos-linker/ld64.lld'
     linker.parent.mkdir(parents=True, exist_ok=True)
@@ -89,7 +88,7 @@ def build_dependencies():
     run([sys.executable, window_builder(compiler), '--output', library/'libdyn_window.dylib'])
     (DEPS/'install/bin').mkdir(parents=True, exist_ok=True)
     (DEPS/'install/share/dna').mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT/'languages/registry.toml', DEPS/'install/share/dna/languages.toml')
+    shutil.copyfile(ROOT/'languages/registry.dcf', DEPS/'install/share/dna/languages.dcf')
     shutil.copytree(ROOT/'languages/queries', DEPS/'install/share/dna/queries', dirs_exist_ok=True)
     run([sys.executable, ROOT/'scripts/compile.py', compiler, 'build', ROOT/'installer',
          '--release', '--output', DEPS/'install/bin/dna-language', *links], env=environment)

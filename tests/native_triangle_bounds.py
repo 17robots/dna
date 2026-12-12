@@ -18,7 +18,7 @@ parser.add_argument('--baseline',type=Path,default=ROOT/'tests/fixtures/native_g
 parser.add_argument('--timings',action='store_true',help='Run only in an otherwise quiet timing slot')
 parser.add_argument('--samples',type=int,default=20)
 parser.add_argument('--candidate',type=Path,default=ROOT/'src/platform/gui.dyn')
-parser.add_argument('--output',type=Path,default=ROOT/'build/rad-feel-20261027/triangle-bounds.json')
+parser.add_argument('--output',type=Path,default=ROOT/'build/triangle-bounds.json')
 args=parser.parse_args()
 current=args.candidate
 

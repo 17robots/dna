@@ -66,6 +66,7 @@ with tempfile.TemporaryDirectory(prefix='dna-package-') as temporary:
     shutil.copy2(ROOT/'config.example.dcf', tree/'share/dna/config.example.dcf')
     shutil.copy2(ROOT/'config.schema.dcf', tree/'share/dna/config.schema.dcf')
     shutil.copy2(ROOT/'theme.schema.dcf', tree/'share/dna/theme.schema.dcf')
+    shutil.copy2(ROOT/'languages.schema.dcf', tree/'share/dna/languages.schema.dcf')
     shutil.copy2(ROOT/'config.example.toml', tree/'share/dna/config.example.toml')
     shutil.copytree(ROOT/'packaging/linux/share/applications', tree/'share/applications')
     shutil.copy2(ROOT/'packaging/linux/dna-install-desktop', tree/'dna-install-desktop')
