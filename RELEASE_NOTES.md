@@ -1,3 +1,38 @@
+# DNA 0.1.0-preview.36
+
+Experimental Linux x86-64 preview built with the published Dyn
+**0.1.0-preview.73** compiler, SDK and runtime (`dna --version` reports
+`dna 0.1.0-preview.36`). The package still needs only glibc 2.38 (Ubuntu 24.04,
+Debian 13, Fedora 40 and current Arch).
+
+## Since preview 35
+
+- **Dyn preview 73 & grammar/library updates:** Pinned Dyn `0.1.0-preview.73`
+  across `mise.toml` and CI (Linux CI now reads its Dyn pin directly from
+  `mise.toml`), updated `tree-sitter-dyn` (`[_]T` wildcard support) and
+  packaged `tree-sitter` to `0.27.2`, and updated `jdx/mise-action` to `v5.6.0`
+  with `mise` `2026.12.6`.
+- **DCF language registry & `$dna/languages` schema:** Migrated the Tree-sitter
+  grammar catalogue from `languages/registry.toml` to `languages/registry.dcf`
+  with a new `languages.schema.dcf` installed into `~/.dna/schemas`
+  (`//@schema $dna/languages`). Custom `~/.config/dna/languages.dcf` entries
+  (including unquoted DCF barewords) are supported alongside legacy
+  `~/.config/dna/languages.toml` as a compatibility fallback.
+- **Documentation & site:** Added the pure-Dyn DNA documentation site (`site/`
+  on `kit/site` v0.4.0) and updated remaining theme, config, key, language,
+  project, and plugin docs to DCF.
+- **Cleanup & build fixes:** Removed the obsolete `sdk_compat.py` Darwin errno
+  compatibility shim and unused `example/` directory, fixed `scripts/clean_scratch.py`
+  filtering and `tests/native_triangle_bounds.py` default output path, and fixed
+  `scripts/native_test.py` to invoke `sys.executable` so `mise` shims do not
+  override `DYN_LIBRARY_PATH`.
+
+## Verification
+
+- `dyn vet src`, `just fmt-check`, `just check-targets` (all 12 targets),
+  `dcf check` on configs/themes/registry, `python3 tests/site.py`, and
+  `just smoke`: pass with Dyn `0.1.0-preview.73`.
+
 # DNA 0.1.0-preview.35
 
 Experimental Linux x86-64 preview built with the published Dyn
