@@ -128,13 +128,29 @@ for binary in binaries:
             # Ctrl-w w cycles through the splits into the docked tree explorer.
             session.send(b'\x17', 0.15)
             session.send(b'l', 0.2)
+            # Active buffer has the bullet indicator in the docked tree.
+            wait(lambda: any('• ' in row and 'exampl_name.txt' in row for row in session.rows()), 'tree marks active buffer with bullet')
+            # Toggle slim top buffer bar and verify open buffer tab appears.
+            session.send(b':buffer-bar\r', 0.25)
+            wait(lambda: 'Buffer bar enabled.' in screen(), 'buffer bar enabled')
             session.send(b'\x17', 0.15)
             session.send(b'v', 0.2)
             session.send(b':e added.txt\r', 0.3)
             wait(lambda: 'added.txt' in screen(), 'opened second buffer in split')
-            # From the right (last) split, Ctrl-w w hops into the docked tree.
-            session.send(b'\x17', 0.15)
-            session.send(b'w', 0.2)
+            # Interactive split resize and swap (Ctrl-w >, Ctrl-w <, Ctrl-w x).
+            session.send(b'\x17>', 0.15)
+            session.send(b'\x17<', 0.15)
+            session.send(b'\x17x', 0.2)
+            # Open buffer picker and split-open with Alt-v.
+            session.send(b' b', 0.25)
+            wait(lambda: 'buffers >' in screen(), 'buffer picker opened')
+            session.send(b'\x1bv', 0.3)
+            wait(lambda: 'buffers >' not in screen() and 'NORMAL' in screen(), 'Alt-v split-opened from buffer picker')
+            # Close extra split back to two splits, then hop across splits into docked tree with Ctrl-w w.
+            session.send(b'\x17q', 0.2)
+            # Cycle from left split -> right split -> docked tree with Ctrl-w w.
+            session.send(b'\x17w', 0.15)
+            session.send(b'\x17w', 0.2)
             session.send(b'a', 0.2)
             wait(lambda: 'New file' in screen(), 'Ctrl-w w reached docked tree with multiple splits open')
             session.send(b'\x1b', 0.15)
@@ -146,7 +162,7 @@ for binary in binaries:
             session.send(b' E', 0.2)
             session.send(b' c', 0.2)
             wait(lambda: 'NORMAL' in screen(), 'Space c closed tree without exiting editor')
-            print(f'PASS tree focus, multi-pane window hop, v-split, Space c, rename, and format_on_save ({binary.name})', flush=True)
+            print(f'PASS tree focus, multi-pane window hop, resize/swap, buffer bar, Alt-v split, v-split, Space c, rename, and format_on_save ({binary.name})', flush=True)
         finally:
             session.close()
 

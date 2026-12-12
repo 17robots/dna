@@ -90,9 +90,9 @@ docks it elsewhere or floats it). Like NERDTree, a docked tree stays beside the
 panes after you open a file, with focus on the file. **Space e** toggles the
 tree from anywhere: it closes an open tree, focused or not, and otherwise opens
 it on the current file. **Space E**, **Ctrl-w h** (moving toward the docked edge),
-**Ctrl-w w** (when a single editor pane is open), or a click moves focus back to an
+**Ctrl-w w** (cycles across splits and into the docked tree), or a click moves focus back to an
 open tree; **Ctrl-w l** / **Ctrl-w w** / **Esc** returns focus to the editor without
-closing it. Set `explorer { close_on_open = true }` to close the tree whenever
+closing it, and **Space c** closes the focused tree. The active buffer is marked with `• ` in the tree. Set `explorer { close_on_open = true }` to close the tree whenever
 you open a file from it. The first row is the root folder itself: select it and
 press `a` to create a file or folder directly in the root. `:cd` moves the
 tree's root along with the project directory.
@@ -102,6 +102,7 @@ tree's root along with the project directory.
 | `j` `k` / arrows, `g` `G` (Vim: `gg` / `G` and counts), PageUp/PageDown, Ctrl+d/u | move |
 | `/`, Enter; `n` / `N` | search visible filenames; confirm, then next / previous match |
 | Enter | open a file, or fold/unfold a folder |
+| `v` / `s` | open the selected file in a vertical / horizontal split |
 | `l` / Right | unfold, then step into a folder; open a file |
 | `h` / Left | fold, or go to the parent folder |
 | `-` / Backspace | make the root's parent the root |
@@ -259,7 +260,7 @@ for the launch they are given on.
 Supported settings include `font_size` (8–72), `line_height` (1–3), `font` (font
 file path), optional `fallback_font` for missing Unicode glyphs, `indent_width`
 (1–16), `ruler` (0–400 vertical column guide), `soft_wrap` (visual line wrapping,
-toggled via `:wrap`), `auto_pairs` (optional bracket/quote auto-closing),
+toggled via `:wrap`), `buffer_bar` (optional slim clickable buffer bar at the top, toggled via `:buffer-bar`), `auto_pairs` (optional bracket/quote auto-closing),
 `inlay_hints` (LSP type/parameter hints, toggled via `:inlay-hints`), `theme`
 (`charcoal`, `light`, or a theme file path), line-number/status options,
 `reduced_motion`, `shell`, and `terminal_escape` (default `ctrl-backslash`).
