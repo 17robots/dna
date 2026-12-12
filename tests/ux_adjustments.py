@@ -233,6 +233,7 @@ for binary in binaries:
             schema_dir = directory / '.dna' / 'schemas'
             assert (schema_dir / 'config.schema.dcf').is_file(), 'config.schema.dcf installed in ~/.dna/schemas'
             assert (schema_dir / 'theme.schema.dcf').is_file(), 'theme.schema.dcf installed in ~/.dna/schemas'
+            assert (schema_dir / 'languages.schema.dcf').is_file(), 'languages.schema.dcf installed in ~/.dna/schemas'
             assert not (cfg_dir / 'config.schema.dcf').exists(), 'no schema copy beside config.dcf'
             session.send(b':w\r', 0.3)
             wait(lambda: (cfg_dir / 'config.dcf').is_file(), 'saved new config.dcf')
@@ -269,6 +270,7 @@ for binary in binaries:
         stamp = (schema_dir / '.version').read_text()
         assert (schema_dir / 'config.schema.dcf').read_text() == (ROOT / 'config.schema.dcf').read_text(), 'startup installed config schema'
         assert (schema_dir / 'theme.schema.dcf').read_text() == (ROOT / 'theme.schema.dcf').read_text(), 'startup installed theme schema'
+        assert (schema_dir / 'languages.schema.dcf').read_text() == (ROOT / 'languages.schema.dcf').read_text(), 'startup installed languages schema'
         (schema_dir / '.version').write_text('0.0.0-old')
         (schema_dir / 'config.schema.dcf').write_text('// stale\n')
         start_and_quit()

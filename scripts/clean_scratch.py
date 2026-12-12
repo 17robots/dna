@@ -20,25 +20,28 @@ SCRATCH_SUFFIXES = {'.log', '.diff', '.txt', '.smaps', '.py', '.json', '.stderr'
 def referenced():
     names = set()
     sources = [ROOT/'justfile', *(ROOT/'scripts').rglob('*.py'), *(ROOT/'tests').rglob('*.py'), *(ROOT/'.github').rglob('*.yml')]
+    pattern = re.compile(r"build(?:/|['\"]\s*[/,]\s*(?:f?['\"]))([A-Za-z0-9_.{}-]+)")
     for source in sources:
         try:
             text = source.read_text(errors='replace')
         except OSError:
             continue
-        for match in re.finditer(r"build['\"]?\s*[/,]\s*f?['\"]?([A-Za-z0-9_.{}-]+)", text):
+        for match in pattern.finditer(text):
             names.add(match.group(1))
     return names
 
 
 def kept(path, names):
     name = path.name
-    if name.startswith('.') or name.startswith('dna-') and path.is_file():
+    if name.startswith('.') or (name.startswith('dna-') and path.is_file()):
         return True
     if path.suffix in ('.so', '.o') or name.endswith('.dyncache') or name.endswith('.dyncache.files'):
         return True
     for wanted in names:
         if '{' in wanted:
             prefix = wanted.split('{')[0]
+            if prefix == 'dna-' and path.is_dir():
+                continue
             if prefix and name.startswith(prefix):
                 return True
         elif name == wanted or name == wanted.rstrip('-') or (wanted.endswith('-') and name.startswith(wanted)):

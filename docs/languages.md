@@ -100,12 +100,16 @@ the current selection. An unavailable grammar is reported with its install comma
 the choice is retained for `:language-reload`. Overrides last for the current session.
 The status line displays the filetype.
 
-The checked-in catalogue is [languages/registry.toml](../languages/registry.toml).
+The checked-in catalogue is [languages/registry.dcf](../languages/registry.dcf)
+(validated by [languages.schema.dcf](../languages.schema.dcf) as
+`//@schema $dna/languages`).
 
-Custom entries in `~/.config/dna/languages.toml` use the same fields as
-[languages/registry.toml](../languages/registry.toml): language name, HTTPS archive
-URL, SHA-256, source subdirectory, query path, extensions, optional `filenames`,
-and indent width. `highlights` selects a query from the grammar's subdirectory,
+Custom entries in `~/.config/dna/languages.dcf` (legacy
+`~/.config/dna/languages.toml` remains supported) use the same fields as
+[languages/registry.dcf](../languages/registry.dcf): language name inside a
+`languages { ... }` block, HTTPS archive URL, SHA-256, source subdirectory,
+query path, extensions, optional `filenames`, and indent width. `highlights`
+selects a query from the grammar's subdirectory,
 `highlights_root` one from the archive root (for repositories that keep queries
 above the grammar), and `bundled_highlights` one of DNA's maintained files in
 [languages/queries](../languages/queries). Use exactly one. Queries may use the
@@ -149,7 +153,7 @@ To start a server explicitly instead:
 
 The filetype override is useful when no grammar is installed. Syntax packages and
 language servers are independent. Copy [lsp.example.json](../lsp.example.json) beside
-config.toml as `lsp.json`, remove servers you do not use, and run `:lsp-config` to
+config.dcf as `lsp.json`, remove servers you do not use, and run `:lsp-config` to
 start configured servers. Values are shell commands you trust; the project
 folder is their working directory. Other servers do not start merely by opening a project unless you configure `auto_start = true`.
 

@@ -13,8 +13,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-tree_sitter_version=0.26.9
-tree_sitter_sha256=8e14780500933f43d86662fcaa1b0ce99ebe9c220f4680bc929dce09a0e0cfc6
+tree_sitter_version=0.27.2
+tree_sitter_sha256=356528363bf7fbad12a2cfeb5a2678c0118ef886a4d69ad9a379db5fdef0735f
 
 sudo=
 if [ "$(id -u)" -ne 0 ]; then

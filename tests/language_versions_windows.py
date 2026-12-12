@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
-from sdk_compat import environment as sdk_environment
 
 FIXTURE = r'''#link("ucrt")
 extern fn string_length "strlen"(text:*const u8)usize
@@ -206,7 +205,7 @@ def main():
     compiler = real_dyn()
     if compiler is None:
         raise SystemExit('Install the pinned Dyn SDK first.')
-    environment = sdk_environment(compiler)
+    environment = dict(os.environ)
     with tempfile.TemporaryDirectory(prefix='dna-language-versions-') as temporary:
         work = Path(temporary)
         stage = work / 'stage'

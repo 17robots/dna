@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, TIME_SCALE, link_arguments
 from dyn_path import real_dyn
-from sdk_compat import environment
 
 FIXTURE = r'''
 use "heap/c"
@@ -187,7 +186,7 @@ with tempfile.TemporaryDirectory(prefix='dna-frontend-win-') as temporary:
     shutil.copyfile(ROOT / 'src/c_windows.dyn', stage / 'c_windows.dyn')
     shutil.copyfile(ROOT / 'src/environment.dyn', stage / 'environment.dyn')
     (stage / 'main.dyn').write_text(FIXTURE, encoding='utf-8')
-    env = environment(compiler)
+    env = dict(os.environ)
     for target in ('x86_64-windows', 'aarch64-windows'):
         for mode in ('debug', 'release'):
             subprocess.run([sys.executable, str(ROOT / 'scripts/compile.py'), str(compiler), 'build', str(stage), '--'+mode,

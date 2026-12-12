@@ -334,14 +334,17 @@ it are treated as non-matches to keep input responsive. Encoding and
 existing line endings remain unchanged. `insert_final_newline = false` disables
 adding a newline; it does not strip existing newlines.
 
-Keep personal project choices in your global `config.toml`, without adding a
+Keep personal project choices in your global `config.dcf`, without adding a
 private file to every repository:
 
-```toml
-[project."~/work/api"]
-theme = "nord"
-font_size = 16
-indent_width = 2
+```dcf
+project {
+  "~/work/api" {
+    theme = nord
+    font_size = 16
+    indent_width = 2
+  }
+}
 ```
 
 These sections accept top-level settings only. Paths are absolute or start with

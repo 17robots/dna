@@ -23,7 +23,7 @@ def build(name, output, shared=True):
         shutil.copyfile(ROOT/'tests/native/support.dyn', stage/'support.dyn')
     runtime_map = stage/'hide-runtime.map'
     runtime_map.write_text('{ local: memcpy; memmove; memset; };\n')
-    command = ['python3', str(ROOT/'scripts/compile.py'), os.environ.get('DYN', 'dyn'),
+    command = [sys.executable, str(ROOT/'scripts/compile.py'), os.environ.get('DYN', 'dyn'),
                'build', str(stage), '--release', '--output', str(output),
                '--link', '--version-script='+str(runtime_map)]
     if shared:

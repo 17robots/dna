@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from dyn_path import real_dyn
 from sdk_check import window_builder
-from sdk_compat import environment as sdk_environment
 
 def run(command, **kwargs):
     subprocess.run([str(part) for part in command], check=True, timeout=180, **kwargs)
@@ -35,7 +34,7 @@ def main():
         shutil.copytree(ROOT/'src/platform/native_present', stage/'presenter')
         for source in (stage/'presenter').rglob('*.dyn'):
             source.write_text(source.read_text().replace('"vendor/window/wayland"', '"vendor/window/native"').replace('"vendor/window"', '"vendor/window/native"'))
-        compile_environment = sdk_environment(compiler)
+        compile_environment = dict(os.environ)
         targets = args.target or ['x86_64-windows', 'aarch64-windows', 'x86_64-macos', 'aarch64-macos']
         for target in targets:
             for mode in ('debug', 'release'):

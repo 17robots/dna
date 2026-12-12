@@ -14,7 +14,6 @@ import sys
 from build_limits import compiler_lock
 from dyn_path import real_dyn
 from sdk_check import window_builder
-from sdk_compat import environment as sdk_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPS = ROOT / 'build/deps'
@@ -40,7 +39,7 @@ def tool(name):
 
 
 def environment(compiler):
-    result = sdk_environment(compiler)
+    result = dict(os.environ)
     result['PATH'] = os.pathsep.join((str(DEPS / 'install/bin'), str(DEPS / 'install/lib'),
         str(prefix() / 'bin'), result.get('PATH', '')))
     result['DNA_WINDOWS_PREFIX'] = str(prefix())
@@ -70,7 +69,7 @@ def cross_objects():
         for mode in ('debug', 'release'):
             run([sys.executable, ROOT / 'scripts/compile.py', compiler, 'build', stage,
                 '--shared', '--' + mode, '--target', target, '--emit-object', '--no-link',
-                '--output', stage.parent / (target + '-' + mode)], env=sdk_environment(compiler))
+                '--output', stage.parent / (target + '-' + mode)])
             print('PASS complete Windows service objects: ' + target + ' ' + mode, flush=True)
     return compiler
 
@@ -392,7 +391,7 @@ def dependencies():
         snapshot_runtime((support, window), binary)
         data = DEPS / 'install/share/dna'
         data.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / 'languages/registry.toml', data / 'languages.toml')
+        shutil.copyfile(ROOT / 'languages/registry.dcf', data / 'languages.dcf')
         shutil.copytree(ROOT / 'languages/queries', data / 'queries', dirs_exist_ok=True)
         installer = ROOT / 'build/native-windows/installer'
         if installer.exists():

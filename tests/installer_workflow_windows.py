@@ -19,7 +19,6 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 import private_display  # hides the desktop display; see tests/private_display.py
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -231,11 +230,13 @@ def grammar_workflow(library, helper, root, work, env):
         assert new and new != old, 'new syntax worker must resolve the published version'
         prove_parser(library, old, 2)
         prove_parser(library, new, 3)
-        config = Path(env['XDG_CONFIG_HOME']) / 'dna/languages.toml'
+        config = Path(env['XDG_CONFIG_HOME']) / 'dna/languages.dcf'
         config.parent.mkdir(parents=True, exist_ok=True)
-        registry = tomllib.loads((ROOT / 'languages/registry.toml').read_text(encoding='utf-8'))['c']
-        registry['sha256'] = '0' * 64
-        config.write_text('[c]\n' + '\n'.join(key + ' = ' + json.dumps(value) for key, value in registry.items()) + '\n', encoding='utf-8')
+        registry_text = (ROOT / 'languages/registry.dcf').read_text(encoding='utf-8')
+        match = re.search(r'(?ms)^  c \{\n(.*?)\n  \}', registry_text)
+        assert match, 'c entry missing from languages/registry.dcf'
+        broken_c = re.sub(r'sha256 = "[^"]+"', 'sha256 = "' + '0' * 64 + '"', match.group(1), count=1)
+        config.write_text('//@schema $dna/languages\n\nlanguages {\n  c {\n' + broken_c + '\n  }\n}\n', encoding='utf-8')
         before = pointer.read_bytes()
         try:
             cli(helper, ['install', 'c'], work, env, success=False, timeout=90)

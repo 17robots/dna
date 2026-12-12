@@ -13,7 +13,6 @@ import private_display  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from dyn_path import real_dyn
-from sdk_compat import environment as sdk_environment
 from windows_target import SDK_ARCH, TIME_SCALE
 
 suite = sys.argv[1] if len(sys.argv) > 1 else 'host'
@@ -44,7 +43,7 @@ if '--object-only' in sys.argv[2:]:
         for mode in ('debug', 'release'):
             subprocess.run([str(compiler), 'build', str(stage), '--' + mode, '--target', target,
                             '--emit-object', '--no-link', '--quiet', '--output', str(stage / (target + '-' + mode))],
-                           check=True, timeout=120, env=sdk_environment(compiler))
+                           check=True, timeout=120)
         print('PASS native thread objects: ' + target, flush=True)
     raise SystemExit
 if suite == 'bulk_memory':

@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
-from sdk_compat import environment as sdk_environment
 
 SOURCE = r'''#link("ucrt")
 use "std/console"
@@ -124,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix='dna-install-win-') as temporary:
     for name in ('rec_io_windows.dyn', 'install_windows.dyn'):
         shutil.copyfile(ROOT / 'src/native/dyn' / name, bridge / name)
     (bridge / 'main.dyn').write_text(SOURCE, encoding="utf-8")
-    environment = sdk_environment(compiler)
+    environment = dict(os.environ)
     for target in ('x86_64-windows', 'aarch64-windows'):
         for mode in ('debug', 'release'):
             subprocess.run([str(compiler), 'build', str(bridge), '--' + mode,
