@@ -1,0 +1,549 @@
+// Line manipulation, statistics, whitespace cleanup, and multi-occurrence selection.
+
+fn move_lines(app: *App, down: bool) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc == nil || doc.length == 0 || doc.secondary.count > 0 { return }
+  low := buffer.start(doc)
+  high := buffer.end(doc)
+  high_adj := high
+  first_start := buffer.line_start(doc, low)
+  if high > low && high > first_start && buffer.byte_at(doc, high - 1) == 10 {
+    high_adj = high - 1
+  }
+  last_end := buffer.line_end(doc, high_adj)
+  if !down {
+    if first_start == 0 { return }
+    prev_start := buffer.line_start(doc, first_start - 1)
+    prev_len := first_start - 1 - prev_start
+    block_len := last_end - first_start
+    total := prev_len + 1 + block_len
+    mark := mem.arena_mark(app.scratch)
+    defer mem.arena_rewind(app.scratch, mark)
+    if total + 16 > mem.arena_room(app.scratch) { return }
+    out := mem.push_bytes(app.scratch, total)
+    buffer.copy_range(doc, first_start, last_end, out[..block_len])
+    out[block_len] = 10
+    buffer.copy_range(doc, prev_start, first_start - 1, out[block_len + 1..total])
+    saved_anchor := doc.anchor
+    saved_cursor := doc.cursor
+    buffer.checkpoint(doc)
+    doc.anchor = prev_start
+    doc.cursor = last_end
+    if !buffer.replace(doc, out[..total]) {
+      doc.anchor = saved_anchor
+      doc.cursor = saved_cursor
+      return
+    }
+    delta := prev_len + 1
+    doc.anchor = saved_anchor - delta
+    doc.cursor = saved_cursor - delta
+    buffer.checkpoint(doc)
+    return
+  }
+  if last_end >= doc.length { return }
+  next_start := last_end + 1
+  next_end := buffer.line_end(doc, next_start)
+  next_len := next_end - next_start
+  block_len := last_end - first_start
+  total := next_len + 1 + block_len
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  if total + 16 > mem.arena_room(app.scratch) { return }
+  out := mem.push_bytes(app.scratch, total)
+  buffer.copy_range(doc, next_start, next_end, out[..next_len])
+  out[next_len] = 10
+  buffer.copy_range(doc, first_start, last_end, out[next_len + 1..total])
+  saved_anchor := doc.anchor
+  saved_cursor := doc.cursor
+  buffer.checkpoint(doc)
+  doc.anchor = first_start
+  doc.cursor = next_end
+  if !buffer.replace(doc, out[..total]) {
+    doc.anchor = saved_anchor
+    doc.cursor = saved_cursor
+    return
+  }
+  delta := next_len + 1
+  doc.anchor = saved_anchor + delta
+  doc.cursor = saved_cursor + delta
+  buffer.checkpoint(doc)
+}
+// Duplicate the line(s) covering the primary selection above or below (Alt-Shift-Up / Alt-Shift-Down).
+fn duplicate_lines(app: *App, down: bool) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc == nil || doc.secondary.count > 0 { return }
+  low := buffer.start(doc)
+  high := buffer.end(doc)
+  high_adj := high
+  first_start := buffer.line_start(doc, low)
+  if high > low && high > first_start && buffer.byte_at(doc, high - 1) == 10 {
+    high_adj = high - 1
+  }
+  last_end := buffer.line_end(doc, high_adj)
+  block_len := last_end - first_start
+  total := block_len + 1
+  mark := mem.arena_mark(app.scratch)
+  defer mem.arena_rewind(app.scratch, mark)
+  if total + 16 > mem.arena_room(app.scratch) { return }
+  out := mem.push_bytes(app.scratch, total)
+  out[0] = 10
+  if block_len > 0 {
+    buffer.copy_range(doc, first_start, last_end, out[1..total])
+  }
+  saved_anchor := doc.anchor
+  saved_cursor := doc.cursor
+  buffer.checkpoint(doc)
+  doc.anchor = last_end
+  doc.cursor = last_end
+  if !buffer.replace(doc, out[..total]) {
+    doc.anchor = saved_anchor
+    doc.cursor = saved_cursor
+    return
+  }
+  if down {
+    doc.anchor = saved_anchor + total
+    doc.cursor = saved_cursor + total
+  } else {
+    doc.anchor = saved_anchor
+    doc.cursor = saved_cursor
+  }
+  buffer.checkpoint(doc)
+}
+// Report lines, words, characters, and bytes for the active selection or full buffer (:wc).
+fn word_count_report(app: *App) {
+  doc := app.documents.current
+  if doc == nil { return }
+  low: usize = 0
+  high: usize = doc.length
+  selected := false
+  sel_low := buffer.start(doc)
+  sel_high := buffer.end(doc)
+  if sel_high > sel_low && sel_high - sel_low > 1 && (!app.config.vim_keys || app.vim.mode != .Normal) {
+    low = sel_low
+    high = sel_high
+    selected = true
+  }
+  bytes := high - low
+  lines: usize = 0
+  words: usize = 0
+  chars: usize = 0
+  in_word := false
+  chunk: [16384]u8
+  at := low
+  for at < high {
+    take := high - at
+    if take > chunk.len {
+      take = chunk.len
+    }
+    buffer.copy_range(doc, at, at + take, chunk[..take])
+    for i in 0..take {
+      b := chunk[i]
+      if (b & 192) != 128 {
+        chars += 1
+      }
+      if b == 10 {
+        lines += 1
+      }
+      is_ws := b == 32 || b == 9 || b == 10 || b == 13
+      if is_ws {
+        in_word = false
+      } else if !in_word {
+        words += 1
+        in_word = true
+      }
+    }
+    at += take
+  }
+  if bytes > 0 && buffer.byte_at(doc, high - 1) != 10 {
+    lines += 1
+  }
+  msg: [128]u8
+  used: usize = 0
+  if selected {
+    add_text(msg[..], &used, "Selection: ")
+  }
+  add_number(msg[..], &used, lines)
+  add_text(msg[..], &used, " lines, ")
+  add_number(msg[..], &used, words)
+  add_text(msg[..], &used, " words, ")
+  add_number(msg[..], &used, chars)
+  add_text(msg[..], &used, " chars (")
+  add_number(msg[..], &used, bytes)
+  add_text(msg[..], &used, " B)")
+  status_note(app, msg[..used])
+}
+// Strip trailing spaces and tabs on every line of the active document (:trim).
+fn trim_trailing_whitespace(app: *App) {
+  doc := app.documents.current
+  if doc == nil || doc.length == 0 {
+    status_note(app, "No trailing whitespace.")
+    return
+  }
+  if doc.length > 16777216 {
+    status_error(app, "Document too large for :trim.")
+    return
+  }
+  allocated := arena_owner.try_create(doc.length + 64)
+  if allocated == nil {
+    status_error(app, "Out of memory during :trim.")
+    return
+  }
+  defer arena_owner.release(allocated)
+  host.small_pages(allocated.data)
+  out := mem.push_bytes(allocated, doc.length)
+  source := buffer.all(doc)
+  used: usize = 0
+  trimmed_lines: usize = 0
+  at: usize = 0
+  for at < source.len {
+    end := at
+    for end < source.len && source[end] != 10 {
+      end += 1
+    }
+    has_cr := end > at && source[end - 1] == 13
+    content_end := end
+    if has_cr {
+      content_end -= 1
+    }
+    clean := content_end
+    for clean > at && (source[clean - 1] == 32 || source[clean - 1] == 9) {
+      clean -= 1
+    }
+    if clean < content_end {
+      trimmed_lines += 1
+    }
+    if clean > at {
+      _ = slice.copy(out[used..used + (clean - at)], source[at..clean])
+      used += clean - at
+    }
+    if has_cr {
+      out[used] = 13
+      used += 1
+    }
+    if end < source.len {
+      out[used] = 10
+      used += 1
+    }
+    at = end + 1
+  }
+  if trimmed_lines == 0 {
+    status_note(app, "No trailing whitespace.")
+    return
+  }
+  saved_cursor := doc.cursor
+  buffer.checkpoint(doc)
+  doc.secondary.count = 0
+  doc.anchor = 0
+  doc.cursor = doc.length
+  if !buffer.replace(doc, out[..used]) {
+    status_error(app, "Trim failed.")
+    return
+  }
+  if saved_cursor > doc.length {
+    saved_cursor = doc.length
+  }
+  doc.anchor = saved_cursor
+  doc.cursor = saved_cursor
+  buffer.checkpoint(doc)
+  msg: [96]u8
+  msg_len := copy_text(msg[..], "Trimmed trailing whitespace on ")
+  add_number(msg[..], &msg_len, trimmed_lines)
+  if trimmed_lines == 1 {
+    add_text(msg[..], &msg_len, " line.")
+  } else {
+    add_text(msg[..], &msg_len, " lines.")
+  }
+  status_note(app, msg[..msg_len])
+}
+struct LineSpan { start: usize, length: usize }
+fn line_span_less(src: []const u8, a: LineSpan, b: LineSpan) bool {
+  limit := a.length
+  if b.length < limit {
+    limit = b.length
+  }
+  for i in 0..limit {
+    ab := src[a.start + i]
+    bb := src[b.start + i]
+    if ab != bb { return ab < bb }
+  }
+  return a.length < b.length
+}
+fn line_span_equal(src: []const u8, a: LineSpan, b: LineSpan) bool {
+  if a.length != b.length { return false }
+  return buffer.equal(src[a.start..a.start + a.length], src[b.start..b.start + b.length])
+}
+fn line_spans_sift_down(src: []const u8, spans: []LineSpan, root_in: usize, end: usize) {
+  root := root_in
+  for root * 2 + 1 < end {
+    child := root * 2 + 1
+    swap := root
+    if line_span_less(src, spans[swap], spans[child]) {
+      swap = child
+    }
+    if child + 1 < end && line_span_less(src, spans[swap], spans[child + 1]) {
+      swap = child + 1
+    }
+    if swap == root { return }
+    tmp := spans[root]
+    spans[root] = spans[swap]
+    spans[swap] = tmp
+    root = swap
+  }
+}
+// Line transforms for selection (when spanning > 1 line) or whole buffer:
+// mode 0 = :sort-lines, mode 1 = :uniq, mode 2 = :reverse-lines.
+fn transform_lines(app: *App, mode: u8) {
+  doc := app.documents.current
+  if doc == nil || doc.length == 0 {
+    status_note(app, "Buffer is empty.")
+    return
+  }
+  if doc.length > 16777216 {
+    status_error(app, "Document too large.")
+    return
+  }
+  low: usize = 0
+  high: usize = doc.length
+  sel_low := buffer.start(doc)
+  sel_high := buffer.end(doc)
+  if sel_high > sel_low {
+    first_start := buffer.line_start(doc, sel_low)
+    high_adj := sel_high
+    if sel_high > first_start && buffer.byte_at(doc, sel_high - 1) == 10 {
+      high_adj = sel_high - 1
+    }
+    last_start := buffer.line_start(doc, high_adj)
+    if last_start > first_start {
+      low = first_start
+      high = buffer.line_end(doc, high_adj)
+      if high < doc.length && buffer.byte_at(doc, high) == 10 {
+        high += 1
+      }
+    }
+  }
+  span_len := high - low
+  if span_len == 0 { return }
+  src_arena := arena_owner.try_create(span_len + 64)
+  if src_arena == nil {
+    status_error(app, "Out of memory.")
+    return
+  }
+  defer arena_owner.release(src_arena)
+  host.small_pages(src_arena.data)
+  src := mem.push_bytes(src_arena, span_len)
+  buffer.copy_range(doc, low, high, src)
+  line_count: usize = 0
+  for i in 0..span_len {
+    if src[i] == 10 {
+      line_count += 1
+    }
+  }
+  had_newline := span_len > 0 && src[span_len - 1] == 10
+  if !had_newline {
+    line_count += 1
+  }
+  if line_count < 2 {
+    status_note(app, "Need at least 2 lines.")
+    return
+  }
+  work_arena := arena_owner.try_create(line_count * #sizeof(LineSpan) + span_len + 128)
+  if work_arena == nil {
+    status_error(app, "Out of memory.")
+    return
+  }
+  defer arena_owner.release(work_arena)
+  host.small_pages(work_arena.data)
+  spans := mem.push_array<LineSpan>(work_arena, line_count)
+  out := mem.push_bytes(work_arena, span_len + 1)
+  n: usize = 0
+  at: usize = 0
+  for at < span_len && n < line_count {
+    end := at
+    for end < span_len && src[end] != 10 {
+      end += 1
+    }
+    spans[n] = LineSpan{ start: at, length: end - at }
+    n += 1
+    at = end + 1
+  }
+  removed: usize = 0
+  out_count := n
+  if mode == 0 {
+    // Heapsort: O(N log N) worst case, zero recursion.
+    start := n / 2
+    for start > 0 {
+      start -= 1
+      line_spans_sift_down(src, spans[..n], start, n)
+    }
+    end := n
+    for end > 1 {
+      end -= 1
+      tmp := spans[end]
+      spans[end] = spans[0]
+      spans[0] = tmp
+      line_spans_sift_down(src, spans[..n], 0, end)
+    }
+  } else if mode == 1 {
+    write: usize = 0
+    for i in 0..n {
+      if write == 0 || !line_span_equal(src, spans[write - 1], spans[i]) {
+        spans[write] = spans[i]
+        write += 1
+      } else {
+        removed += 1
+      }
+    }
+    out_count = write
+  } else {
+    left: usize = 0
+    right := n - 1
+    for left < right {
+      tmp := spans[left]
+      spans[left] = spans[right]
+      spans[right] = tmp
+      left += 1
+      right -= 1
+    }
+  }
+  used: usize = 0
+  for i in 0..out_count {
+    item := spans[i]
+    if item.length > 0 {
+      _ = slice.copy(out[used..used + item.length], src[item.start..item.start + item.length])
+      used += item.length
+    }
+    if had_newline || i + 1 < out_count {
+      out[used] = 10
+      used += 1
+    }
+  }
+  buffer.checkpoint(doc)
+  doc.secondary.count = 0
+  doc.anchor = low
+  doc.cursor = high
+  if !buffer.replace(doc, out[..used]) {
+    status_error(app, "Line transform failed.")
+    return
+  }
+  doc.anchor = low
+  doc.cursor = low
+  buffer.checkpoint(doc)
+  msg: [96]u8
+  mlen: usize = 0
+  if mode == 0 {
+    mlen = copy_text(msg[..], "Sorted ")
+    add_number(msg[..], &mlen, out_count)
+    add_text(msg[..], &mlen, " lines.")
+  } else if mode == 1 {
+    if removed == 0 {
+      mlen = copy_text(msg[..], "No adjacent duplicate lines.")
+    } else {
+      mlen = copy_text(msg[..], "Removed ")
+      add_number(msg[..], &mlen, removed)
+      if removed == 1 {
+        add_text(msg[..], &mlen, " duplicate line.")
+      } else {
+        add_text(msg[..], &mlen, " duplicate lines.")
+      }
+    }
+  } else {
+    mlen = copy_text(msg[..], "Reversed ")
+    add_number(msg[..], &mlen, out_count)
+    add_text(msg[..], &mlen, " lines.")
+  }
+  status_note(app, msg[..mlen])
+}
+// Multi-cursor select next occurrence (Ctrl-n / :select-next):
+// first press on a collapsed/1-char selection selects the word under cursor;
+// subsequent presses add the next non-overlapping occurrence as a new cursor.
+fn selection_overlaps_any(doc: *const buffer.Document, start: usize, end: usize) bool {
+  p_low := buffer.start(doc)
+  p_high := buffer.end(doc)
+  if start < p_high && end > p_low { return true }
+  for i in 0..doc.secondary.count {
+    s := buffer.ordered(doc.secondary.ranges[i])
+    if start < s.cursor && end > s.anchor { return true }
+  }
+  return false
+}
+fn find_literal_next(doc: *const buffer.Document, needle: []const u8, from: usize, limit: usize) usize {
+  if needle.len == 0 || limit < needle.len || from + needle.len > limit { return doc.length + 1 }
+  first := needle[0]
+  at := from
+  stop := limit - needle.len
+  for at <= stop {
+    if buffer.byte_at(doc, at) == first {
+      matched := true
+      for j in 1..needle.len {
+        if buffer.byte_at(doc, at + j) != needle[j] {
+          matched = false
+          break
+        }
+      }
+      if matched && !selection_overlaps_any(doc, at, at + needle.len) { return at }
+    }
+    at += 1
+  }
+  return doc.length + 1
+}
+fn select_next_occurrence(app: *App) {
+  target := active_target(app)
+  doc := target.doc
+  if target.explorer || doc == nil || doc.length == 0 { return }
+  low := buffer.start(doc)
+  high := buffer.end(doc)
+  if doc.secondary.count == 0 && high <= low + 1 {
+    head := buffer.head(doc)
+    if head < doc.length && word_byte(buffer.byte_at(doc, head)) {
+      w_start := head
+      for w_start > 0 && word_byte(buffer.byte_at(doc, w_start - 1)) {
+        w_start -= 1
+      }
+      w_end := head + 1
+      for w_end < doc.length && word_byte(buffer.byte_at(doc, w_end)) {
+        w_end += 1
+      }
+      if w_end > w_start {
+        buffer.checkpoint(doc)
+        doc.anchor = w_start
+        doc.cursor = w_end
+        target.extend.* = false
+        return
+      }
+    }
+  }
+  if high <= low { return }
+  if doc.secondary.count + 1 >= buffer.SelectionCapacity {
+    status_note(app, "Maximum cursors reached.")
+    return
+  }
+  needle_len := high - low
+  if needle_len > 256 {
+    status_error(app, "Selection too long for select-next.")
+    return
+  }
+  needle: [256]u8
+  buffer.copy_range(doc, low, high, needle[..needle_len])
+  found := find_literal_next(doc, needle[..needle_len], high, doc.length)
+  if found > doc.length {
+    wrap_limit := low + needle_len
+    if wrap_limit > doc.length {
+      wrap_limit = doc.length
+    }
+    found = find_literal_next(doc, needle[..needle_len], 0, wrap_limit)
+  }
+  if found > doc.length {
+    status_note(app, "All occurrences selected.")
+    return
+  }
+  buffer.checkpoint(doc)
+  doc.secondary.ranges[doc.secondary.count] = buffer.Selection{ anchor: doc.anchor, cursor: doc.cursor }
+  doc.secondary.count += 1
+  doc.anchor = found
+  doc.cursor = found + needle_len
+  target.extend.* = false
+}
+// Insert text in file insert mode, auto-dedenting closing brackets and handling
+// optional auto_pairs (skip-over closing delimiter or insert matching pair).
