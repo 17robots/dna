@@ -67,7 +67,6 @@ with tempfile.TemporaryDirectory(prefix='dna-package-') as temporary:
     shutil.copy2(ROOT/'config.schema.dcf', tree/'share/dna/config.schema.dcf')
     shutil.copy2(ROOT/'theme.schema.dcf', tree/'share/dna/theme.schema.dcf')
     shutil.copy2(ROOT/'languages.schema.dcf', tree/'share/dna/languages.schema.dcf')
-    shutil.copy2(ROOT/'config.example.toml', tree/'share/dna/config.example.toml')
     shutil.copytree(ROOT/'packaging/linux/share/applications', tree/'share/applications')
     shutil.copy2(ROOT/'packaging/linux/dna-install-desktop', tree/'dna-install-desktop')
     (tree/'README.md').write_text("""# DNA Linux preview
@@ -126,9 +125,9 @@ system-wide by extracting or running this archive.
     shutil.copy2(ROOT/'PLUGINS.md', tree/'PLUGINS.md')
     shutil.copy2(ROOT/'PRERELEASE.md', tree/'PRERELEASE.md')
     shutil.copy2(ROOT/'LICENSE', tree/'LICENSE')
-    shutil.copy2(ROOT/'plugin-catalog.example.json', tree/'plugin-catalog.example.json')
-    for example in ('lsp.example.json','plugin-catalog.example.json'):
-        shutil.copy2(ROOT/example,tree/'share/dna'/example)
+    shutil.copy2(ROOT/'plugin-catalog.example.dcf', tree/'plugin-catalog.example.dcf')
+    for example in ('lsp.example.dcf', 'plugin-catalog.example.dcf'):
+        shutil.copy2(ROOT/example, tree/'share/dna'/example)
     libraries = {}
     # Text providers are loaded dynamically by the native shaper. Bundle them
     # and their dependencies as well as the ELF-linked window/runtime libraries.

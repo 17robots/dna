@@ -115,7 +115,7 @@ File, buffer, font, and settings pickers support single-click selection and doub
 
 ### Sectioned settings and formatting
 
-`config.example.toml` lists implemented settings with defaults. Existing flat
+`config.example.dcf` lists implemented settings with defaults. Existing flat
 keys still work; section aliases and flat keys cannot both set the same option.
 Unknown keys, duplicates, and out-of-range values reject the whole reload.
 `:settings` lists controls; selecting a scalar or common font/theme/task setting shows its default,

@@ -152,8 +152,8 @@ To start a server explicitly instead:
 ```
 
 The filetype override is useful when no grammar is installed. Syntax packages and
-language servers are independent. Copy [lsp.example.json](../lsp.example.json) beside
-config.dcf as `lsp.json`, remove servers you do not use, and run `:lsp-config` to
+language servers are independent. Copy [lsp.example.dcf](../lsp.example.dcf) beside
+`config.dcf` as `lsp.dcf` (legacy `lsp.json` remains supported), remove servers you do not use, and run `:lsp-config` to
 start configured servers. Values are shell commands you trust; the project
 folder is their working directory. Other servers do not start merely by opening a project unless you configure `auto_start = true`.
 

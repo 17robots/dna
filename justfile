@@ -11,7 +11,7 @@ deps:
 # Native Linux GUI; select Wayland in a Wayland session, otherwise X11.
 build mode="debug": deps
     python3 scripts/build_native.py --mode {{mode}} --output build/dna-{{mode}}
-# Build a module profile: profiles/NAME.toml or ~/.config/dna/profiles/NAME.toml,
+# Build a module profile: profiles/NAME.dcf or ~/.config/dna/profiles/NAME.dcf,
 # into build/dna-NAME. Example: just build-profile minimal
 build-profile name="full" mode="release": deps
     python3 scripts/profile.py {{name}} {{mode}}

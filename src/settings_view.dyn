@@ -145,3 +145,192 @@ fn setting_edit(app: *App) {
   if buffer.find(app.documents.current, key, false) || index == settings.OptionCount { return }
   _ = buffer.find(app.documents.current, settings.option(index).local, false)
 }
+
+const StarterProjectConfigDcf: []const u8 = "//@schema $dna/config\n// Project DNA configuration (dna.dcf). Run :trust to allow project tasks, servers, or formatters.\n\n// indent_width = 2\n// tasks {\n//   build_command = \"\"\n//   test_command = \"\"\n// }\n"
+const StarterLanguagesDcf: []const u8 = "//@schema $dna/languages\n// Custom Tree-sitter grammar overrides (~/.config/dna/languages.dcf).\n// Entries here override or extend the bundled catalogue.\n\nlanguages {\n}\n"
+const StarterLspDcf: []const u8 = "// Language server overrides (~/.config/dna/lsp.dcf). Run :lsp-config to start them.\n// Format: <filetype> = \"<command>\" (or configure servers under languages { ... } in config.dcf).\n// dyn = \"dyn lsp\"\n// python = \"pyright-langserver --stdio\"\n"
+const StarterPluginCatalogDcf: []const u8 = "// Local plugin catalog (~/.config/dna/plugin-catalog.dcf).\n// Map plugin names to absolute manifest paths, then run :plugins or :plugin-install <name>.\n// uppercase = \"/absolute/path/to/plugin.json\"\n"
+
+fn config_file_exists(path: []const u8) bool {
+  if path.len == 0 { return false }
+  info := files.metadata(path) catch fs.Metadata{}
+  return info.mode != 0
+}
+
+fn config_open_or_create(app: *App, path: []const u8, starter: []const u8, install_schemas: bool) {
+  if install_schemas {
+    _ = config_install_schemas()
+  }
+  if !config_file_exists(path) {
+    parent_end := path_leaf_start(path)
+    if parent_end == 0 {
+      notice(app, "Configuration needs an absolute path.")
+      return
+    }
+    parent: [4096]u8
+    _ = copy_text(parent[..], path[..parent_end])
+    if config_directories(&parent[0]) == 0 {
+      notice(app, "Cannot create configuration directory.")
+      return
+    }
+    created := fs.create(path) catch {
+      notice(app, "Cannot create configuration file.")
+      return
+    }
+    defer fs.close(&created)
+    fs.write(&created, starter) catch {
+      notice(app, "Cannot write configuration file.")
+      return
+    }
+  }
+  open_file(app, path)
+}
+
+fn config_open_pair(app: *App, primary_leaf: []const u8, legacy_leaf: []const u8, starter: []const u8, install_schemas: bool) {
+  primary: [4096]u8
+  primary_len := config_dir_path(app, primary_leaf, primary[..])
+  if primary_len == 0 {
+    notice(app, "Configuration directory unavailable.")
+    return
+  }
+  if !config_file_exists(primary[..primary_len]) && legacy_leaf.len > 0 {
+    legacy: [4096]u8
+    legacy_len := config_dir_path(app, legacy_leaf, legacy[..])
+    if legacy_len > 0 && config_file_exists(legacy[..legacy_len]) {
+      open_file(app, legacy[..legacy_len])
+      return
+    }
+  }
+  config_open_or_create(app, primary[..primary_len], starter, install_schemas)
+}
+
+fn config_open_project(app: *App) {
+  if app.workspace.project_length == 0 {
+    notice(app, "No project directory is active.")
+    return
+  }
+  primary: [4096]u8
+  primary_len := copy_text(primary[..], app.workspace.project[..app.workspace.project_length])
+  if primary_len > 0 && primary[primary_len - 1] != '/' {
+    add_text(primary[..], &primary_len, "/")
+  }
+  base_len := primary_len
+  add_text(primary[..], &primary_len, "dna.dcf")
+  if !config_file_exists(primary[..primary_len]) {
+    legacy: [4096]u8
+    legacy_len := copy_text(legacy[..], primary[..base_len])
+    add_text(legacy[..], &legacy_len, "dna.toml")
+    if config_file_exists(legacy[..legacy_len]) {
+      open_file(app, legacy[..legacy_len])
+      return
+    }
+  }
+  config_open_or_create(app, primary[..primary_len], StarterProjectConfigDcf, true)
+}
+
+fn config_safe_theme_name(name: []const u8) bool {
+  if name.len == 0 || name.len > 64 { return false }
+  for byte in name {
+    ok := (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn config_open_theme(app: *App, requested: []const u8) {
+  name := requested
+  if name.len == 0 {
+    if app.theme_state.name_length > 0 {
+      name = app.theme_state.name[..app.theme_state.name_length]
+    } else {
+      name = "charcoal"
+    }
+  }
+  has_slash := false
+  for byte in name {
+    if byte == '/' {
+      has_slash = true
+      break
+    }
+  }
+  if has_slash || settings.is_dcf_path(name) || (name.len >= 5 && buffer.equal(name[name.len - 5..], ".toml")) {
+    expanded: [4096]u8
+    resolved := expand_home(name, expanded[..])
+    starter: []const u8 = "//@schema $dna/theme\nbase = charcoal\n"
+    config_open_or_create(app, resolved, starter, settings.is_dcf_path(resolved))
+    return
+  }
+  if !config_safe_theme_name(name) {
+    notice(app, "Invalid theme name. Use letters, digits, '-' or '_', or a file path.")
+    return
+  }
+  leaf: [128]u8
+  leaf_len := copy_text(leaf[..], "themes/")
+  add_text(leaf[..], &leaf_len, name)
+  add_text(leaf[..], &leaf_len, ".dcf")
+  path: [4096]u8
+  path_len := config_dir_path(app, leaf[..leaf_len], path[..])
+  if path_len == 0 {
+    notice(app, "Configuration directory unavailable.")
+    return
+  }
+  starter: [512]u8
+  starter_len := copy_text(starter[..], "//@schema $dna/theme\n// Custom DNA theme based on ")
+  add_text(starter[..], &starter_len, name)
+  add_text(starter[..], &starter_len, ".\n// Apply with :theme ")
+  add_text(starter[..], &starter_len, path[..path_len])
+  add_text(starter[..], &starter_len, "\nbase = ")
+  add_text(starter[..], &starter_len, name)
+  add_text(starter[..], &starter_len, "\n")
+  config_open_or_create(app, path[..path_len], starter[..starter_len], true)
+}
+
+fn config_open_dir(app: *App) {
+  parent_end := path_leaf_start(app.configuration.path[..app.configuration.path_length])
+  if parent_end == 0 {
+    notice(app, "Configuration directory unavailable.")
+    return
+  }
+  dir_len := parent_end
+  if dir_len > 1 && app.configuration.path[dir_len - 1] == '/' {
+    dir_len -= 1
+  }
+  dir: [4096]u8
+  used := copy_text(dir[..], app.configuration.path[..dir_len])
+  if config_directories(&dir[0]) == 0 {
+    notice(app, "Cannot create configuration directory.")
+    return
+  }
+  if explorer_dirty(app) {
+    notice(app, "Explorer has staged edits. Use :write to preview or discard explorer edits first.")
+    return
+  }
+  app.directory_state.length = copy_text(app.directory_state.path[..], dir[..used])
+  app.explorer.stale = true
+  explorer_buffer_open(app)
+}
+
+fn config_open_command(app: *App, raw: []const u8) {
+  app.prompt_state.panel = .None
+  trimmed := settings.trim(raw)
+  if trimmed.len == 0 || buffer.equal(trimmed, "global") || buffer.equal(trimmed, "user") {
+    app.configuration.setting_key_length = 0
+    setting_edit(app)
+    return
+  }
+  split: usize = 0
+  for split < trimmed.len && trimmed[split] != ' ' {
+    split += 1
+  }
+  target := trimmed[..split]
+  rest := settings.trim(trimmed[split..])
+  case target {
+    "project" => { config_open_project(app) }
+    "languages", "langs" => { config_open_pair(app, "languages.dcf", "languages.toml", StarterLanguagesDcf, true) }
+    "lsp" => { config_open_pair(app, "lsp.dcf", "lsp.json", StarterLspDcf, false) }
+    "plugins" => { config_open_pair(app, "plugin-catalog.dcf", "plugin-catalog.json", StarterPluginCatalogDcf, false) }
+    "theme" => { config_open_theme(app, rest) }
+    "dir", "folder", "directory" => { config_open_dir(app) }
+    _ => { notice(app, "Unknown config target. Use: global, project, languages, lsp, plugins, theme, or dir.") }
+  }
+}

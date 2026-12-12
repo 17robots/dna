@@ -6,10 +6,11 @@ Copy [config.example.dcf](../config.example.dcf) to `~/.config/dna/config.dcf`
 (or run `dna --init-config` or `:config` to scaffold a starter file without
 overwriting), validated by [config.schema.dcf](../config.schema.dcf) via
 `dcf check` and `dcf lsp`. DNA installs its schemas in `~/.dna/schemas`, where
-dcf resolves the `$dna` prefix, so a config or theme anywhere only needs
-`//@schema $dna/config` or `//@schema $dna/theme` as its first line, with no
-schema file beside it. `--init-config` and `:config` install them, and DNA
-refreshes them at startup after an upgrade whenever the active config is `.dcf`.
+dcf resolves the `$dna` prefix, so a config, theme, or language registry
+anywhere only needs `//@schema $dna/config`, `//@schema $dna/theme`, or
+`//@schema $dna/languages` as its first line, with no schema file beside it.
+`--init-config` and `:config` install them, and DNA refreshes them at startup
+after an upgrade whenever the active config is `.dcf`.
 Existing `~/.config/dna/config.toml` and `dna.toml` files remain supported for
 compatibility. Custom theme files also support both `.dcf` (see
 [theme.schema.dcf](../theme.schema.dcf)) and `.toml`. When both exist, `config.dcf`
@@ -17,7 +18,16 @@ takes priority (and in projects, `dna.dcf` takes priority over `dna.toml`).
 `XDG_CONFIG_HOME` and `DNA_CONFIG` override the global location. Config is loaded
 at startup; `:config-check` validates config files without mutating active settings,
 `:config-reload` applies edits without restarting, and `:config` opens or initializes
-your config file. DNA does not overwrite your personal config.
+your config file without overwriting existing files. Pass a target to open other
+configurable files directly (with palette completion after `:config `):
+
+- `:config` / `:config global` — `~/.config/dna/config.dcf`
+- `:config project` — current project's `dna.dcf` (or existing `dna.toml`)
+- `:config languages` — `~/.config/dna/languages.dcf` (or existing `languages.toml`)
+- `:config lsp` — `~/.config/dna/lsp.dcf` (or existing `lsp.json`)
+- `:config plugins` — `~/.config/dna/plugin-catalog.dcf` (or existing `plugin-catalog.json`)
+- `:config theme [name]` — active custom theme file, or `~/.config/dna/themes/<name>.dcf`
+- `:config dir` — opens `~/.config/dna` in the explorer
 `:format` (`Space F`, and `=` in Helix mode) formats via the active LSP server when
 available, and falls back to `dyn fmt -` for Dyn and `dcf fmt -` for DCF when no
 custom formatter is configured. Set `files { format_on_save = true }` (or
@@ -46,24 +56,25 @@ can pin any slot.
 
 A build profile chooses which modules are compiled in. `just build` includes
 everything; `just build-profile minimal` builds `build/dna-minimal` from
-[profiles/minimal.toml](../profiles/minimal.toml) (Helix keys only). Profiles are
-files like:
+[profiles/minimal.dcf](../profiles/minimal.dcf) (Helix keys only). Profiles are
+DCF files like:
 
-```toml
-keymaps = ["helix", "vim"]
-frontends = ["gui", "tui"]
-explorers = ["buffer"]
-pickers = ["full"]
+```dcf
+keymaps = [helix, vim]
+frontends = [gui, tui]
+explorers = [buffer]
+pickers = [full]
 ```
 
-in `profiles/` or `~/.config/dna/profiles/`. `scripts/profile.py --keymaps helix
+in `profiles/` or `~/.config/dna/profiles/` (legacy `.toml` profiles remain
+supported). `scripts/profile.py --keymaps helix
 --name small` builds one without a file. Dyn has no conditional compilation, so
 a profile build stages `src/` without the modules left out and puts stubs from
 `modules/stubs/` in their place; a left-out module's code is not in the binary.
 Helix keys, the editable explorer and the full picker are the shared base and
 stay in every profile; a profile needs at least one frontend.
 
-`just build-profile terminal` ([profiles/terminal.toml](../profiles/terminal.toml))
+`just build-profile terminal` ([profiles/terminal.dcf](../profiles/terminal.dcf))
 builds `build/dna-terminal` with only the terminal frontend. The GUI backend
 (`src/platform/gui.dyn`, `src/text/native.dyn`) is replaced by concrete native interface stubs and
 the native library is built without GUI or Fontconfig code, so the binary links

@@ -546,16 +546,16 @@ fn plugin_list(app: *App) {
     }
   }
   allocated := arena_owner.create(262144)
-  catalog := plugin_catalog(app, allocated)
-  if catalog != nil {
+  catalog := PluginCatalog{}
+  if plugin_catalog_load(app, allocated, &catalog) {
     add_text(text[..], &used, "\nAvailable from your catalog (not installed):\n")
-    candidate := catalog.first
-    for candidate != nil {
-      if json.is_string(candidate) && valid_leaf(candidate.key) {
+    for idx in 0..catalog.count {
+      entry_name := catalog.entries[idx].name
+      if valid_leaf(entry_name) {
         installed: [4096]u8
         installed_length := copy_text(installed[..], directory[..length])
         add_text(installed[..], &installed_length, "/")
-        add_text(installed[..], &installed_length, candidate.key)
+        add_text(installed[..], &installed_length, entry_name)
         add_text(installed[..], &installed_length, "/plugin.json")
         active_manifest: [4096]u8
         active_ok := plugin_resolve_native(&installed[0], &active_manifest[0], active_manifest.len) != 0
@@ -565,11 +565,10 @@ fn plugin_list(app: *App) {
         }
         if !active_ok {
           add_text(text[..], &used, "  ")
-          add_text(text[..], &used, candidate.key)
+          add_text(text[..], &used, entry_name)
           add_text(text[..], &used, "\n")
         }
       }
-      candidate = candidate.next
     }
   }
   arena_owner.release(allocated)
@@ -659,18 +658,71 @@ fn plugin_update(app: *App, name: []const u8) {
     plugin_load_named(app, name)
   }
 }
-fn plugin_catalog(app: *App, arena: *mem.Arena) *const json.Value {
+struct PluginCatalogEntry { name: []const u8, path: []const u8 }
+struct PluginCatalog { entries: [32]PluginCatalogEntry, count: usize }
+
+fn plugin_catalog_parse_dcf(arena: *mem.Arena, read: []const u8, out: *PluginCatalog) bool {
+  normalized := mem.push_bytes(arena, 65536)
+  converted := settings.normalize_dcf(read, normalized)
+  if !converted.ok { return false }
+  text := normalized[..converted.length]
+  at: usize = 0
+  for at < text.len {
+    end := at
+    for end < text.len && text[end] != 10 {
+      end += 1
+    }
+    line := settings.trim(text[at..end])
+    at = end + 1
+    if line.len == 0 || line[0] == '#' { continue }
+    eq: usize = 0
+    for eq < line.len && line[eq] != '=' {
+      eq += 1
+    }
+    if eq >= line.len { return false }
+    key := settings.trim(line[..eq])
+    val := settings.trim(line[eq + 1..])
+    if key.len == 0 || val.len < 2 || val[0] != '"' || val[val.len - 1] != '"' { return false }
+    manifest := val[1..val.len - 1]
+    if manifest.len == 0 || out.count >= 32 { return false }
+    out.entries[out.count] = PluginCatalogEntry{ name: key, path: manifest }
+    out.count += 1
+  }
+  return true
+}
+
+fn plugin_catalog_load(app: *App, arena: *mem.Arena, out: *PluginCatalog) bool {
+  out.count = 0
   path: [4096]u8
+  dcf_len := config_dir_path(app, "plugin-catalog.dcf", path[..])
+  dcf_read := fs.read_all(arena, path[..dcf_len], 32768) catch path[..0]
+  if dcf_read.len > 0 { return plugin_catalog_parse_dcf(arena, dcf_read, out) }
   length := config_dir_path(app, "plugin-catalog.json", path[..])
   read := fs.read_all(arena, path[..length], 32768) catch {
-    return nil
+    return false
   }
   root := json.parse(arena, read) catch {
-    return nil
+    return false
   }
-  if !json.is_object(root) { return nil }
-  return root
+  if !json.is_object(root) { return false }
+  item := root.first
+  for item != nil && out.count < 32 {
+    if json.is_string(item) && item.key.len > 0 && item.text.len > 0 {
+      out.entries[out.count] = PluginCatalogEntry{ name: item.key, path: item.text }
+      out.count += 1
+    }
+    item = item.next
+  }
+  return true
 }
+
+fn plugin_catalog_find(catalog: *const PluginCatalog, name: []const u8) []const u8 {
+  for idx in 0..catalog.count {
+    if buffer.equal(catalog.entries[idx].name, name) { return catalog.entries[idx].path }
+  }
+  return ""
+}
+
 fn plugin_install_named(app: *App, source: []const u8) {
   if !valid_leaf(source) {
     _ = plugin_install(app, source)
@@ -678,13 +730,16 @@ fn plugin_install_named(app: *App, source: []const u8) {
   }
   allocated := arena_owner.create(262144)
   defer arena_owner.release(allocated)
-  catalog := plugin_catalog(app, allocated)
-  entry := json.object_get(catalog, source)
-  if !json.is_string(entry) {
-    notice(app, "Plugin name is not in plugin-catalog.json. Use an absolute manifest path, or add a name/path entry to your catalog.")
+  catalog := PluginCatalog{}
+  found: []const u8 = ""
+  if plugin_catalog_load(app, allocated, &catalog) {
+    found = plugin_catalog_find(&catalog, source)
+  }
+  if found.len == 0 {
+    notice(app, "Plugin name is not in plugin-catalog.dcf / plugin-catalog.json. Use an absolute manifest path, or add a name = \"path\" entry to your catalog.")
     return
   }
-  if plugin_install(app, entry.text) {
+  if plugin_install(app, found) {
     if !buffer.equal(app.plugin_state.pending.name[..app.plugin_state.pending.length], source) {
       notice(app, "Installed manifest uses a different name than its catalog entry. Use :plugins to find it.")
     }
