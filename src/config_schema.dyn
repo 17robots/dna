@@ -35,15 +35,170 @@ fn config_schema_directory(output: []u8) usize {
   return used
 }
 
+// Write all schemas, the version stamp, and register $dna in dcf/prefixes.dcf.
+fn config_register_dcf_prefix(schema_dir: []const u8) bool {
+  if schema_dir.len == 0 { return false }
+  owner := arena_owner.create(262144)
+  defer arena_owner.release(owner)
+  reg_dir_buf: [4096]u8
+  reg_len: usize = 0
+  storage: [4096]u8
+  xdg := host.environment("XDG_CONFIG_HOME", storage[..]) catch storage[..0]
+  if xdg.len > 0 {
+    reg_len = copy_text(reg_dir_buf[..], xdg)
+    add_text(reg_dir_buf[..], &reg_len, "/dcf")
+  } else {
+    home := host.environment("HOME", storage[..]) catch storage[..0]
+    if home.len == 0 {
+      home = host.environment("USERPROFILE", storage[..]) catch storage[..0]
+    }
+    if home.len == 0 { return false }
+    reg_len = copy_text(reg_dir_buf[..], home)
+    add_text(reg_dir_buf[..], &reg_len, "/.config/dcf")
+  }
+  if reg_len == 0 || reg_len + 16 >= 4096 { return false }
+  reg_dir_buf[reg_len] = 0
+  if config_directories(&reg_dir_buf[0]) == 0 { return false }
+  reg_path_buf: [4096]u8
+  path_len := copy_text(reg_path_buf[..], reg_dir_buf[..reg_len])
+  add_text(reg_path_buf[..], &path_len, "/prefixes.dcf")
+  reg_path := reg_path_buf[..path_len]
+  empty: []u8
+  existing := fs.read_all(owner, reg_path, 131072) catch empty
+  out := mem.push_array<u8>(owner, existing.len + schema_dir.len + 512)
+  used: usize = 0
+  add_text(out, &used, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
+  wrote := false
+  at: usize = 0
+  for at < existing.len {
+    end := at
+    for end < existing.len && existing[end] != 10 {
+      end += 1
+    }
+    line := settings.trim(existing[at..end])
+    at = end + 1
+    if line.len == 0 || (line.len >= 2 && line[0] == '/' && line[1] == '/') || line[0] == '#' {
+      continue
+    }
+    eq: usize = 0
+    for eq < line.len && line[eq] != '=' {
+      eq += 1
+    }
+    if eq == line.len { continue }
+    key := settings.trim(line[..eq])
+    if key.len == 0 { continue }
+    if buffer.equal(key, "dna") {
+      if !wrote {
+        add_text(out, &used, "dna = \"")
+        for ch in schema_dir {
+          if ch == '\\' || ch == '"' {
+            if used + 2 < out.len {
+              out[used] = '\\'
+              out[used + 1] = ch
+              used += 2
+            }
+          } else if used + 1 < out.len {
+            out[used] = ch
+            used += 1
+          }
+        }
+        add_text(out, &used, "\"\n")
+        wrote = true
+      }
+    } else {
+      add_text(out, &used, line)
+      add_text(out, &used, "\n")
+    }
+  }
+  if !wrote {
+    add_text(out, &used, "dna = \"")
+    for ch in schema_dir {
+      if ch == '\\' || ch == '"' {
+        if used + 2 < out.len {
+          out[used] = '\\'
+          out[used + 1] = ch
+          used += 2
+        }
+      } else if used + 1 < out.len {
+        out[used] = ch
+        used += 1
+      }
+    }
+    add_text(out, &used, "\"\n")
+  }
+  fs.write_all(reg_path, out[..used]) catch { return false }
+  return true
+}
+
+fn config_install_schemas_in(dir: []const u8) bool {
+  if dir.len == 0 || dir.len >= 4095 { return false }
+  dir_buf: [4096]u8
+  used := copy_text(dir_buf[..], dir)
+  dir_buf[used] = 0
+  if config_directories(&dir_buf[0]) == 0 { return false }
+  if !config_write_schema_file(dir_buf[..used], "config.schema.dcf", ConfigSchemaDcf) { return false }
+  if !config_write_schema_file(dir_buf[..used], "theme.schema.dcf", ThemeSchemaDcf) { return false }
+  if !config_write_schema_file(dir_buf[..used], "languages.schema.dcf", LanguagesSchemaDcf) { return false }
+  if !config_write_schema_file(dir_buf[..used], ".version", DnaVersion) { return false }
+  _ = config_register_dcf_prefix(dir_buf[..used])
+  return true
+}
+
 // Write all schemas and the version stamp into ~/.dna/schemas.
 fn config_install_schemas() bool {
   dir: [4096]u8
   used := config_schema_directory(dir[..])
-  if used == 0 || config_directories(&dir[0]) == 0 { return false }
-  if !config_write_schema_file(dir[..used], "config.schema.dcf", ConfigSchemaDcf) { return false }
-  if !config_write_schema_file(dir[..used], "theme.schema.dcf", ThemeSchemaDcf) { return false }
-  if !config_write_schema_file(dir[..used], "languages.schema.dcf", LanguagesSchemaDcf) { return false }
-  return config_write_schema_file(dir[..used], ".version", DnaVersion)
+  if used == 0 { return false }
+  return config_install_schemas_in(dir[..used])
+}
+
+fn cli_schemas(args: [][]const u8) i32 {
+  dir_override: []const u8 = ""
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if buffer.equal(a, "-h") || buffer.equal(a, "--help") {
+      io.write(console.stdout(), "Usage: dna schemas [DIR | --dir DIR]\n\nInstall DNA's embedded DCF schemas (config, theme, languages) into DIR\n(default: ~/.dna/schemas) and register the $dna prefix for dcf check / dcf lsp.\n") catch {}
+      return 0
+    } else if buffer.equal(a, "--dir") && i + 1 < args.len {
+      i += 1
+      dir_override = args[i]
+    } else if a.len > 0 && a[0] == '-' {
+      host.write_error("dna schemas: unknown option '")
+      host.write_error(a)
+      host.write_error("'\nTry 'dna schemas --help'.\n")
+      return 2
+    } else if dir_override.len == 0 {
+      dir_override = a
+    } else {
+      host.write_error("dna schemas: unexpected argument '")
+      host.write_error(a)
+      host.write_error("'\n")
+      return 2
+    }
+    i += 1
+  }
+  dir_buf: [4096]u8
+  dir_len: usize = 0
+  if dir_override.len > 0 {
+    dir_len = copy_text(dir_buf[..], dir_override)
+  } else {
+    dir_len = config_schema_directory(dir_buf[..])
+  }
+  if dir_len == 0 {
+    host.write_error("dna schemas: cannot determine schema directory (set HOME or pass DIR)\n")
+    return 1
+  }
+  if !config_install_schemas_in(dir_buf[..dir_len]) {
+    host.write_error("dna schemas: failed to write schemas to ")
+    host.write_error(dir_buf[..dir_len])
+    host.write_error("\n")
+    return 1
+  }
+  io.write(console.stdout(), "Installed DNA schemas to ") catch {}
+  io.write(console.stdout(), dir_buf[..dir_len]) catch {}
+  io.write(console.stdout(), " (registered $dna prefix for dcf)\n") catch {}
+  return 0
 }
 
 // At startup with a DCF config, install the schemas when missing and replace

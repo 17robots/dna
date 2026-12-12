@@ -1,0 +1,379 @@
+use su_bytes "core/bytes"
+use su_b2b "core/crypto/blake2b"
+use su_ed "core/crypto/ed25519"
+use "core/io"
+use su_array "heap/container/array"
+use su_b64 "heap/encoding/base64"
+use "heap/mem"
+use su_str "heap/strings"
+use "std/console"
+use "std/fs"
+use su_proc "std/process"
+use "std/time"
+
+// Self-update for DNA, aligned with 17robots/kit (`deps/kit/self_update.dyn`
+// and `deps/kit/release_signature.dyn`) while preserving DNA's multi-file
+// relocatable bundle (`dna`, `bin/`, `lib/`, `share/`).
+
+const DnaRepo: []const u8 = "17robots/dna"
+const DnaReleaseKeyB64: []const u8 = "RWRKdZ5kBBYIE4uzvPmLWJJbB97SPP7NxGiTYpUy3BJaouSl7H5vx/ix"
+const DnaSkipSigEnv: []const u8 = "ROBOTS17_INSECURE_SKIP_SIGNATURE"
+
+fn su_trim(s: []const u8) []const u8 {
+  a: usize = 0
+  b := s.len
+  for a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r') {
+    a += 1
+  }
+  for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r') {
+    b -= 1
+  }
+  return s[a..b]
+}
+
+fn su_strip_v(s: []const u8) []const u8 {
+  t := su_trim(s)
+  if t.len > 1 && t[0] == 'v' { return t[1..] }
+  return t
+}
+
+fn su_dir(path: []const u8) []const u8 {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+fn su_env(arena: *mem.Arena) [][]const u8 {
+  list := su_array.make_in<[]const u8>(arena)
+  keys: [11][]const u8 = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+  ]
+  for k in keys {
+    val := su_proc.environment(arena, k) catch { continue }
+    su_array.push(&list, su_str.format(arena, "{}={}", k, val))
+  }
+  return su_array.slice(&list)
+}
+
+fn su_sh(arena: *mem.Arena, script: []const u8, timeout_secs: i64) su_proc.Captured!io.IoErr {
+  argv: [3][]const u8 = ["/bin/sh", "-c", script]
+  return try su_proc.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    su_proc.Options{ environment: su_env(arena), group: true },
+    su_proc.CaptureOptions{ timeout: timeout_secs * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+  )
+}
+
+fn su_fetch(arena: *mem.Arena, url: []const u8) []u8 {
+  empty: []u8
+  argv: [5][]const u8 = [
+    "/bin/sh",
+    "-c",
+    "command -v curl >/dev/null 2>&1 || exit 127; exec curl -fsSL --max-time 60 \"$1\"",
+    "dna-self-update-fetch",
+    url,
+  ]
+  cap := su_proc.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    su_proc.Options{ environment: su_env(arena), group: true },
+    su_proc.CaptureOptions{ timeout: 90 * time.Second, output_limit: 256 * 1024, error_limit: 16 * 1024 },
+  ) catch { return empty }
+  if !cap.exit.finished || cap.exit.code != 0 || cap.timed_out || cap.limit_reached { return empty }
+  return cap.output
+}
+
+// Discover newest DNA release (including prereleases via GitHub API, falling
+// back to /releases/latest redirect).
+fn su_latest_version(arena: *mem.Arena) []const u8 {
+  script := "command -v curl >/dev/null 2>&1 || exit 1; tag=$(curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/17robots/dna/releases?per_page=1' 2>/dev/null | sed -n 's/.*\"tag_name\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -n 1); if [ -z \"$tag\" ]; then tag=$(curl -fsSI --max-time 10 'https://github.com/17robots/dna/releases/latest' | tr -d '\\r' | sed -n 's#^[Ll]ocation: .*/releases/tag/\\([^/[:space:]]*\\).*#\\1#p' | head -n 1); fi; printf '%s' \"$tag\""
+  cap := su_sh(arena, script, 25) catch { return "" }
+  if !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return su_strip_v(cap.output)
+}
+
+fn su_platform_asset(arena: *mem.Arena) []const u8 {
+  cap := su_sh(arena, "printf '%s-%s' \"$(uname -s)\" \"$(uname -m)\"", 5) catch { return "" }
+  s := su_trim(cap.output)
+  if su_bytes.equal(s, "Linux-x86_64") || su_bytes.equal(s, "Linux-amd64") { return "dna-preview-linux-x86_64.tar.gz" }
+  if su_bytes.equal(s, "Darwin-arm64") || su_bytes.equal(s, "Darwin-aarch64") { return "dna-preview-macos-aarch64.tar.gz" }
+  return ""
+}
+
+fn su_self_exe(arena: *mem.Arena) []const u8 {
+  p := fs.read_link(arena, "/proc/self/exe") catch {
+    args := su_proc.arguments(arena) catch { return "" }
+    a0: []const u8 = "dna"
+    if args.len > 0 && args[0].len > 0 { a0 = args[0] }
+    if a0[0] == '/' { return su_resolve(arena, a0) }
+    if su_bytes.contains(a0, "/") {
+      empty: []u8
+      cwd := su_proc.current_directory(arena) catch empty
+      if cwd.len == 0 { return "" }
+      return su_resolve(arena, su_str.format(arena, "{}/{}", cwd, a0))
+    }
+    empty2: []u8
+    found := su_proc.find_executable(arena, a0) catch empty2
+    return su_resolve(arena, found)
+  }
+  if su_bytes.ends_with(p, " (deleted)") { p = p[..p.len - 10] }
+  return su_resolve(arena, p)
+}
+
+fn su_resolve(arena: *mem.Arena, start: []const u8) []const u8 {
+  if start.len == 0 { return "" }
+  p := start
+  for _ in 0..32 {
+    target := fs.read_link(arena, p) catch { break }
+    if target.len == 0 { break }
+    if target[0] == '/' {
+      p = target
+    } else {
+      p = su_str.format(arena, "{}/{}", su_dir(p), target)
+    }
+  }
+  return p
+}
+
+fn su_manager(path: []const u8) []const u8 {
+  if su_bytes.contains(path, "/mise/installs/") { return "mise" }
+  if su_bytes.contains(path, "/nix/store/") { return "nix" }
+  if su_bytes.contains(path, "/Cellar/") || su_bytes.contains(path, "/homebrew/") || su_bytes.contains(path, "/linuxbrew/") { return "homebrew" }
+  if su_bytes.contains(path, "/.asdf/installs/") || su_bytes.contains(path, "/asdf/installs/") { return "asdf" }
+  return ""
+}
+
+fn su_lookup_sha256(sums: []const u8, asset: []const u8) []const u8 {
+  at: usize = 0
+  for at < sums.len {
+    end := at
+    for end < sums.len && sums[end] != 10 {
+      end += 1
+    }
+    line := su_trim(sums[at..end])
+    at = end + 1
+    if line.len < 66 { continue }
+    digest := line[..64]
+    rest := su_trim(line[64..])
+    if rest.len > 0 && rest[0] == '*' {
+      rest = rest[1..]
+    }
+    if su_bytes.equal(rest, asset) { return digest }
+  }
+  return ""
+}
+
+// Verify kit-compatible prehashed Ed25519 minisign signature ("ED").
+fn su_verify_minisig(arena: *mem.Arena, sums: []const u8, sig_text: []const u8, version: []const u8) bool {
+  key_raw := su_b64.decode(arena, DnaReleaseKeyB64) catch { return false }
+  if key_raw.len != 42 || key_raw[0] != 'E' || key_raw[1] != 'd' { return false }
+  key_id := key_raw[2..10]
+  pub_key := key_raw[10..42]
+  if !su_ed.valid_public_key(pub_key) { return false }
+
+  lines: [4][]const u8
+  count: usize = 0
+  at: usize = 0
+  for at < sig_text.len && count < 4 {
+    end := at
+    for end < sig_text.len && sig_text[end] != 10 {
+      end += 1
+    }
+    line := su_trim(sig_text[at..end])
+    at = end + 1
+    if line.len > 0 {
+      lines[count] = line
+      count += 1
+    }
+  }
+  if count < 4 { return false }
+  sig_bin := su_b64.decode(arena, lines[1]) catch { return false }
+  if sig_bin.len != 74 || sig_bin[0] != 'E' || sig_bin[1] != 'D' { return false }
+  if !su_bytes.equal(sig_bin[2..10], key_id) { return false }
+  sig := sig_bin[10..74]
+
+  hash: [64]u8
+  if su_b2b.sum(hash[..], sums).len != 64 { return false }
+  if !su_ed.verify(pub_key, hash[..], sig) { return false }
+
+  prefix := "trusted comment: "
+  if !su_bytes.starts_with(lines[2], prefix) { return false }
+  comment := lines[2][prefix.len..]
+  expected_release := su_str.format(arena, "release:{}@v{}", DnaRepo, version)
+  if !su_bytes.contains(comment, expected_release) { return false }
+
+  global_sig := su_b64.decode(arena, lines[3]) catch { return false }
+  if global_sig.len != 64 { return false }
+  global_msg := mem.push_array<u8>(arena, 64 + comment.len)
+  for i in 0..64 {
+    global_msg[i] = sig[i]
+  }
+  for i in 0..comment.len {
+    global_msg[64 + i] = comment[i]
+  }
+  return su_ed.verify(pub_key, global_msg, global_sig)
+}
+
+fn cli_self_update(args: [][]const u8) i32 {
+  want: []const u8 = ""
+  check_only := false
+  force := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if buffer.equal(a, "-h") || buffer.equal(a, "--help") {
+      io.write(console.stdout(), "Usage: dna self-update [VERSION | --version VERSION] [--check] [--force]\n\nReplace this DNA installation with the latest GitHub release (or VERSION),\nverified against SHA256SUMS.txt (and SHA256SUMS.txt.minisig when published).\n\nOptions:\n  --version VERSION  Install a specific release version\n  --check            Only report whether a newer release is available\n  --force            Reinstall the same version or overwrite a managed install\n") catch {}
+      return 0
+    } else if buffer.equal(a, "--check") {
+      check_only = true
+    } else if buffer.equal(a, "--force") {
+      force = true
+    } else if buffer.equal(a, "--version") && i + 1 < args.len {
+      i += 1
+      want = args[i]
+    } else if a.len > 0 && a[0] != '-' && want.len == 0 {
+      want = a
+    } else {
+      host.write_error("dna self-update: unknown argument '")
+      host.write_error(a)
+      host.write_error("'\nTry 'dna self-update --help'.\n")
+      return 2
+    }
+    i += 1
+  }
+
+  arena := mem.arena_alloc(2 * mem.MiB)
+  defer mem.arena_release(arena)
+
+  empty_env: []u8
+  os_env := su_proc.environment(arena, "OS") catch empty_env
+  if su_bytes.equal(os_env, "Windows_NT") {
+    host.write_error("dna self-update: automated in-place updates are Linux/macOS only; download the Windows release zip from https://github.com/17robots/dna/releases or run `mise upgrade github:17robots/dna`\n")
+    return 1
+  }
+
+  target := su_strip_v(want)
+  if target.len == 0 || su_bytes.equal(target, "latest") {
+    target = su_latest_version(arena)
+    if target.len == 0 {
+      host.write_error("dna self-update: could not look up the latest DNA release (offline or curl missing?)\n")
+      return 1
+    }
+  }
+
+  if !force && su_bytes.equal(target, DnaVersion) {
+    console.println("dna {} is up to date", DnaVersion)
+    return 0
+  }
+  if check_only {
+    console.println("dna {} is available (running {}); run `dna self-update`", target, DnaVersion)
+    return 0
+  }
+
+  exe := su_self_exe(arena)
+  if exe.len == 0 || exe[0] != '/' {
+    host.write_error("dna self-update: could not locate the running dna binary\n")
+    return 1
+  }
+  manager := su_manager(exe)
+  if manager.len > 0 && !force {
+    if su_bytes.equal(manager, "mise") {
+      console.eprintln("dna self-update: {} is managed by mise; run `mise upgrade github:17robots/dna`, or pass --force", exe)
+    } else if su_bytes.equal(manager, "homebrew") {
+      console.eprintln("dna self-update: {} is managed by homebrew; run `brew upgrade dna`, or pass --force", exe)
+    } else {
+      console.eprintln("dna self-update: {} is managed by {}; update through {} or pass --force", exe, manager, manager)
+    }
+    return 1
+  }
+
+  asset := su_platform_asset(arena)
+  if asset.len == 0 {
+    host.write_error("dna self-update: no release archive for this OS/CPU\n")
+    return 1
+  }
+
+  base := su_str.format(arena, "https://github.com/{}/releases/download/v{}", DnaRepo, target)
+  sums := su_fetch(arena, su_str.format(arena, "{}/SHA256SUMS.txt", base))
+  if sums.len == 0 {
+    sums = su_fetch(arena, su_str.format(arena, "{}/{}.sha256", base, asset))
+  }
+  if sums.len == 0 {
+    console.eprintln("dna self-update: could not download checksums for v{}", target)
+    return 1
+  }
+
+  sig := su_fetch(arena, su_str.format(arena, "{}/SHA256SUMS.txt.minisig", base))
+  skip_sig := su_bytes.equal(su_proc.environment(arena, DnaSkipSigEnv) catch empty_env, "1")
+  signed := false
+  if sig.len > 0 && !skip_sig {
+    if !su_verify_minisig(arena, sums, sig, target) {
+      host.write_error("dna self-update: SHA256SUMS.txt.minisig failed Ed25519 signature verification\n")
+      return 1
+    }
+    signed = true
+  } else if sig.len == 0 && !skip_sig {
+    console.eprintln("dna self-update: warning: v{} has no SHA256SUMS.txt.minisig; verifying SHA-256 only", target)
+  }
+
+  digest := su_lookup_sha256(sums, asset)
+  if digest.len == 0 {
+    console.eprintln("dna self-update: {} is missing from checksums for v{}", asset, target)
+    return 1
+  }
+
+  // Determine bundle root: if running <root>/bin/dna-wayland or <root>/bin/dna-x11,
+  // the relocatable bundle root is <root>.
+  install_root := su_dir(exe)
+  if su_bytes.ends_with(install_root, "/bin") {
+    parent := su_dir(install_root)
+    if fs.exists(su_str.format(arena, "{}/dna", parent)) {
+      install_root = parent
+    }
+  }
+
+  install_script := "set -eu\nroot=\"$1\"; ver=\"$2\"; asset=\"$3\"; base=\"$4\"; digest=\"$5\"\ntmp=$(mktemp -d \"${TMPDIR:-/tmp}/dna-update.XXXXXX\")\ntrap 'rm -rf \"$tmp\"' EXIT\ncurl -fsSL --max-time 300 \"$base/$asset\" -o \"$tmp/$asset\"\nif command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$tmp/$asset\" | awk '{print $1}'); else got=$(shasum -a 256 \"$tmp/$asset\" | awk '{print $1}'); fi\n[ \"$got\" = \"$digest\" ] || { echo 'SHA-256 mismatch' >&2; exit 1; }\nmkdir -p \"$tmp/unpack\"\ntar -xzf \"$tmp/$asset\" -C \"$tmp/unpack\"\nsrc=$(find \"$tmp/unpack\" -mindepth 1 -maxdepth 1 -type d | head -n 1)\n[ -n \"$src\" ] && [ -x \"$src/dna\" ] || { echo 'archive missing dna launcher' >&2; exit 1; }\n\"$src/dna\" --version | grep -Fq \"$ver\" || { echo 'downloaded binary version mismatch' >&2; exit 1; }\nfor item in bin lib share; do\n  if [ -d \"$src/$item\" ]; then\n    rm -rf \"$root/.${item}.new\" \"$root/.${item}.old\"\n    cp -R \"$src/$item\" \"$root/.${item}.new\"\n    if [ -d \"$root/$item\" ]; then mv \"$root/$item\" \"$root/.${item}.old\"; fi\n    mv \"$root/.${item}.new\" \"$root/$item\"\n    rm -rf \"$root/.${item}.old\"\n  fi\ndone\ncp \"$src/dna\" \"$root/.dna.new\" && chmod 0755 \"$root/.dna.new\" && mv \"$root/.dna.new\" \"$root/dna\"\n"
+
+  argv: [9][]const u8 = ["/bin/sh", "-c", install_script, "dna-self-update", install_root, target, asset, base, digest]
+  cap := su_proc.capture(
+    arena,
+    "/bin/sh",
+    argv[..],
+    su_proc.Options{ environment: su_env(arena), group: true },
+    su_proc.CaptureOptions{ timeout: 600 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    host.write_error("dna self-update: failed to run installer\n")
+    return 1
+  }
+  if !cap.exit.finished || cap.exit.code != 0 {
+    msg := su_trim(cap.errors)
+    if msg.len == 0 { msg = "update failed" }
+    console.eprintln("dna self-update: {}", msg)
+    return 1
+  }
+
+  console.println("updated dna {} -> {} ({})", DnaVersion, target, install_root)
+  if signed {
+    console.println("  SHA256SUMS.txt verified with 17robots Ed25519 release key")
+  }
+  return 0
+}

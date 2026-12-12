@@ -49,4 +49,32 @@ with tempfile.TemporaryDirectory(prefix='dna-version-') as directory:
     assert (schema_dir / 'theme.schema.dcf').read_text() == (ROOT / 'theme.schema.dcf').read_text(), 'theme.schema.dcf mismatch'
     assert (schema_dir / 'languages.schema.dcf').read_text() == (ROOT / 'languages.schema.dcf').read_text(), 'languages.schema.dcf mismatch'
     assert (schema_dir / '.version').read_text() == version, '.version stamp mismatch'
+    prefixes_file = work / 'init-config' / 'dcf' / 'prefixes.dcf'
+    assert prefixes_file.is_file() and 'dna = ' in prefixes_file.read_text(), 'prefixes.dcf missing dna entry'
     print('PASS --init-config creates config.dcf and installs $dna schemas')
+
+    # `dna schemas` subcommand: --help, unknown flag rejection, and custom dir + prefix registration.
+    help_res = subprocess.run([str(init_bin), 'schemas', '--help'], cwd=work, env=init_env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    assert help_res.returncode == 0 and 'dna schemas' in help_res.stdout, (help_res.returncode, help_res.stdout, help_res.stderr)
+    bad_res = subprocess.run([str(init_bin), 'schemas', '--bogus'], cwd=work, env=init_env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    assert bad_res.returncode == 2, (bad_res.returncode, bad_res.stderr)
+    custom_dir = work / 'custom-schemas'
+    s_env = dict(init_env, XDG_CONFIG_HOME=str(work / 'schemas-xdg'))
+    (work / 'schemas-xdg' / 'dcf').mkdir(parents=True)
+    (work / 'schemas-xdg' / 'dcf' / 'prefixes.dcf').write_text('other = "/tmp/other"\n')
+    s_res = subprocess.run([str(init_bin), 'schemas', str(custom_dir)], cwd=work, env=s_env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    assert s_res.returncode == 0, (s_res.returncode, s_res.stderr)
+    assert (custom_dir / 'config.schema.dcf').read_text() == (ROOT / 'config.schema.dcf').read_text()
+    pfx_text = (work / 'schemas-xdg' / 'dcf' / 'prefixes.dcf').read_text()
+    assert 'other = "/tmp/other"' in pfx_text and f'dna = "{custom_dir}"' in pfx_text, pfx_text
+    print('PASS dna schemas installs schemas and preserves other dcf prefixes')
+
+    # `dna self-update --help` and `dna update --help` work offline with exit 0.
+    for sub in ('self-update', 'update'):
+        u_res = subprocess.run([str(init_bin), sub, '--help'], cwd=work, env=init_env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        assert u_res.returncode == 0 and 'self-update' in u_res.stdout, (sub, u_res.returncode, u_res.stdout, u_res.stderr)
+    print('PASS dna self-update / update --help')
