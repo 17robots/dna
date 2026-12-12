@@ -1,3 +1,46 @@
+# DNA 0.1.0-preview.37
+
+Experimental preview built with the published Dyn **0.1.0-preview.73** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.37`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch), and
+automated release packaging now also builds macOS ARM64 and Windows x64 bundles.
+
+## Since preview 36
+
+- **DCF-first configuration & `:config` targets:** Migrated `profiles/*.dcf`,
+  `lsp.example.dcf`, and `plugin-catalog.dcf` / `plugin-catalog.example.dcf` to
+  DCF (keeping legacy `.toml` fallbacks), removed redundant TOML example files,
+  and added `:config <target>` (`global`, `project`, `languages`, `lsp`,
+  `plugins`, `theme`, `dir`) with command-palette completion.
+- **Window, tree explorer & picker UX:** Fixed `Ctrl-w w` / `Ctrl-w h/l/j/k`
+  multi-pane hopping into and out of the docked tree explorer, added `Space c`
+  to close a focused tree and `v`/`s` to split-open files from the tree, marked
+  the active buffer with `• ` in the tree, added `Alt-v` / `Alt-s` (`Ctrl-s`)
+  split-open across file/buffer/project-search/LSP pickers, added interactive
+  split resizing (`Ctrl-w > < + -`) and pane swapping (`Ctrl-w x`), and added an
+  optional slim clickable buffer bar (`editor.buffer_bar` / `:buffer-bar`).
+- **Usability fixes:** Guarded `jump_back` when the jump list is empty, wired
+  `Ctrl-n/p/j/k` and `j/k` navigation across LSP/diagnostics/replace-preview/
+  explorer-apply lists, stripped CR/LF when pasting into single-line prompts,
+  and added PageUp/PageDown fallback scrolling in project search.
+- **LSP semantic tokens & Tree-sitter language injections:** Added lazily
+  allocated `textDocument/semanticTokens/full` highlighting (`lsp.semantic_tokens`
+  / `:semantic-tokens`) and bounded Tree-sitter language injections for Markdown
+  fenced code blocks and HTML/Vue/Svelte `<script>`/`<style>` regions.
+- **CLI & release automation (`17robots/kit`):** Added `dna schemas` (with
+  `$dna` prefix registration in `dcf/prefixes.dcf`) and `dna self-update` /
+  `dna update` (with Ed25519 minisign verification and bundle-safe updates),
+  added `scripts/package_macos.py`, `scripts/package_windows.py`, and
+  `.github/workflows/release.yml`, and modularized `tui.dyn`, `git_gutter.dyn`,
+  `vim.dyn`, and `editing_input.dyn`.
+
+## Verification
+
+- `dyn vet src`, `just fmt-check`, `just check-targets` (all 12 targets),
+  `dcf check` on configs/themes/registry, `python3 tests/site.py`,
+  `minimal` & `terminal` profiles, and `just smoke`: pass with Dyn
+  `0.1.0-preview.73`.
+
 # DNA 0.1.0-preview.36
 
 Experimental Linux x86-64 preview built with the published Dyn
