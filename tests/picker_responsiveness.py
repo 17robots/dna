@@ -28,6 +28,7 @@ fn picker_native_open()rawptr{return #cast(rawptr,1)}
 fn picker_native_submit(worker:rawptr,root:*const u8)u64{submits+=1;return #cast(u64,submits)}
 fn picker_native_poll(worker:rawptr,generation:u64,count:*usize,visited:*usize,flags:*u32)i32{count.*=probe_count;visited.*=probe_count;flags.*=probe_flags;return probe_status}
 fn picker_native_row(worker:rawptr,generation:u64,index:usize,output:*u8,capacity:usize)usize{output.*='a'+#cast(u8,index);return 1}
+fn picker_native_rows(worker:rawptr,generation:u64,start_index:usize,max_count:usize,names_out:*u8,names_capacity:usize,names_used_out:*usize,offsets_out:*usize,dest_base:usize)usize{used:usize=0;taken:usize=0;out_b:=#slice(names_out,names_capacity);out_o:=#slice(offsets_out,max_count);for i in 0..max_count{if used+2>names_capacity{break};out_o[i]=dest_base+used;out_b[used]='a'+#cast(u8,start_index+i);out_b[used+1]=0;used+=2;taken+=1};names_used_out.*=used;return taken}
 fn picker_native_changed(worker:rawptr)i32{return 0}
 fn picker_native_close(worker:rawptr){}
 fn language_manager_refresh(app:*App){}

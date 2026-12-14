@@ -38,6 +38,7 @@ pub struct Pattern {
   literal_len: usize,
   match_start, match_end: usize,
   matched: bool,
+  checked_ptr, checked_len: usize,
 }
 pub struct Match { found, error: bool, start, end: usize }
 // partial: a match may start at or after offset but needs text past the end.
@@ -149,9 +150,24 @@ pub fn close(pattern: *Pattern) {
   pattern.literal_len = 0
   pattern.matched = false
   pattern.valid = false
+  pattern.checked_ptr = 0
+  pattern.checked_len = 0
 }
 pub fn find(pattern: *Pattern, text: []const u8, offset: usize) Match {
-  return find_options(pattern, text, offset, 0)
+  opts: u32 = 0
+  if text.len > 0 && pattern.checked_len == text.len && pattern.checked_ptr == #cast(usize, &text[0]) {
+    opts = Checked
+  }
+  res := find_options(pattern, text, offset, opts)
+  if !res.error && text.len > 0 {
+    pattern.checked_ptr = #cast(usize, &text[0])
+    pattern.checked_len = text.len
+  }
+  return res
+}
+// Match against text already known to be valid UTF-8 with whole characters at both ends.
+pub fn find_checked(pattern: *Pattern, text: []const u8, offset: usize) Match {
+  return find_options(pattern, text, offset, Checked)
 }
 // PCRE2_NO_UTF_CHECK: text is known valid UTF-8 with whole characters at both
 // ends, so PCRE2 need not validate it again on every call.
@@ -269,7 +285,7 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
     compiled.match_end = found.end
     return found
   }
-  if doc.length <= SearchWindow { return find(compiled, buffer.all(doc), offset) }
+  if doc.length <= SearchWindow { return find_options(compiled, buffer.all(doc), offset, Checked) }
   if search_window_arena == nil {
     search_window_arena = arena_owner.create(SearchWindowLimit)
     search_window_bytes = mem.push_bytes(search_window_arena, SearchWindowLimit)
@@ -281,10 +297,13 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
     if lookback > SearchLookback {
       lookback = SearchLookback
     }
-    low := at - lookback
+    low := buffer.boundary(doc, at - lookback)
     high := doc.length
     if at + size < high {
-      high = at + size
+      high = buffer.boundary(doc, at + size)
+      if high <= at {
+        high = doc.length
+      }
     }
     // Repeated searches (backward search walks every match) reuse the copy.
     cached := search_window_document == doc && search_window_revision == doc.revision && search_window_low <= low && at < search_window_high && search_window_high - search_window_low >= size
@@ -302,14 +321,14 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
     compiled.base = low
     if high == doc.length {
       // The window reaches the real end: anchors there are genuine.
-      found := find(compiled, text, at - low)
+      found := find_options(compiled, text, at - low, Checked)
       if found.found {
         found.start += low
         found.end += low
       }
       return found
     }
-    window := find_window(compiled, text, at - low)
+    window := find_window_options(compiled, text, at - low, Checked)
     if window.error { return Match{ error: true } }
     if window.found { return Match{ found: true, start: low + window.start, end: low + window.end } }
     if window.partial {
@@ -317,7 +336,7 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
       if size * 2 + SearchLookback > SearchWindowLimit {
         // A single match longer than the window limit: search the whole text.
         compiled.base = 0
-        return find(compiled, buffer.all(doc), offset)
+        return find_options(compiled, buffer.all(doc), offset, Checked)
       }
       size *= 2
       continue

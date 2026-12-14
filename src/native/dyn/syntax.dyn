@@ -17,13 +17,19 @@ struct SyntaxWorker {
   name: [65]u8, library, parser, query, published, objects: rawptr,
   root: []u8, root_len: usize,
   query_predicates, object_predicates: *Predicates,
+  // Precomputed capture_id -> highlight style (0..6) and text-object kind (0..7, 255=none).
+  query_styles: []u8,
+  object_kinds: []u8,
   // Text-object ranges of the published tree: object_count SyntaxRange
-  // entries in byte storage, swapped in whole like colors.
+  // entries in byte storage, computed on demand on the contiguous path.
   ranges: []u8, object_count: u32,
+  objects_revision: u64,
   thread, mutex, wake: rawptr, stopping, pending, ready, retry: bool, indent: u32,
   text: []u8, length: u32, revision, finished: u64,
   change: SyntaxChange, has_change: bool,
   stream: SyntaxStream, stream_pending: bool,
+  stream_edit: SyntaxEdit, stream_has_edit: bool,
+  stream_edit_revision: u64, stream_edit_old_length: u32,
   // Bytes the published tree covers: the whole document, also for streamed
   // windows whose colors cover less.
   tree_length: u32,
@@ -60,6 +66,7 @@ extern fn syntax_cursor_limit "ts_query_cursor_set_match_limit"(cursor: rawptr, 
 extern fn syntax_cursor_exceeded "ts_query_cursor_did_exceed_match_limit"(cursor: rawptr) bool
 extern fn syntax_cursor_exec "ts_query_cursor_exec_with_options"(cursor: rawptr, query: rawptr, node: TsNode, options: *const SyntaxQueryOptions)
 extern fn syntax_cursor_next "ts_query_cursor_next_capture"(cursor: rawptr, match: *TsMatch, capture: *u32) bool
+extern fn syntax_capture_count "ts_query_capture_count"(query: rawptr) u32
 extern fn syntax_capture_name "ts_query_capture_name_for_id"(query: rawptr, capture: u32, length: *u32) *const u8
 extern fn syntax_descendant "ts_node_named_descendant_for_byte_range"(node: TsNode, low: u32, high: u32) TsNode
 extern fn syntax_null "ts_node_is_null"(node: TsNode) bool
@@ -167,6 +174,40 @@ fn syntax_query_start(query: rawptr, tree: rawptr, options: *SyntaxQueryOptions,
   syntax_cursor_exec(cursor, query, syntax_root(tree), options)
   return cursor
 }
+fn syntax_build_style_table(query: rawptr, out: *[]u8) bool {
+  count := syntax_capture_count(query)
+  if count == 0 { return true }
+  ptr := #cast(*u8, dna_memory_alloc(count, 0))
+  if ptr == nil { return false }
+  table := #slice(ptr, count)
+  for id in 0..#cast(usize, count) {
+    size: u32 = 0
+    name := syntax_capture_name(query, #cast(u32, id), &size)
+    table[id] = #cast(u8, syntax_style(#slice(name, size)))
+  }
+  out.* = table
+  return true
+}
+fn syntax_build_object_table(query: rawptr, out: *[]u8) bool {
+  count := syntax_capture_count(query)
+  if count == 0 { return true }
+  ptr := #cast(*u8, dna_memory_alloc(count, 0))
+  if ptr == nil { return false }
+  table := #slice(ptr, count)
+  for id in 0..#cast(usize, count) {
+    size: u32 = 0
+    name := syntax_capture_name(query, #cast(u32, id), &size)
+    table[id] = 255
+    for kind in 0..8 {
+      if pred_equal(SyntaxObjectNames[kind], #slice(name, size)) {
+        table[id] = #cast(u8, kind)
+        break
+      }
+    }
+  }
+  out.* = table
+  return true
+}
 // Fills colors (indexed from low) with highlight styles clamped to
 // [low, high). False when the query could not finish.
 fn syntax_query_colors(worker: *SyntaxWorker, tree: rawptr, deadline: *SyntaxDeadline, source: *const PredicateSource, low: u32, high: u32, windowed: bool, output: *u8) bool {
@@ -180,9 +221,11 @@ fn syntax_query_colors(worker: *SyntaxWorker, tree: rawptr, deadline: *SyntaxDea
   for !syntax_cooperate(deadline) && syntax_cursor_next(cursor, &match, &capture) {
     if !predicates_pass_source(worker.query_predicates, &match, source) { continue }
     entry := #slice(match.captures, match.capture_count)[capture]
-    size: u32 = 0
-    name := syntax_capture_name(worker.query, entry.index, &size)
-    color := syntax_style(#slice(name, size))
+    color: i32 = 0
+    if #cast(usize, entry.index) < worker.query_styles.len {
+      color = #cast(i32, worker.query_styles[entry.index])
+    }
+    if color == 0 { continue }
     start := pred_start(entry.node)
     end := pred_end(entry.node)
     if start < low {
@@ -191,7 +234,7 @@ fn syntax_query_colors(worker: *SyntaxWorker, tree: rawptr, deadline: *SyntaxDea
     if end > high {
       end = high
     }
-    if color != 0 && start < end {
+    if start < end {
       _ = syntax_fill(&painted[start - low], color, end - start)
     }
   }
@@ -210,19 +253,15 @@ fn syntax_query_objects(worker: *SyntaxWorker, tree: rawptr, deadline: *SyntaxDe
   for !syntax_cooperate(deadline) && syntax_cursor_next(cursor, &match, &capture) {
     if !predicates_pass_source(worker.object_predicates, &match, source) { continue }
     entry := #slice(match.captures, match.capture_count)[capture]
-    size: u32 = 0
-    name := syntax_capture_name(worker.objects, entry.index, &size)
-    for kind in 0..8 {
-      if pred_equal(SyntaxObjectNames[kind], #slice(name, size)) {
-        // Like any allocation failure: retry this revision later.
-        if !syntax_reserve(ranges, (#cast(usize, count.*) + 1) * #sizeof(SyntaxRange)) { return false }
-        #slice(#cast(*SyntaxRange, &ranges.*[0]), #cast(usize, count.*) + 1)[count.*] = SyntaxRange{ start: pred_start(entry.node), end: pred_end(entry.node), kind: #cast(u32, kind) }
-        count.* += 1
-        break
-      }
-    }
+    if #cast(usize, entry.index) >= worker.object_kinds.len { continue }
+    kind := worker.object_kinds[entry.index]
+    if kind >= 8 { continue }
+    // Like any allocation failure: retry this revision later.
+    if !syntax_reserve(ranges, (#cast(usize, count.*) + 1) * #sizeof(SyntaxRange)) { return false }
+    #slice(#cast(*SyntaxRange, &ranges.*[0]), #cast(usize, count.*) + 1)[count.*] = SyntaxRange{ start: pred_start(entry.node), end: pred_end(entry.node), kind: #cast(u32, kind) }
+    count.* += 1
   }
-  return true
+  return atomic.load_u32(&worker.cancel, atomic.SeqCst) == 0
 }
 fn syntax_cooperate(deadline: *SyntaxDeadline) bool {
   if atomic.load_u32(&deadline.worker.cancel, atomic.SeqCst) != 0 { return true }
@@ -301,14 +340,18 @@ fn syntax_worker(context: rawptr) i32 {
     }
     if worker.stream_pending {
       request := worker.stream
+      stream_edit := worker.stream_edit
+      stream_has_edit := worker.stream_has_edit
+      stream_edit_revision := worker.stream_edit_revision
+      stream_edit_old_length := worker.stream_edit_old_length
       worker.stream_pending = false
+      worker.stream_has_edit = false
       worker.pending = false
       atomic.store_u32(&worker.cancel, 0, atomic.SeqCst)
       dna_mutex_unlock(worker.mutex)
-      inject_cache_release(&inject_cache)
       syntax_tree_delete(retained)
       retained = nil
-      syntax_stream_run(worker, &request, &stream_cache)
+      syntax_stream_run(worker, &request, &stream_cache, &stream_edit, stream_has_edit, stream_edit_revision, stream_edit_old_length, &scratch_colors, &scratch_ranges)
       request.done(request.context)
       dna_notify()
       continue
@@ -380,7 +423,8 @@ fn syntax_worker(context: rawptr) i32 {
     source := SyntaxSource{ payload: #cast(rawptr, input), read: syntax_read }
     options := SyntaxParseOptions{ payload: #cast(rawptr, &deadline), progress: syntax_progress }
     tree := syntax_parse(worker.parser, retained, source, options)
-    inject_cache_release(&inject_cache)
+    // Keep inject_cache warm across parses; releasing it here used to dlclose/dlopen
+    // and recompile every injected grammar on every keystroke.
     syntax_tree_delete(retained)
     retained = tree
     complete := tree != nil
@@ -393,11 +437,7 @@ fn syntax_worker(context: rawptr) i32 {
     } else {
       syntax_parser_reset(worker.parser)
     }
-    object_count: u32 = 0
-    if complete && tree != nil {
-      text := PredicateSource{ context: #cast(rawptr, &input.text[0]), length: input.length, range: pred_contiguous }
-      complete = syntax_query_objects(worker, tree, &deadline, &text, 0, input.length, false, &scratch_ranges, &object_count)
-    }
+    // Text objects are queried on demand in dna_syntax_object instead of on every keystroke.
     // Queries are finished. Retain this snapshot for the next incremental edit.
     if tree != nil {
       spare_previous := previous.text
@@ -408,10 +448,8 @@ fn syntax_worker(context: rawptr) i32 {
     }
     dna_mutex_lock(worker.mutex)
     if worker.revision == input.revision && complete && atomic.load_u32(&worker.cancel, atomic.SeqCst) == 0 {
-      worker.object_count = object_count
-      spare_ranges := worker.ranges
-      worker.ranges = scratch_ranges
-      scratch_ranges = spare_ranges
+      worker.object_count = 0
+      worker.objects_revision = 0
       spare_colors := worker.colors
       worker.colors = scratch_colors
       scratch_colors = spare_colors
@@ -516,6 +554,8 @@ fn syntax_release(worker: *SyntaxWorker) {
   syntax_buffer_free(worker.text)
   syntax_buffer_free(worker.colors)
   syntax_buffer_free(worker.ranges)
+  syntax_buffer_free(worker.query_styles)
+  syntax_buffer_free(worker.object_kinds)
   syntax_buffer_free(worker.root)
   dna_memory_free(#cast(rawptr, worker))
 }
@@ -626,14 +666,22 @@ fn syntax_open(root: *const u8, filename: *const u8, selected: *const u8) *Synta
     dna_memory_free(#cast(rawptr, query))
     if worker.objects != nil {
       worker.object_predicates = predicates_compile(worker.objects)
-      if worker.object_predicates == nil {
+      if worker.object_predicates == nil || !syntax_build_object_table(worker.objects, &worker.object_kinds) {
+        predicates_free(worker.object_predicates)
+        worker.object_predicates = nil
+        syntax_buffer_free(worker.object_kinds)
+        worker.object_kinds = worker.object_kinds[..0]
         syntax_query_delete(worker.objects)
         worker.objects = nil
       }
     }
     if worker.query != nil {
       worker.query_predicates = predicates_compile(worker.query)
-      if worker.query_predicates == nil {
+      if worker.query_predicates == nil || !syntax_build_style_table(worker.query, &worker.query_styles) {
+        predicates_free(worker.query_predicates)
+        worker.query_predicates = nil
+        syntax_buffer_free(worker.query_styles)
+        worker.query_styles = worker.query_styles[..0]
         syntax_query_delete(worker.query)
         worker.query = nil
       }
@@ -930,6 +978,24 @@ pub fn dna_syntax_object(worker: *SyntaxWorker, revision: u64, low: u32, high: u
   }
   if !sync.try_lock(#cast(*NativeMutex, worker.mutex)) { return 0 }
   ok := worker.ready && worker.finished == revision && high <= worker.tree_length
+  // On the contiguous path, populate text objects lazily on the first query for
+  // this revision instead of scanning the whole file on every keystroke.
+  if ok && worker.objects != nil && worker.published != nil && worker.objects_revision != revision {
+    if worker.tree_length == 0 {
+      worker.object_count = 0
+      worker.objects_revision = revision
+    } else if worker.published_text.len == worker.tree_length {
+      text := PredicateSource{ context: #cast(rawptr, &worker.published_text[0]), length: worker.tree_length, range: pred_contiguous }
+      deadline := SyntaxDeadline{ worker: worker, end: syntax_millis() + 100 }
+      obj_count: u32 = 0
+      if syntax_query_objects(worker, worker.published, &deadline, &text, 0, worker.tree_length, false, &worker.ranges, &obj_count) {
+        worker.object_count = obj_count
+        worker.objects_revision = revision
+      } else {
+        ok = false
+      }
+    }
+  }
   previous_start: u32 = 0
   previous_end: u32 = 0
   current_low := low

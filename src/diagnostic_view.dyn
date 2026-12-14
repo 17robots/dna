@@ -16,37 +16,65 @@ fn diagnostic_offset(doc: *const buffer.Document, row: usize, column: usize) lsp
 const DiagnosticSettleMs: u64 = 500
 // Where a diagnostic shows in the current text, if it shows at all.
 struct DiagnosticRows { visible: bool, line, end_line: usize }
-fn diagnostic_rows(doc: *const buffer.Document, diagnostics: *const Diagnostics, item: *const Diagnostic, now: u64) DiagnosticRows {
+struct DiagnosticShift {
+  same_revision: bool,
+  settling: bool,
+  mapped: bool,
+  has_after: bool,
+  edit_row: usize,
+  old_end_row: usize,
+  doc_line_count: usize,
+  diag_line_count: usize,
+  edit_first_row: usize,
+  edit_last_row: usize,
+}
+fn diagnostic_shift_prepare(doc: *const buffer.Document, diagnostics: *const Diagnostics, now: u64) DiagnosticShift {
   if diagnostics.revision == doc.revision {
     settling := diagnostics.edit_revision == doc.revision && diagnostics.edit_at != 0 && now < diagnostics.edit_at + DiagnosticSettleMs
-    if settling && item.line <= diagnostics.edit_last_row && item.end_line >= diagnostics.edit_first_row {
+    return DiagnosticShift{ same_revision: true, settling: settling, edit_first_row: diagnostics.edit_first_row, edit_last_row: diagnostics.edit_last_row }
+  }
+  if diagnostics.revision == 0 { return DiagnosticShift{} }
+  change := buffer.changes_since(doc, diagnostics.revision)
+  if !change.found || change.low > doc.length || change.high > doc.length { return DiagnosticShift{} }
+  edit_row := buffer.row_at(doc, change.low)
+  has_after := false
+  old_end_row: usize = 0
+  if diagnostics.line_count > 0 {
+    after := doc.line_count - buffer.row_at(doc, change.high)
+    if after <= diagnostics.line_count {
+      has_after = true
+      old_end_row = diagnostics.line_count - after
+    }
+  }
+  return DiagnosticShift{ mapped: true, has_after: has_after, edit_row: edit_row, old_end_row: old_end_row, doc_line_count: doc.line_count, diag_line_count: diagnostics.line_count }
+}
+fn diagnostic_rows_shifted(shift: *const DiagnosticShift, item: *const Diagnostic) DiagnosticRows {
+  if shift.same_revision {
+    if shift.settling && item.line <= shift.edit_last_row && item.end_line >= shift.edit_first_row {
       return DiagnosticRows{}
     }
     return DiagnosticRows{ visible: true, line: item.line, end_line: item.end_line }
   }
-  if diagnostics.revision == 0 { return DiagnosticRows{} }
-  change := buffer.changes_since(doc, diagnostics.revision)
-  if !change.found || change.low > doc.length || change.high > doc.length { return DiagnosticRows{} }
-  // Text before the edit and after it is unchanged; only the rows after it
-  // move, by the number of lines the edit added or removed. A stale
-  // diagnostic touching the edited rows is hidden, never attached to
-  // different text.
-  edit_row := buffer.row_at(doc, change.low)
-  if item.end_line < edit_row {
+  if !shift.mapped { return DiagnosticRows{} }
+  if item.end_line < shift.edit_row {
     return DiagnosticRows{ visible: true, line: item.line, end_line: item.end_line }
   }
-  if diagnostics.line_count == 0 { return DiagnosticRows{} }
-  after := doc.line_count - buffer.row_at(doc, change.high)
-  if after > diagnostics.line_count { return DiagnosticRows{} }
-  old_end_row := diagnostics.line_count - after
-  if item.line <= old_end_row || item.end_line < item.line { return DiagnosticRows{} }
-  line := item.line + doc.line_count - diagnostics.line_count
+  if !shift.has_after || item.line <= shift.old_end_row || item.end_line < item.line {
+    return DiagnosticRows{}
+  }
+  line := item.line + shift.doc_line_count - shift.diag_line_count
   return DiagnosticRows{ visible: true, line: line, end_line: line + item.end_line - item.line }
 }
+fn diagnostic_rows(doc: *const buffer.Document, diagnostics: *const Diagnostics, item: *const Diagnostic, now: u64) DiagnosticRows {
+  shift := diagnostic_shift_prepare(doc, diagnostics, now)
+  return diagnostic_rows_shifted(&shift, item)
+}
 fn diagnostics_visible_count(doc: *const buffer.Document, diagnostics: *const Diagnostics, now: u64) usize {
+  if diagnostics.count == 0 { return 0 }
+  shift := diagnostic_shift_prepare(doc, diagnostics, now)
   visible: usize = 0
   for index in 0..diagnostics.count {
-    if diagnostic_rows(doc, diagnostics, &diagnostics.items[index], now).visible {
+    if diagnostic_rows_shifted(&shift, &diagnostics.items[index]).visible {
       visible += 1
     }
   }
@@ -107,10 +135,11 @@ fn draw_diagnostics(renderer: rawptr, app: *App, typography: *Typography, viewpo
   first_row := buffer.row_at(doc, viewport.start)
   last_row := buffer.row_at(doc, viewport.end)
   now := platform.ticks()
+  shift := diagnostic_shift_prepare(doc, diagnostics, now)
   for index < diagnostics.count {
     item := &diagnostics.items[index]
     index += 1
-    rows := diagnostic_rows(doc, diagnostics, item, now)
+    rows := diagnostic_rows_shifted(&shift, item)
     if !rows.visible { continue }
     if rows.end_line < rows.line || rows.end_line < first_row || rows.line > last_row { continue }
     row := rows.line
@@ -186,8 +215,10 @@ fn diagnostic_cursor_hover(app: *App) bool {
   if !app.view.insert {
     position = buffer.head(doc)
   }
+  cursor_row := buffer.row_at(doc, position)
   for index in 0..diagnostics.count {
     item := &diagnostics.items[index]
+    if cursor_row < item.line || cursor_row > item.end_line { continue }
     first := diagnostic_offset(doc, item.line, item.character)
     last := diagnostic_offset(doc, item.end_line, item.end_character)
     if first.valid && last.valid && position >= first.value && (position < last.value || (first.value == last.value && position == first.value)) {
@@ -209,7 +240,7 @@ fn draw_diagnostic_hover(renderer: rawptr, app: *App, typography: *Typography, w
     maximum = 480.0 * typography.scale
   }
   if maximum < typography.cell { return }
-  if !ttf.set(typography.chrome, &item.text[0], item.length) || !ttf.wrap(typography.chrome, #cast(i32, maximum)) {
+  if !ttf.wrap(typography.chrome, #cast(i32, maximum)) || !ttf.set(typography.chrome, &item.text[0], item.length) {
     #panic("diagnostic hover text")
   }
   defer _ = ttf.wrap(typography.chrome, 0)

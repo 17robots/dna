@@ -34,6 +34,9 @@ struct Animation {
   surface_geometry: [9]motion.Rectangle,
   surface_seen: [9]u64,
   explorer_closing: bool,
+  popup_using_texture: bool,
+  popup_opacity: f32,
+  popup_computed: bool,
 }
 
 // Motion time for a frame. Like Neovide, each animation frame shows one
@@ -412,27 +415,11 @@ fn measure_position(doc: *const buffer.Document, typography: *Typography, positi
   if position < beginning {
     position = beginning
   }
-  // Reuse an already-shaped visible layout line when it covers this exact
-  // revision and byte range, avoiding a redundant caret-line shaping pass.
   pane := current_pane_text(typography)
-  arranged := &pane.layout
-  if arranged.document == doc && arranged.revision == doc.revision && arranged.line == typography.line {
-    row := buffer.row_at(doc, position)
-    idx := layout_row_index(arranged, row)
-    if idx != LineSlots {
-      origin := arranged.origins[idx]
-      entry := &arranged.lines[arranged.rows[idx]]
-      if origin == beginning && entry.length == ending - beginning && position >= origin && position - origin <= entry.length {
-        caret := ttf.Substring{}
-        typography.caret_queries += 1
-        if ttf.substring(entry.text, #cast(i32, (position - origin)), &caret) { return caret }
-      }
-    }
-  }
-  // The caret object holds one shaped line; reuse it while that line is
-  // unchanged, including when edits only touched lines after it.
+  // The caret cache holds the last measured geometry; reuse it while that line
+  // and position are unchanged, including when edits only touched later lines.
   geometry := &pane.caret_geometry
-  same_line := geometry.ready && geometry.text == pane.caret && pane.caret_document == doc && pane.caret_start == beginning && pane.caret_end == ending
+  same_line := geometry.ready && pane.caret_document == doc && pane.caret_start == beginning && pane.caret_end == ending
   if same_line && pane.caret_revision != doc.revision {
     changed_line := buffer.changes_since(doc, pane.caret_revision)
     if changed_line.found && changed_line.low > ending {
@@ -441,7 +428,32 @@ fn measure_position(doc: *const buffer.Document, typography: *Typography, positi
   }
   changed := !same_line || pane.caret_revision != doc.revision
   if !changed && geometry.position == position { return geometry.value }
-  if changed {
+  // Reuse an already-shaped visible layout line when it covers this exact
+  // revision and byte range, avoiding a redundant caret-line shaping pass.
+  arranged := &pane.layout
+  if arranged.document == doc && arranged.revision == doc.revision && arranged.line == typography.line {
+    row := buffer.row_at(doc, position)
+    idx := layout_row_index(arranged, row)
+    if idx != LineSlots {
+      origin := arranged.origins[idx]
+      entry := &arranged.lines[arranged.rows[idx]]
+      // LineLayout stores lines with their trailing '\n'; accept exact or +1 '\n' match.
+      matches_len := entry.length == ending - beginning || (entry.length == ending - beginning + 1 && ending < doc.length && buffer.byte_at(doc, ending) == 10)
+      if origin == beginning && matches_len && position >= origin && position - origin <= ending - beginning {
+        caret := ttf.Substring{}
+        typography.caret_queries += 1
+        if ttf.substring(entry.text, #cast(i32, (position - origin)), &caret) {
+          pane.caret_document = doc
+          pane.caret_revision = doc.revision
+          pane.caret_start = beginning
+          pane.caret_end = ending
+          geometry.* = CaretGeometry{ value: caret, text: entry.text, position: position, ready: true }
+          return caret
+        }
+      }
+    }
+  }
+  if changed || geometry.text != pane.caret {
     // The native text backend reads length 0 as strlen; blank lines need a real empty string.
     empty: [1]u8 = [0]
     bytes := buffer.pointer(doc, beginning, ending)
@@ -464,8 +476,29 @@ fn measure_position(doc: *const buffer.Document, typography: *Typography, positi
   geometry.* = CaretGeometry{ value: caret, text: pane.caret, position: position, ready: true }
   return caret
 }
+fn popup_opacity_step(app: *App, showing: bool) f32 {
+  state := &app.view.animation
+  if !state.popup.ready {
+    motion.snap(&state.popup, 0.0)
+  }
+  if showing && state.panel == .None && state.popup.value == 0.0 {
+    motion.snap(&state.popup, 0.2)
+  }
+  target: f32 = 0.0
+  if showing {
+    target = 1.0
+  }
+  return animated_value(app, &state.popup, target, app.config.popup_animation_ms, app.view.reduced_motion || !app.config.popup_transitions || !showing)
+}
 fn popup_begin(renderer: rawptr, app: *App) {
   state := &app.view.animation
+  state.popup_opacity = popup_opacity_step(app, true)
+  state.popup_computed = true
+  // Only allocate/bind the full-window offscreen FBO when opacity is animating
+  // or when an animated explorer needs its last frame captured for exit.
+  needs_texture := !platform.tui_active() && (state.popup_opacity < 0.999 || (app.prompt_state.panel == .Directory && surface_motion_enabled(app)))
+  state.popup_using_texture = needs_texture
+  if !needs_texture { return }
   if state.texture == nil {
     state.texture = platform.create_texture(renderer, 0x16462004, 2, state.width, state.height)
     if state.texture == nil {
@@ -515,30 +548,30 @@ fn popup_present(renderer: rawptr, app: *App) {
   state := &app.view.animation
   showing := popup_shown(app)
   closing := explorer_exit(app, showing)
-  if !state.popup.ready {
-    motion.snap(&state.popup, 0.0)
+  opacity := state.popup_opacity
+  if !state.popup_computed {
+    opacity = popup_opacity_step(app, showing)
   }
-  if showing && state.panel == .None && state.popup.value == 0.0 {
-    motion.snap(&state.popup, 0.2)
-  }
-  target: f32 = 0.0
-  if showing {
-    target = 1.0
-  }
-  opacity := animated_value(app, &state.popup, target, app.config.popup_animation_ms, app.view.reduced_motion || !app.config.popup_transitions || !showing)
+  state.popup_computed = false
+  used_texture := state.popup_using_texture
+  state.popup_using_texture = false
   state.panel = app.prompt_state.panel
   if state.texture != nil {
-    if !platform.target(renderer, nil) {
+    if used_texture && !platform.target(renderer, nil) {
       #panic("popup target reset")
     }
     if closing.width > 0 && closing.height > 0 {
       if !platform.clip(renderer, &closing) || !platform.texture_alpha(state.texture, 255) || !platform.render_texture(renderer, state.texture, nil, nil) || !platform.clip(renderer, nil) {
         #panic("explorer exit composite")
       }
-    } else if opacity > 0.0 {
+    } else if used_texture && opacity > 0.0 {
       if !platform.texture_alpha(state.texture, #cast(u8, (opacity * 255.0))) || !platform.render_texture(renderer, state.texture, nil, nil) {
         #panic("popup composite")
       }
+    } else if !showing && !state.explorer_closing {
+      // Release full-window popup FBO once closed and settled.
+      platform.destroy_texture(state.texture)
+      state.texture = nil
     }
   }
 }

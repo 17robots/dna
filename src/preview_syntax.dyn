@@ -9,7 +9,8 @@ struct PreviewColors {
   revision, hash: u64,
   length: usize,
   ready, pending: bool,
-  colors: [8192]u8,
+  colors_arena: *mem.Arena,
+  colors: []u8,
 }
 struct PreviewSyntaxState {
   pool: [4]PreviewHighlighter,
@@ -79,6 +80,24 @@ fn preview_forget(request: *PreviewColors, handle: rawptr) {
     request.hash = 0
   }
 }
+fn preview_colors_ensure(request: *PreviewColors) bool {
+  if request.colors.len != 0 { return true }
+  allocated := arena_owner.try_create(8192 + 64)
+  if allocated == nil { return false }
+  host.small_pages(allocated.data)
+  request.colors_arena = allocated
+  request.colors = mem.push_bytes(allocated, 8192)
+  return true
+}
+fn preview_colors_release(request: *PreviewColors) {
+  preview_forget(request, request.handle)
+  if request.colors_arena != nil {
+    arena_owner.release(request.colors_arena)
+    request.colors_arena = nil
+    empty: []u8
+    request.colors = empty
+  }
+}
 fn preview_syntax_release(app: *App) {
   state := &app.previews
   for index in 0..4 {
@@ -88,9 +107,9 @@ fn preview_syntax_release(app: *App) {
     }
     pooled.* = PreviewHighlighter{}
   }
-  preview_forget(&state.picker, state.picker.handle)
-  preview_forget(&state.explorer, state.explorer.handle)
-  preview_forget(&state.hover, state.hover.handle)
+  preview_colors_release(&state.picker)
+  preview_colors_release(&state.explorer)
+  preview_colors_release(&state.hover)
 }
 // Extension (or whole leaf name) selects the pooled grammar for a path.
 fn preview_path_key(path: []const u8) []const u8 {
@@ -137,7 +156,7 @@ fn preview_highlighter(app: *App, key: []const u8, source: []const u8, by_name: 
   return victim.handle
 }
 fn preview_poll(request: *PreviewColors) bool {
-  if !request.pending || request.handle == nil { return false }
+  if !request.pending || request.handle == nil || request.colors.len == 0 { return false }
   if syntax_colors(request.handle, &request.colors[0], #cast(u32, request.length), request.revision) == 0 {
     return false
   }
@@ -149,6 +168,7 @@ fn preview_poll(request: *PreviewColors) bool {
 // or when no grammar matches. Parsing never blocks drawing.
 fn preview_request(app: *App, request: *PreviewColors, key: []const u8, source: []const u8, by_name: bool, bytes: []const u8) []const u8 {
   if !app.config.syntax_enabled || bytes.len == 0 || bytes.len > 8192 { return request.colors[..0] }
+  if !preview_colors_ensure(request) { return request.colors[..0] }
   handle := preview_highlighter(app, key, source, by_name)
   if handle == nil {
     request.ready = false

@@ -106,10 +106,7 @@ pub fn tui_active() bool {
 // Take over the terminal. Returns false when stdin/stdout is not a terminal.
 pub fn tui_start() bool {
   if tty_enter() == 0 { return false }
-  if grid.len == 0 {
-    // Keep bounded screen capacity separate from unrelated static data: the
-    // loader can touch a huge BSS page before we can apply a residency hint.
-    // Fresh owning mappings supply zero cells without touching unused rows.
+  if screen_storage == nil {
     count := MaxColumns * MaxRows
     screen_storage = mem.arena_alloc(2 * count * #sizeof(Cell) + 1048576 + mem.ArenaBufferOverhead)
     host.small_pages(screen_storage.data)
@@ -205,9 +202,16 @@ fn cell_at(column: i32, row: i32) *Cell {
 pub fn tui_clear() {
   state.last_valid = false
   if state.texture_target { return }
-  for row in 0..state.rows {
-    for column in 0..state.columns {
-      cell_at(column, row).* = Cell{ character: 32, foreground: 13948116, background: state.color }
+  if state.rows > 0 && state.columns > 0 {
+    cols := #cast(usize, state.columns)
+    blank := Cell{ character: 32, foreground: 13948116, background: state.color }
+    for column in 0..cols {
+      grid[column] = blank
+    }
+    first_row := grid[0..cols]
+    for row in 1..#cast(usize, state.rows) {
+      base := row * MaxColumns
+      _ = slice.copy(grid[base..base + cols], first_row)
     }
   }
   state.bar_column = -1
@@ -627,20 +631,43 @@ fn layout_next(text: *const TuiText, step: *LayoutStep) bool {
   }
   return true
 }
+fn tui_skip_past_line(text: *const TuiText, step: *LayoutStep) {
+  bytes := text_bytes(text)
+  next := step.offset + step.bytes
+  for next < bytes.len && bytes[next] != 10 {
+    next += 1
+  }
+  if next < bytes.len {
+    // Advance directly onto the newline so the next layout_next moves to row+1.
+    step.offset = next
+    step.bytes = 0
+    step.character = 10
+  } else {
+    step.offset = bytes.len
+    step.bytes = 0
+  }
+}
 pub fn tui_text_draw(handle: rawptr, x: f32, y: f32) {
   text := #cast(*TuiText, handle)
   // Round to the nearest cell, matching cell_visible's centre test: a text
   // starting at a clip edge always keeps its first column.
   origin_column := floor_cell(x + #cast(f32, state.origin_x) + CellWidth * 0.5, CellWidth)
   origin_row := floor_cell(y + #cast(f32, state.origin_y) + CellHeight * 0.5, CellHeight)
+  right_limit := state.columns
+  bottom_limit := state.rows
   step := LayoutStep{}
   for layout_next(text, &step) {
+    row := origin_row + step.row
+    if row >= bottom_limit { break }
     // Spaces paint nothing, as in the GUI: they never erase what lies beneath.
     if step.character == 10 || step.character == 13 || step.character == 9 || step.character == 32 || step.width == 0 {
       continue
     }
     column := origin_column + step.column
-    row := origin_row + step.row
+    if text.wrap == 0 && column >= right_limit {
+      tui_skip_past_line(text, &step)
+      continue
+    }
     put_character(column, row, step.character, text.color, text.italic)
     if step.width == 2 {
       put_character(column + 1, row, 0, text.color, text.italic)
@@ -653,16 +680,26 @@ pub fn tui_text_draw_colored(handle: rawptr, x: f32, y: f32, ink: fn(rawptr, usi
   text := #cast(*TuiText, handle)
   origin_column := floor_cell(x + #cast(f32, state.origin_x) + CellWidth * 0.5, CellWidth)
   origin_row := floor_cell(y + #cast(f32, state.origin_y) + CellHeight * 0.5, CellHeight)
+  right_limit := state.columns
+  bottom_limit := state.rows
   step := LayoutStep{}
   for layout_next(text, &step) {
+    row := origin_row + step.row
+    if row >= bottom_limit { break }
     if step.character == 10 || step.character == 13 || step.character == 9 || step.character == 32 || step.width == 0 {
+      continue
+    }
+    column := origin_column + step.column
+    if text.wrap == 0 && column >= right_limit {
+      tui_skip_past_line(text, &step)
+      continue
+    }
+    if !cell_visible(column, row) && (step.width != 2 || !cell_visible(column + 1, row)) {
       continue
     }
     encoded := ink(data, step.offset)
     color := encoded & 0xFFFFFF
     italic := ((encoded >> 24) & 1) != 0
-    column := origin_column + step.column
-    row := origin_row + step.row
     put_character(column, row, step.character, color, italic)
     if step.width == 2 {
       put_character(column + 1, row, 0, color, italic)

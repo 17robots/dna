@@ -1,16 +1,15 @@
 use "core/sync/atomic"
 // Opening a very large file without waiting for all of it. The document first
 // holds a prefix of whole lines; worker threads validate and index the rest of
-// the block, and load_tick attaches it as a tail. Edits made meanwhile only
-// touch the prefix, so the tail joins after the current text, the saved
-// baseline and every undo entry alike, and they all stay consistent.
+// the block in a single fused pass, and load_tick attaches it as a tail. Edits
+// made meanwhile only touch the prefix, so the tail joins after the current
+// text, the saved baseline and every undo entry alike, and they all stay consistent.
 //
 // While loading, saving and disk comparison must wait: the document is not
 // yet the whole file. load_state reports that. A tail that turns out not to
 // be UTF-8 is dropped and the document stays incomplete for good.
 
-// Files below this load at once; the parallel loader takes a fraction of a
-// second for them.
+// Files below this load at once; the single-pass parallel loader handles them quickly.
 lazy_minimum: usize = 268435456
 // Bytes validated and indexed before the document appears.
 lazy_prefix: usize = 4194304
@@ -22,21 +21,17 @@ pub fn lazy_thresholds(minimum: usize, prefix: usize) {
 
 pub enum LoadState { Complete, Running, Failed }
 
-enum LazyPhase { Idle, Counting, Filling }
-
 struct LazyLoad {
   block: *RopeBlock,
   // Tail bytes: block.bytes[offset..offset + total].
   offset, total: usize,
   leaves: usize,
-  counts: *usize,
-  tables: **u16,
+  meta: *LeafMeta,
   jobs: [16]LoadJob,
   workers: usize,
   arena: *mem.Arena,
   threads: [16]*thread.Thread,
   started: [16]bool,
-  phase: LazyPhase,
   done: atomic.AtomicU32,
 }
 lazy_wake_fn: fn() = nil
@@ -72,21 +67,17 @@ pub fn load_storage_lazy(document: *Document, storage: *TextStorage, length: usi
   load.* = LazyLoad{ block: storage.block, offset: shown, total: length - shown }
   storage.block.refs += 1
   load.leaves = (load.total + LeafLimit - 1) / LeafLimit
-  load.counts = #cast(*usize, rope_malloc(load.leaves * #sizeof(usize)))
-  load.tables = #cast(**u16, rope_malloc(load.leaves * #sizeof(*u16)))
+  load.meta = #cast(*LeafMeta, rope_malloc(load.leaves * #sizeof(LeafMeta)))
   load.arena = mem.arena_alloc(4096)
-  if load.counts == nil || load.tables == nil {
+  if load.meta == nil {
     #panic("cannot allocate text tables")
-  }
-  for leaf in 0..load.leaves {
-    #slice(load.tables, load.leaves)[leaf] = nil
   }
   load.workers = load_cpus()
   if load.workers > ParallelWorkers {
     load.workers = ParallelWorkers
   }
   for index in 0..load.workers {
-    load.jobs[index] = LoadJob{ data: &bytes[shown], total: load.total, first: load.leaves * index / load.workers, last: load.leaves * (index + 1) / load.workers, counts: load.counts, tables: load.tables, owner: load }
+    load.jobs[index] = LoadJob{ data: &bytes[shown], total: load.total, first: load.leaves * index / load.workers, last: load.leaves * (index + 1) / load.workers, meta: load.meta, owner: load }
   }
   root := rope_from_block(storage.block, shown)
   storage_release(storage)
@@ -96,14 +87,12 @@ pub fn load_storage_lazy(document: *Document, storage: *TextStorage, length: usi
   }
   document.lazy = load
   document.load_state = .Running
-  lazy_launch(load, .Counting)
+  lazy_launch(load)
   return true
 }
-fn lazy_launch(load: *LazyLoad, phase: LazyPhase) {
-  load.phase = phase
+fn lazy_launch(load: *LazyLoad) {
   atomic.store_u32(&load.done, 0, atomic.SeqCst)
   for index in 0..load.workers {
-    load.jobs[index].fill = phase == .Filling
     load.threads[index] = thread.spawn(load.arena, lazy_job_run, &load.jobs[index], thread.SpawnOptions{ stack_size: ParallelStack }) catch nil
     load.started[index] = load.threads[index] != nil
     if !load.started[index] {
@@ -123,17 +112,7 @@ fn lazy_join(load: *LazyLoad) {
 }
 fn lazy_free(load: *LazyLoad) {
   lazy_join(load)
-  // Tables not yet adopted by leaves.
-  if load.phase != .Idle {
-    for leaf in 0..load.leaves {
-      table := #slice(load.tables, load.leaves)[leaf]
-      if table != nil {
-        rope_free(#cast(rawptr, table))
-      }
-    }
-  }
-  rope_free(#cast(rawptr, load.counts))
-  rope_free(#cast(rawptr, load.tables))
+  rope_free(#cast(rawptr, load.meta))
   mem.arena_release(load.arena)
   rope_block_release(load.block)
   rope_free(#cast(rawptr, load))
@@ -152,30 +131,15 @@ pub fn load_tick(document: *Document) bool {
   load := document.lazy
   if load == nil || atomic.load_u32(&load.done, atomic.SeqCst) < #cast(u32, load.workers) { return false }
   lazy_join(load)
-  if load.phase == .Counting {
-    for index in 0..load.workers {
-      if !load.jobs[index].valid {
-        lazy_free(load)
-        document.lazy = nil
-        document.load_state = .Failed
-        return true
-      }
+  for index in 0..load.workers {
+    if !load.jobs[index].valid {
+      lazy_free(load)
+      document.lazy = nil
+      document.load_state = .Failed
+      return true
     }
-    for leaf in 0..load.leaves {
-      count := #slice(load.counts, load.leaves)[leaf]
-      if count > 0 {
-        #slice(load.tables, load.leaves)[leaf] = #cast(*u16, rope_malloc(count * #sizeof(u16)))
-        if #slice(load.tables, load.leaves)[leaf] == nil {
-          #panic("cannot allocate text node")
-        }
-      }
-    }
-    lazy_launch(load, .Filling)
-    return false
   }
-  tail := rope_build_prepared(load.block, &#slice(load.block.bytes, load.offset + load.total)[load.offset], load.total, 0, load.leaves, load.counts, load.tables)
-  // Leaves own the tables now.
-  load.phase = .Idle
+  tail := rope_build_chunked(load.block, &#slice(load.block.bytes, load.offset + load.total)[load.offset], load.total, 0, load.leaves, load.meta)
   lazy_free(load)
   document.lazy = nil
   lazy_attach(document, tail)

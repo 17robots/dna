@@ -1,3 +1,56 @@
+# DNA 0.1.0-preview.38
+
+Experimental preview built with the published Dyn **0.1.0-preview.73** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.38`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 37
+
+- **High-fanout B-tree rope & fused parallel loader:** Replaced the binary AVL
+  piece-tree and per-leaf heap-allocated newline tables with a `(4, 8)`
+  refcounted B-tree (`32 KiB` leaves, `32 × 1 KiB` inline SWAR sub-block newline
+  counts, inline branch length/line cache lines, and contiguous `RopeSlab`
+  packing), fused UTF-8 validation and newline indexing into one parallel SWAR
+  pass, added iterative cursor/subtree-pruned `rope_equal` and `rope_copy`, and
+  bounded backward grapheme stepping (`7.3×` less rope heap on 100 MiB files,
+  `2.0×` faster 100 MiB warm open, and `2.4–3.0×` faster bulk indentation).
+- **Per-buffer & editor memory slimming:** Slimmed `buffer.Snapshot` (`584 B →
+  88 B`), `buffer.Document` (`179.2 KiB → 21.6 KiB`, growable undo history),
+  `Slot` (`24.0 KiB → 9.2 KiB`, lazy `FileConfig` and terminal directory), and
+  `App` (`886.6 KiB → 520.5 KiB`, lazy `UiState`, `PluginState`,
+  `PreviewSyntaxState`, `ConfigurationState`, and `Explorer` storage), cutting
+  per-tab metadata by `6.6×` (`-172.5 KiB/tab`). Eliminated upfront `4 GiB`
+  external-job reservations, `256 MiB` `:pipe` buffers, `1.1 MiB` explorer
+  arrays, and clean-file `2×` recovery snapshot serialization/flattening.
+- **Leak fixes & LSP / Tree-sitter performance:** Fixed `~1.66 MiB/edit` arena
+  leaks in LSP inlay hints and semantic tokens, fixed PCRE2/JIT leaks on new
+  searches, skipped identical diagnostic updates and unnecessary full-document
+  LSP sync walks, added zero-copy incremental `ts_tree_edit` streaming for large
+  files with precomputed capture lookup tables and warm injection caches, and
+  restored the HarfBuzz ASCII shaping fast path on Nerd Fonts / ZedMono with
+  bounded arena freelists.
+- **GPU, TUI, and per-frame rendering:** Upgraded GPU VBO streaming to a 32K
+  append-offset ring buffer with warm GL state and a solid-texel shader
+  early-out, optimized software glyph blending and circular event queues,
+  removed redundant TUI clear/diff passes, and eliminated per-frame PCRE2
+  recompilation, quadratic selection/inlay/semantic/fold scans, and redundant
+  `file_config()` `realpath()` calls.
+- **Search, picker, disk watcher, explorers & keymaps:** Added early 8 KiB
+  binary-file rejection and SWAR case-insensitive scanning in project search
+  (`5.55×` faster on mixed source + binary trees), batched picker row transfer
+  (`dna_picker_rows`), single-pass read+hash and dirty-gated inotify rebuilds in
+  the disk watcher, $O(\text{depth})$ tree paths with heapsort, hashed word
+  completion deduplication, single-edit `:comment`, and chunked text-object /
+  Vim visual scans.
+
+## Verification
+
+- `dyn vet src`, `just fmt-check`, `just check-targets` (all 12 targets),
+  `python3 tests/site.py`, `just soak` (300 lifecycle cycles, balanced native
+  memory, 0 idle disk stats), and `just smoke`: pass with Dyn
+  `0.1.0-preview.73`.
+
 # DNA 0.1.0-preview.37
 
 Experimental preview built with the published Dyn **0.1.0-preview.73** compiler,

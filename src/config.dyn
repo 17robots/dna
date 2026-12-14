@@ -11,7 +11,8 @@ struct ConfigurationState {
   shell_path: [4096]u8,
   path: [4096]u8,
   path_length: usize,
-  binding_commands: [16384]u8,
+  storage: *mem.Arena,
+  binding_commands: []u8,
   task_commands: [3072]u8,
   setting_key: [128]u8,
   setting_key_length: usize,
@@ -28,7 +29,7 @@ struct ConfigurationState {
   // Bumped by every reload; per-file settings resolve again after it.
   file_generation: u64,
   // Last accepted global source (normalized when loaded from .dcf); invalid disk edits must not change file rules.
-  global_source: [32768]u8,
+  global_source: []u8,
   global_source_length: usize,
   global_source_ready: bool,
 }
@@ -40,15 +41,36 @@ struct FontState {
   original_font_length: usize,
   active_fallback_path: [4096]u8,
   active_fallback_length: usize,
+  cached_family: [257]u8,
+  cached_family_length: usize,
+  cached_family_path: [4096]u8,
+  cached_family_path_length: usize,
 }
 
 extern fn path_watch_open "dna_path_watch_open"(path: *const u8) rawptr
 extern fn path_watch_poll "dna_path_watch_poll"(watcher: rawptr) i32
 extern fn path_watch_close "dna_path_watch_close"(watcher: rawptr)
+fn configuration_storage_ensure(app: *App) {
+  if app.configuration.storage != nil { return }
+  allocated := arena_owner.create(32768 + 16384 + 128)
+  host.small_pages(allocated.data)
+  app.configuration.storage = allocated
+  app.configuration.global_source = mem.push_bytes(allocated, 32768)
+  app.configuration.binding_commands = mem.push_bytes(allocated, 16384)
+}
 fn configuration_release(app: *App) {
   if app.configuration.watcher != nil {
     path_watch_close(app.configuration.watcher)
     app.configuration.watcher = nil
+  }
+  if app.configuration.storage != nil {
+    arena_owner.release(app.configuration.storage)
+    app.configuration.storage = nil
+    empty: []u8
+    app.configuration.global_source = empty
+    app.configuration.global_source_length = 0
+    app.configuration.global_source_ready = false
+    app.configuration.binding_commands = empty
   }
 }
 extern fn default_system_font "dna_default_font"(output: *u8, capacity: usize) i32
@@ -126,7 +148,12 @@ fn startup_font_preference(app: *App, font_path: []u8, points: *f32, line_height
   if parsed.font_family.len > 0 {
     family: [257]u8
     _ = copy_text(family[..], parsed.font_family)
-    if match_system_font(&family[0], &font_path[0], font_path.len) != 0 { return true }
+    if match_system_font(&family[0], &font_path[0], font_path.len) != 0 {
+      resolved_len := c.string_length(&font_path[0], font_path.len)
+      app.fonts.cached_family_length = copy_text(app.fonts.cached_family[..], parsed.font_family)
+      app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], font_path[..resolved_len])
+      return true
+    }
   }
   return false
 }
@@ -313,84 +340,94 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
   resolved_font_length: usize = 0
   resolved_fallback: [4096]u8
   resolved_fallback_length: usize = 0
-  if parsed.font_length > 0 {
-    font_storage: [4096]u8
-    font_path := expand_home(parsed.font[..parsed.font_length], font_storage[..])
-    if font_path.len == 0 {
-      notice(app, "Invalid font path; settings unchanged.")
-      return
-    }
-    resolved_font_length = copy_text(resolved_font[..], font_path)
-    replacement = config_open_font(app, typography, &font_storage[0], parsed.font_size * typography.scale, startup)
-    if replacement == nil {
-      notice(app, "Cannot load configured font; settings unchanged.")
-      return
-    }
-  }
-  if parsed.font_length == 0 && parsed.font_family.len > 0 {
-    family: [257]u8
-    resolved_family: [4096]u8
-    _ = copy_text(family[..], parsed.font_family)
-    if match_system_font(&family[0], &resolved_family[0], 4096) == 0 {
-      notice(app, "Cannot resolve configured font family. Settings unchanged.")
-      return
-    }
-    resolved_font_length = copy_text(resolved_font[..], resolved_family[..c.string_length(&resolved_family[0], 4096)])
-    replacement = config_open_font(app, typography, &resolved_family[0], parsed.font_size * typography.scale, startup)
-    if replacement == nil {
-      notice(app, "Cannot open configured font family. Settings unchanged.")
-      return
-    }
-  }
-  fallback: rawptr = nil
-  if parsed.fallback.len > 0 {
-    fallback_storage: [4096]u8
-    fallback_path := expand_home(parsed.fallback, fallback_storage[..])
-    resolved_fallback_length = copy_text(resolved_fallback[..], fallback_path)
-    if fallback_path.len > 0 {
-      fallback = ttf.open(&fallback_storage[0], parsed.font_size * typography.scale)
-    }
-    if fallback == nil {
-      if replacement != nil && replacement != typography.original_font {
-        ttf.close(replacement)
+  if !platform.tui_active() {
+    if parsed.font_length > 0 {
+      font_storage: [4096]u8
+      font_path := expand_home(parsed.font[..parsed.font_length], font_storage[..])
+      if font_path.len == 0 {
+        notice(app, "Invalid font path; settings unchanged.")
+        return
       }
-      notice(app, "Cannot load fallback font; settings unchanged.")
-      return
+      resolved_font_length = copy_text(resolved_font[..], font_path)
+      replacement = config_open_font(app, typography, &font_storage[0], parsed.font_size * typography.scale, startup)
+      if replacement == nil {
+        notice(app, "Cannot load configured font; settings unchanged.")
+        return
+      }
     }
-  }
-  if replacement == nil && typography.configured_font != nil {
-    replacement = typography.original_font
-  }
-  if replacement != nil {
-    terminal_fonts_changed(app)
-    pane_text_font(typography, replacement)
-    if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) {
-      #panic("font replacement failed")
+    if parsed.font_length == 0 && parsed.font_family.len > 0 {
+      resolved_family: [4096]u8
+      if app.fonts.cached_family_length == parsed.font_family.len && app.fonts.cached_family_path_length > 0 && buffer.equal(app.fonts.cached_family[..app.fonts.cached_family_length], parsed.font_family) {
+        resolved_font_length = copy_text(resolved_family[..], app.fonts.cached_family_path[..app.fonts.cached_family_path_length])
+        resolved_family[resolved_font_length] = 0
+        resolved_font_length = copy_text(resolved_font[..], resolved_family[..resolved_font_length])
+      } else {
+        family: [257]u8
+        _ = copy_text(family[..], parsed.font_family)
+        if match_system_font(&family[0], &resolved_family[0], 4096) == 0 {
+          notice(app, "Cannot resolve configured font family. Settings unchanged.")
+          return
+        }
+        resolved_font_length = copy_text(resolved_font[..], resolved_family[..c.string_length(&resolved_family[0], 4096)])
+        app.fonts.cached_family_length = copy_text(app.fonts.cached_family[..], parsed.font_family)
+        app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], resolved_font[..resolved_font_length])
+      }
+      replacement = config_open_font(app, typography, &resolved_family[0], parsed.font_size * typography.scale, startup)
+      if replacement == nil {
+        notice(app, "Cannot open configured font family. Settings unchanged.")
+        return
+      }
     }
-    release_config_font(typography)
-    typography.configured_font = replacement
-    typography.font = replacement
-    if replacement == typography.original_font {
-      typography.configured_font = nil
-      app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], app.fonts.original_font_path[..app.fonts.original_font_length])
-    } else {
-      app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], resolved_font[..resolved_font_length])
+    fallback: rawptr = nil
+    if parsed.fallback.len > 0 {
+      fallback_storage: [4096]u8
+      fallback_path := expand_home(parsed.fallback, fallback_storage[..])
+      resolved_fallback_length = copy_text(resolved_fallback[..], fallback_path)
+      if fallback_path.len > 0 {
+        fallback = ttf.open(&fallback_storage[0], parsed.font_size * typography.scale)
+      }
+      if fallback == nil {
+        if replacement != nil && replacement != typography.original_font {
+          ttf.close(replacement)
+        }
+        notice(app, "Cannot load fallback font; settings unchanged.")
+        return
+      }
     }
-  }
-  if typography.fallback_font != nil {
-    ttf.remove_fallback(typography.font, typography.fallback_font)
-    ttf.close(typography.fallback_font)
-    typography.fallback_font = nil
-  }
-  if fallback != nil {
-    if !ttf.add_fallback(typography.font, fallback) {
-      ttf.close(fallback)
-      notice(app, "Cannot attach fallback font.")
-      return
+    if replacement == nil && typography.configured_font != nil {
+      replacement = typography.original_font
     }
-    typography.fallback_font = fallback
+    if replacement != nil {
+      terminal_fonts_changed(app)
+      pane_text_font(typography, replacement)
+      if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) {
+        #panic("font replacement failed")
+      }
+      release_config_font(typography)
+      typography.configured_font = replacement
+      typography.font = replacement
+      if replacement == typography.original_font {
+        typography.configured_font = nil
+        app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], app.fonts.original_font_path[..app.fonts.original_font_length])
+      } else {
+        app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], resolved_font[..resolved_font_length])
+      }
+    }
+    if typography.fallback_font != nil {
+      ttf.remove_fallback(typography.font, typography.fallback_font)
+      ttf.close(typography.fallback_font)
+      typography.fallback_font = nil
+    }
+    if fallback != nil {
+      if !ttf.add_fallback(typography.font, fallback) {
+        ttf.close(fallback)
+        notice(app, "Cannot attach fallback font.")
+        return
+      }
+      typography.fallback_font = fallback
+    }
+    app.fonts.active_fallback_length = copy_text(app.fonts.active_fallback_path[..], resolved_fallback[..resolved_fallback_length])
   }
-  app.fonts.active_fallback_length = copy_text(app.fonts.active_fallback_path[..], resolved_fallback[..resolved_fallback_length])
   theme_apply(app, typography, &colors)
   app.theme_state.name_length = copy_text(app.theme_state.name[..], chosen_theme)
   fallback_length := copy_text(app.configuration.fallback[..], parsed.fallback)
@@ -416,7 +453,8 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     parsed.document_padding = 0.0
   }
   // Copy settings, then rebind borrowed strings to App-owned storage.
-  app.configuration.global_source_length = copy_text(app.configuration.global_source[..], source)
+  configuration_storage_ensure(app)
+  app.configuration.global_source_length = copy_text(app.configuration.global_source, source)
   app.configuration.global_source_ready = true
   app.config = parsed
   modules_validate(app)

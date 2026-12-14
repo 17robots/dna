@@ -22,18 +22,43 @@ fn terminal_fill_rect(renderer: rawptr, rect: *const TerminalRect) bool {
 fn terminal_gui_color(renderer: rawptr, rgb: u32) {
   _ = terminal_draw_color(renderer, #cast(u8, (rgb >> 16)), #cast(u8, (rgb >> 8)), #cast(u8, rgb), 255)
 }
+// Compact glyph cache: 94 direct-indexed printable ASCII slots (33..126) +
+// 64 hash-indexed slots for non-ASCII / combining characters. Eliminates the
+// 24,000 per-cell NativeText explosion and all scroll-time re-shaping.
+const TermAsciiSlots: usize = 94
+const TermExtraSlots: usize = 64
+const TermGlyphSlots: usize = TermAsciiSlots + TermExtraSlots
+
 pub fn dna_terminal_invalidate_font(t: *Terminal) {
-  for index in 0..24000 {
-    text := #slice(t.glyphs, 24000)[index]
-    if text != nil {
-      dna_text_destroy(text)
+  if t.glyphs != nil {
+    slots := #slice(t.glyphs, TermGlyphSlots)
+    for index in 0..TermGlyphSlots {
+      if slots[index] != nil {
+        dna_text_destroy(slots[index])
+        slots[index] = nil
+      }
     }
-    #slice(t.glyphs, 24000)[index] = nil
+  }
+  if t.glyph_chars != nil {
+    hashes := #slice(t.glyph_chars, TermGlyphSlots)
+    for index in 0..TermGlyphSlots {
+      hashes[index] = 0
+    }
   }
   t.font = nil
 }
 fn terminal_gui_close(t: *Terminal) {
   dna_terminal_invalidate_font(t)
+}
+fn terminal_gui_ensure_cache(t: *Terminal) bool {
+  if t.glyphs != nil && t.glyph_chars != nil { return true }
+  if t.glyphs == nil {
+    t.glyphs = #cast(*rawptr, dna_memory_calloc(TermGlyphSlots, #sizeof(rawptr), 2))
+  }
+  if t.glyph_chars == nil {
+    t.glyph_chars = #cast(*u32, dna_memory_calloc(TermGlyphSlots, #sizeof(u32), 2))
+  }
+  return t.glyphs != nil && t.glyph_chars != nil
 }
 pub fn dna_terminal_draw(t: *Terminal, renderer: rawptr, font: rawptr, x: f32, y: f32, width: f32, height: f32, cw: f32, lh: f32, focused: i32) {
   if (focused & 2) == 0 {
@@ -54,38 +79,66 @@ pub fn dna_terminal_draw(t: *Terminal, renderer: rawptr, font: rawptr, x: f32, y
   t.y = y
   t.cw = cw
   t.lh = lh
-  for pass in 0..2 {
+  has_cache := terminal_gui_ensure_cache(t)
+  // Read each visible row once from libvterm, paint merged background runs,
+  // then paint glyphs using the shared ASCII/extra glyph cache.
+  row_cells: [240]TermCell
+  cols := t.cols
+  if cols > 240 {
+    cols = 240
+  }
+  for row in 0..t.rows {
+    row_y := y + #cast(f32, row) * lh
     background := TerminalRect{}
     background_color: u32 = 0
     background_pending := false
-    if pass == 1 && focused != 0 && t.cursor_override != 0 && (t.review != nil || (t.scroll == 0 && t.cursor_visible != 0)) {
-      cursor := TerminalRect{ x: x + t.cursor_x, y: y + t.cursor_y, w: t.cursor_width, h: t.cursor_height }
-      terminal_gui_color(renderer, t.cursor_color)
-      _ = terminal_fill_rect(renderer, &cursor)
+    for col in 0..cols {
+      cell := terminal_styled_cell(t, row, col)
+      row_cells[col] = cell
+      rect := TerminalRect{ x: x + #cast(f32, col) * cw, y: row_y, w: cw, h: lh }
+      color := terminal_rgb(cell.bg)
+      if background_pending && color != background_color {
+        terminal_gui_color(renderer, background_color)
+        _ = terminal_fill_rect(renderer, &background)
+        background_pending = false
+      }
+      if !background_pending {
+        background = rect
+        background_color = color
+        background_pending = true
+      } else {
+        background.w = rect.x + rect.w - background.x
+      }
     }
-    for row in 0..t.rows {
-      for col in 0..t.cols {
-        cell := terminal_styled_cell(t, row, col)
-        rect := TerminalRect{ x: x + #cast(f32, col) * cw, y: y + #cast(f32, row) * lh, w: cw, h: lh }
-        if pass == 0 {
-          color := terminal_rgb(cell.bg)
-          if background_pending && (color != background_color || col == 0) {
-            terminal_gui_color(renderer, background_color)
-            _ = terminal_fill_rect(renderer, &background)
-            background_pending = false
-          }
-          if !background_pending {
-            background = rect
-            background_color = color
-            background_pending = true
-          } else {
-            background.w = rect.x + rect.w - background.x
-          }
-          continue
+    if background_pending {
+      terminal_gui_color(renderer, background_color)
+      _ = terminal_fill_rect(renderer, &background)
+    }
+    if focused != 0 && t.cursor_override != 0 && (t.review != nil || (t.scroll == 0 && t.cursor_visible != 0)) {
+      cy := y + t.cursor_y
+      if cy < row_y + lh && cy + t.cursor_height > row_y {
+        cursor := TerminalRect{ x: x + t.cursor_x, y: cy, w: t.cursor_width, h: t.cursor_height }
+        terminal_gui_color(renderer, t.cursor_color)
+        _ = terminal_fill_rect(renderer, &cursor)
+      }
+    }
+    if !has_cache { continue }
+    glyphs := #slice(t.glyphs, TermGlyphSlots)
+    hashes := #slice(t.glyph_chars, TermGlyphSlots)
+    for col in 0..cols {
+      cell := row_cells[col]
+      cp := cell.chars[0]
+      if cp == 0 || cp == 32 || cp == 4294967295 { continue }
+      handle: rawptr = nil
+      if cp >= 33 && cp <= 126 && cell.chars[1] == 0 {
+        slot := #cast(usize, cp - 33)
+        handle = glyphs[slot]
+        if handle == nil {
+          ch: [1]u8 = [#cast(u8, cp)]
+          handle = dna_text_create(t.engine, font, &ch[0], 1)
+          glyphs[slot] = handle
         }
-        cp := cell.chars[0]
-        if cp == 0 || cp == 32 || cp == 4294967295 { continue }
-        index := row * 240 + col
+      } else {
         utf: [32]u8
         length: usize = 0
         for part in 0..6 {
@@ -94,22 +147,26 @@ pub fn dna_terminal_draw(t: *Terminal, renderer: rawptr, font: rawptr, x: f32, y
         }
         hash: u32 = 2166136261
         for byte in utf[..length] {
-          // Explicit widening/truncation retains C's wrapping FNV multiplication.
           hash = #cast(u32, (#cast(u64, (hash ^ byte)) * 16777619))
         }
-        if #slice(t.glyphs, 24000)[index] == nil {
-          #slice(t.glyphs, 24000)[index] = dna_text_create(t.engine, font, &utf[0], length)
-        } else if #slice(t.glyph_chars, 24000)[index] != hash {
-          _ = terminal_text_string(#slice(t.glyphs, 24000)[index], &utf[0], length)
+        if hash == 0 {
+          hash = 1
         }
-        #slice(t.glyph_chars, 24000)[index] = hash
-        _ = terminal_text_color(#slice(t.glyphs, 24000)[index], cell.fg.red, cell.fg.green, cell.fg.blue, 255)
-        _ = terminal_text_draw(#slice(t.glyphs, 24000)[index], rect.x, rect.y)
+        slot := TermAsciiSlots + (#cast(usize, hash) & (TermExtraSlots - 1))
+        handle = glyphs[slot]
+        if handle == nil {
+          handle = dna_text_create(t.engine, font, &utf[0], length)
+          glyphs[slot] = handle
+          hashes[slot] = hash
+        } else if hashes[slot] != hash {
+          _ = terminal_text_string(handle, &utf[0], length)
+          hashes[slot] = hash
+        }
       }
-    }
-    if background_pending {
-      terminal_gui_color(renderer, background_color)
-      _ = terminal_fill_rect(renderer, &background)
+      if handle != nil {
+        _ = terminal_text_color(handle, cell.fg.red, cell.fg.green, cell.fg.blue, 255)
+        _ = terminal_text_draw(handle, x + #cast(f32, col) * cw, row_y)
+      }
     }
   }
 }

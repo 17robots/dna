@@ -1,12 +1,13 @@
 use "heap/encoding/json"
 
 struct PluginState {
-  slots: [8]Plugin,
-  commands: [32]PluginCommand,
+  storage: *mem.Arena,
+  slots: []Plugin,
+  commands: []PluginCommand,
   command_count: usize,
-  pending: Plugin,
+  pending: *Plugin,
   pending_index: usize,
-  log: [8192]u8,
+  log: []u8,
   log_length: usize,
   buffers_arena: *mem.Arena,
   incoming: []u8,
@@ -45,6 +46,20 @@ fn json_text(value: *const json.Value, key: []const u8) []const u8 {
   if !json.is_string(item) { return "" }
   return item.text
 }
+fn plugin_storage_ensure(app: *App) bool {
+  state := &app.plugin_state
+  if state.storage != nil { return true }
+  need := 8 * #sizeof(Plugin) + 32 * #sizeof(PluginCommand) + #sizeof(Plugin) + 8192 + 256
+  allocated := arena_owner.try_create(need)
+  if allocated == nil { return false }
+  host.small_pages(allocated.data)
+  state.storage = allocated
+  state.slots = mem.push_array<Plugin>(allocated, 8)
+  state.commands = mem.push_array<PluginCommand>(allocated, 32)
+  state.pending = mem.push<Plugin>(allocated)
+  state.log = mem.push_bytes(allocated, 8192)
+  return true
+}
 fn plugin_buffers_ensure(app: *App) bool {
   if app.plugin_state.incoming.len != 0 { return true }
   allocated := arena_owner.create(524288 + 65536 + 64)
@@ -55,7 +70,7 @@ fn plugin_buffers_ensure(app: *App) bool {
   return true
 }
 fn plugin_release(app: *App) {
-  for index in 0..8 {
+  for index in 0..app.plugin_state.slots.len {
     if app.plugin_state.slots[index].process != nil {
       plugin_stop(app, index, "Plugins disabled.")
     }
@@ -68,17 +83,32 @@ fn plugin_release(app: *App) {
     app.plugin_state.edit = empty
     app.plugin_state.edit_length = 0
   }
+  if app.plugin_state.storage != nil {
+    arena_owner.release(app.plugin_state.storage)
+    app.plugin_state.storage = nil
+    empty_slots: []Plugin
+    empty_cmds: []PluginCommand
+    empty_log: []u8
+    app.plugin_state.slots = empty_slots
+    app.plugin_state.commands = empty_cmds
+    app.plugin_state.command_count = 0
+    app.plugin_state.pending = nil
+    app.plugin_state.log = empty_log
+    app.plugin_state.log_length = 0
+  }
 }
 fn plugins_running(app: *App) bool {
-  for index in 0..8 {
+  for index in 0..app.plugin_state.slots.len {
     if app.plugin_state.slots[index].process != nil { return true }
   }
   return false
 }
 fn plugin_log(app: *App, text: []const u8) {
-  app.plugin_state.log_length = copy_text(app.plugin_state.log[..], text)
+  if !plugin_storage_ensure(app) { return }
+  app.plugin_state.log_length = copy_text(app.plugin_state.log, text)
 }
 fn plugin_stop(app: *App, index: usize, reason: []const u8) {
+  if index >= app.plugin_state.slots.len { return }
   plugin := &app.plugin_state.slots[index]
   errors: [4096]u8
   error_length: usize = 0
@@ -96,9 +126,9 @@ fn plugin_stop(app: *App, index: usize, reason: []const u8) {
   }
   app.command_menu.cached = false
   plugin_log(app, reason)
-  if error_length > 0 && utf8.valid(errors[..error_length]) {
-    add_text(app.plugin_state.log[..], &app.plugin_state.log_length, "\nStderr:\n")
-    add_text(app.plugin_state.log[..], &app.plugin_state.log_length, errors[..error_length])
+  if error_length > 0 && app.plugin_state.log.len > 0 && utf8.valid(errors[..error_length]) {
+    add_text(app.plugin_state.log, &app.plugin_state.log_length, "\nStderr:\n")
+    add_text(app.plugin_state.log, &app.plugin_state.log_length, errors[..error_length])
   }
 }
 // Installation is local registration: this manifest points at a trusted local
@@ -168,6 +198,10 @@ fn plugin_prepare(app: *App, manifest: []const u8) {
     notice(app, "Plugin name and executable must be simple filenames; executable lives beside plugin.json.")
     return
   }
+  if !plugin_storage_ensure(app) {
+    notice(app, "Out of memory for plugin state.")
+    return
+  }
   index: usize = 8
   available: usize = 8
   for scanned in 0..8 {
@@ -188,7 +222,7 @@ fn plugin_prepare(app: *App, manifest: []const u8) {
     return
   }
   // Keep a running instance intact until the new permissions are accepted.
-  pending := &app.plugin_state.pending
+  pending := app.plugin_state.pending
   pending.* = Plugin{}
   pending.length = copy_text(pending.name[..], name)
   pending.version_length = copy_text(pending.version[..], version)
@@ -256,7 +290,8 @@ fn plugin_prepare(app: *App, manifest: []const u8) {
   app.prompt_state.panel = .PluginGrant
 }
 fn plugin_start_pending(app: *App) {
-  plugin := &app.plugin_state.pending
+  if app.plugin_state.pending == nil { return }
+  plugin := app.plugin_state.pending
   process_handle := plugin_spawn(&plugin.executable[0], &plugin.directory[0])
   if process_handle == nil {
     notice(app, "Cannot start plugin executable. Existing instance unchanged.")
@@ -452,8 +487,9 @@ fn plugin_message(app: *App, index: usize, source: []const u8) {
   plugin_stop(app, index, "Unknown plugin message type; disabled.")
 }
 fn plugin_tick(app: *App) bool {
+  if app.plugin_state.slots.len == 0 { return false }
   redraw := false
-  for index in 0..8 {
+  for index in 0..app.plugin_state.slots.len {
     plugin := &app.plugin_state.slots[index]
     if plugin.process != nil {
       if plugin.deadline != 0 && platform.ticks() >= plugin.deadline {
@@ -495,6 +531,7 @@ fn plugin_apply_edit(app: *App) {
 }
 
 fn plugin_event(app: *App, event: []const u8) {
+  if app.plugin_state.slots.len == 0 { return }
   message: [256]u8
   used: usize = 0
   add_text(message[..], &used, "{\"type\":\"event\",\"name\":\"")
@@ -504,7 +541,7 @@ fn plugin_event(app: *App, event: []const u8) {
   add_text(message[..], &used, ",\"revision\":")
   add_number(message[..], &used, #cast(usize, app.documents.current.revision))
   add_text(message[..], &used, "}\n")
-  for index in 0..8 {
+  for index in 0..app.plugin_state.slots.len {
     plugin := &app.plugin_state.slots[index]
     if plugin.process != nil && plugin.read {
       if plugin_send(plugin.process, &message[0], used) == 0 {
@@ -517,7 +554,7 @@ fn plugin_list(app: *App) {
   text: [8192]u8
   used: usize = 0
   add_text(text[..], &used, "Plugins in this session:\n")
-  for index in 0..8 {
+  for index in 0..app.plugin_state.slots.len {
     plugin := &app.plugin_state.slots[index]
     if plugin.length > 0 {
       add_text(text[..], &used, plugin.name[..plugin.length])
@@ -580,7 +617,8 @@ fn plugin_install(app: *App, source: []const u8) bool {
   plugin_prepare(app, source)
   if app.prompt_state.panel != .PluginGrant { return false }
   // Copying is inert. Loading still requires accepting the API permissions.
-  pending := &app.plugin_state.pending
+  if app.plugin_state.pending == nil { return false }
+  pending := app.plugin_state.pending
   root: [4096]u8
   _ = config_dir_path(app, "plugins", root[..])
   manifest: [4096]u8
@@ -616,7 +654,7 @@ fn plugin_load_named(app: *App, name: []const u8) {
   plugin_prepare(app, path[..length])
 }
 fn plugin_disable_named(app: *App, name: []const u8) {
-  for index in 0..8 {
+  for index in 0..app.plugin_state.slots.len {
     plugin := &app.plugin_state.slots[index]
     if buffer.equal(plugin.name[..plugin.length], name) {
       plugin_stop(app, index, "Plugin disabled by user.")

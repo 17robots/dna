@@ -35,6 +35,12 @@ fn native_font_points(handle: rawptr) f32 {
   return #cast(*NativeFont, handle).points
 }
 native_glyph_serial: u64
+native_free_owners: [64]*mem.Arena
+native_free_owner_count: usize
+native_free_payloads: [64]*mem.Arena
+native_free_payload_count: usize
+native_text_live: usize
+struct AsciiGlyph { id: u32, advance, x_offset, y_offset: f64 }
 struct NativeGlyph { key: u64, bitmap: font_api.Bitmap }
 struct NativeGlyphPage { values: [256]*NativeGlyph }
 struct NativeFont {
@@ -54,6 +60,9 @@ struct NativeFont {
   fallback_count: usize,
   glyph_memory: *mem.Arena,
   glyphs: [256]*NativeGlyphPage,
+  ascii_ready: bool,
+  ascii_complex: [2]u64,
+  ascii_glyphs: [96]AsciiGlyph,
   measure: *mem.Arena,
   measure_text: []const u8,
   measure_width, measure_height: i32,
@@ -83,6 +92,13 @@ struct NativeLibraries {
   hb: hb.Api,
   fb: bidi.Api,
   ft: ft.Api,
+  hb_font_get_face: fn(rawptr) rawptr,
+  hb_ot_collect_lookups: fn(rawptr, u32, *const u32, *const u32, *const u32, rawptr),
+  hb_ot_collect_glyphs: fn(rawptr, u32, u32, rawptr, rawptr, rawptr, rawptr),
+  hb_set_create: fn() rawptr,
+  hb_set_destroy: fn(rawptr),
+  hb_set_has: fn(rawptr, u32) i32,
+  hb_set_next: fn(rawptr, *u32) i32,
   fonts: usize,
   closing: bool,
 }
@@ -128,7 +144,21 @@ pub fn init() bool {
     dynlib.close(&hb_handle)
     return false
   }
-  native_libraries = NativeLibraries{ harfbuzz: hb_handle, bidi: fb_handle, freetype: ft_handle, hb: hb_api, fb: fb_api, ft: ft_api }
+  native_libraries = NativeLibraries{
+    harfbuzz: hb_handle,
+    bidi: fb_handle,
+    freetype: ft_handle,
+    hb: hb_api,
+    fb: fb_api,
+    ft: ft_api,
+    hb_font_get_face: #cast(fn(rawptr) rawptr, dynlib.symbol(hb_handle, "hb_font_get_face") catch nil),
+    hb_ot_collect_lookups: #cast(fn(rawptr, u32, *const u32, *const u32, *const u32, rawptr), dynlib.symbol(hb_handle, "hb_ot_layout_collect_lookups") catch nil),
+    hb_ot_collect_glyphs: #cast(fn(rawptr, u32, u32, rawptr, rawptr, rawptr, rawptr), dynlib.symbol(hb_handle, "hb_ot_layout_lookup_collect_glyphs") catch nil),
+    hb_set_create: #cast(fn() rawptr, dynlib.symbol(hb_handle, "hb_set_create") catch nil),
+    hb_set_destroy: #cast(fn(rawptr), dynlib.symbol(hb_handle, "hb_set_destroy") catch nil),
+    hb_set_has: #cast(fn(rawptr, u32) i32, dynlib.symbol(hb_handle, "hb_set_has") catch nil),
+    hb_set_next: #cast(fn(rawptr, *u32) i32, dynlib.symbol(hb_handle, "hb_set_next") catch nil),
+  }
   return true
 }
 fn native_library_close() {
@@ -350,6 +380,84 @@ fn ttf_line_skip(handle: rawptr, pixels: i32) {
     font.revision += 1
   }
 }
+fn native_ascii_prepare(font: *NativeFont, scratch: *mem.Arena) {
+  font.ascii_ready = false
+  font.ascii_complex = [0, 0]
+  if native_libraries.hb_font_get_face == nil || native_libraries.hb_ot_collect_lookups == nil || native_libraries.hb_ot_collect_glyphs == nil || native_libraries.hb_set_create == nil || native_libraries.hb_set_destroy == nil || native_libraries.hb_set_has == nil || native_libraries.hb_set_next == nil {
+    return
+  }
+  face := native_libraries.hb_font_get_face(font.shaped)
+  if face == nil { return }
+  features: [0]hb.Feature
+  empty_glyphs: []hb.Glyph
+  // Pre-shape each printable ASCII byte 0x20..0x7E once for this font size.
+  for code in 32..=126 {
+    mark := mem.arena_mark(scratch)
+    ch: [1]u8 = [#cast(u8, code)]
+    // Ensure the primary face actually covers this ASCII scalar.
+    if native_index(font, #cast(u32, code)) == 0 {
+      font.ascii_complex[code >> 6] |= (#cast(u64, 1) << #cast(u64, code & 63))
+      mem.arena_rewind(scratch, mark)
+      continue
+    }
+    shaped := hb.shape(scratch, &native_libraries.hb, font.shaped, ch[..], hb.LeftToRight, features[..]) catch empty_glyphs
+    if shaped.len != 1 {
+      font.ascii_complex[code >> 6] |= (#cast(u64, 1) << #cast(u64, code & 63))
+    } else {
+      g := shaped[0]
+      font.ascii_glyphs[code - 32] = AsciiGlyph{
+        id: g.index,
+        advance: #cast(f64, g.x_advance) / 64.0,
+        x_offset: #cast(f64, g.x_offset) / 64.0,
+        y_offset: 0.0 - #cast(f64, g.y_offset) / 64.0,
+      }
+    }
+    mem.arena_rewind(scratch, mark)
+  }
+  // Mark any ASCII glyph participating in a default-enabled GSUB or GPOS lookup
+  // as complex so ligatures and kerning pairs route through HarfBuzz, without
+  // disabling the fast path due to optional stylistic sets (ss01-ss20, aalt, etc.).
+  glyphs := native_libraries.hb_set_create()
+  if glyphs == nil { return }
+  defer native_libraries.hb_set_destroy(glyphs)
+  default_features: [16]u32 = [
+    0x63616c74, // calt
+    0x636c6967, // clig
+    0x6c696761, // liga
+    0x726c6967, // rlig
+    0x63636d70, // ccmp
+    0x6c6f636c, // locl
+    0x6b65726e, // kern
+    0x6d61726b, // mark
+    0x6d6b6d6b, // mkmk
+    0x64697374, // dist
+    0x6162766d, // abvm
+    0x626c776d, // blwm
+    0x63757273, // curs
+    0x72636c74, // rclt
+    0x7276726e, // rvrn
+    0,
+  ]
+  tags: [2]u32 = [0x47535542, 0x47504f53] // GSUB, GPOS
+  for tag in tags {
+    lookups := native_libraries.hb_set_create()
+    if lookups == nil { return }
+    native_libraries.hb_ot_collect_lookups(face, tag, nil, nil, &default_features[0], lookups)
+    idx: u32 = 4294967295
+    for native_libraries.hb_set_next(lookups, &idx) != 0 {
+      native_libraries.hb_ot_collect_glyphs(face, tag, idx, glyphs, glyphs, glyphs, nil)
+    }
+    native_libraries.hb_set_destroy(lookups)
+  }
+  for code in 32..=126 {
+    if (font.ascii_complex[code >> 6] & (#cast(u64, 1) << #cast(u64, code & 63))) != 0 { continue }
+    gid := font.ascii_glyphs[code - 32].id
+    if native_libraries.hb_set_has(glyphs, gid) != 0 {
+      font.ascii_complex[code >> 6] |= (#cast(u64, 1) << #cast(u64, code & 63))
+    }
+  }
+  font.ascii_ready = true
+}
 fn native_shape_size(font: *NativeFont) {
   em := #cast(i32, native_em(font))
   native_libraries.hb.font_set_scale(font.shaped, em * 64, em * 64)
@@ -363,6 +471,7 @@ fn native_shape_size(font: *NativeFont) {
   if shape.len == 1 {
     font.space = #cast(f64, shape[0].x_advance) / 64.0
   }
+  native_ascii_prepare(font, scratch)
 }
 fn native_covered(font: *NativeFont, grapheme: []const u8) bool {
   at: usize = 0
@@ -437,8 +546,68 @@ fn native_bitmap(font: *NativeFont, index: u16) *NativeGlyph {
   page.values[offset] = glyph
   return glyph
 }
+fn native_ascii_eligible(font: *const NativeFont, text: []const u8, wrap: i32) bool {
+  if wrap > 0 || !font.ascii_ready { return false }
+  c0 := font.ascii_complex[0]
+  c1 := font.ascii_complex[1]
+  for b in text {
+    if b < 32 || b > 126 { return false }
+    if b < 64 {
+      if (c0 & (#cast(u64, 1) << #cast(u64, b))) != 0 { return false }
+    } else {
+      if (c1 & (#cast(u64, 1) << #cast(u64, b - 64))) != 0 { return false }
+    }
+  }
+  return true
+}
 fn native_build(arena: *mem.Arena, font: *NativeFont, text: []const u8, wrap: i32) text_layout.Layout!io.IoErr {
-  if !utf8.valid(text) || text.len > 2147483647 { fail .InvalidInput }
+  if text.len > 2147483647 { fail .InvalidInput }
+  if native_ascii_eligible(font, text, wrap) {
+    lh := native_line(font)
+    copied := mem.push_bytes(arena, text.len)
+    if text.len > 0 {
+      _ = slice.copy(copied, text)
+    }
+    glyphs := mem.push_array<text_layout.Glyph>(arena, text.len)
+    lines := mem.push_array<text_layout.Line>(arena, 1)
+    x: f64 = 0.0
+    font_ptr := #cast(rawptr, font)
+    for i in 0..text.len {
+      ag := font.ascii_glyphs[text[i] - 32]
+      glyphs[i] = text_layout.Glyph{
+        id: ag.id,
+        font: font_ptr,
+        start: i,
+        end: i + 1,
+        x: x,
+        y: 0.0,
+        x_offset: ag.x_offset,
+        y_offset: ag.y_offset,
+        advance: ag.advance,
+        rtl: false,
+        hidden: false,
+      }
+      x += ag.advance
+    }
+    lines[0] = text_layout.Line{
+      start: 0,
+      end: text.len,
+      glyph_start: 0,
+      glyph_count: text.len,
+      width: x,
+      y: 0.0,
+      rtl: false,
+    }
+    return text_layout.Layout{
+      text: copied,
+      glyphs: glyphs,
+      lines: lines,
+      width: x,
+      height: lh,
+      line_height: lh,
+    }
+  }
+  if !utf8.valid(text) { fail .InvalidInput }
   return try text_layout.build(arena, text, text_layout.Font{ data: #cast(rawptr, font), select: native_select, line_height: native_line(font), space_advance: font.space }, &native_libraries.hb, &native_libraries.fb, text_layout.Options{ width: wrap, no_wrap: wrap <= 0 })
 }
 fn native_revisions_match(text: *const NativeText, font: *const NativeFont) bool {
@@ -450,28 +619,105 @@ fn native_revisions_match(text: *const NativeText, font: *const NativeFont) bool
   }
   return true
 }
+fn native_aliases(a: []const u8, b: []const u8) bool {
+  if a.len == 0 || b.len == 0 { return false }
+  a0 := #cast(usize, &a[0])
+  a1 := a0 + a.len
+  b0 := #cast(usize, &b[0])
+  b1 := b0 + b.len
+  return a0 < b1 && b0 < a1
+}
+fn native_acquire_owner() *mem.Arena {
+  if native_free_owner_count > 0 {
+    native_free_owner_count -= 1
+    arena := native_free_owners[native_free_owner_count]
+    native_free_owners[native_free_owner_count] = nil
+    return arena
+  }
+  return mem.arena_alloc(512)
+}
+fn native_release_owner(arena: *mem.Arena) {
+  if arena == nil { return }
+  if arena.backing <= 4096 && native_free_owner_count < 64 {
+    mem.arena_reset(arena)
+    native_free_owners[native_free_owner_count] = arena
+    native_free_owner_count += 1
+    return
+  }
+  mem.arena_release(arena)
+}
+fn native_acquire_payload() *mem.Arena {
+  if native_free_payload_count > 0 {
+    native_free_payload_count -= 1
+    arena := native_free_payloads[native_free_payload_count]
+    native_free_payloads[native_free_payload_count] = nil
+    return arena
+  }
+  return mem.arena_alloc(2048)
+}
+fn native_release_payload(arena: *mem.Arena) {
+  if arena == nil { return }
+  if arena.backing <= 65536 && native_free_payload_count < 64 {
+    mem.arena_reset(arena)
+    native_free_payloads[native_free_payload_count] = arena
+    native_free_payload_count += 1
+    return
+  }
+  mem.arena_release(arena)
+}
+fn native_drain_freelists() {
+  for native_free_owner_count > 0 {
+    native_free_owner_count -= 1
+    mem.arena_release(native_free_owners[native_free_owner_count])
+    native_free_owners[native_free_owner_count] = nil
+  }
+  for native_free_payload_count > 0 {
+    native_free_payload_count -= 1
+    mem.arena_release(native_free_payloads[native_free_payload_count])
+    native_free_payloads[native_free_payload_count] = nil
+  }
+}
 fn native_update(text: *NativeText, font: *NativeFont, source: []const u8, wrap: i32) bool {
   if source.len > 2147483647 || wrap < 0 { return false }
   if text.wrap == wrap && native_revisions_match(text, font) && byte_ops.equal(text.layout.text, source) {
     return true
   }
-  if !utf8.valid(source) { return false }
+  ascii_fast := native_ascii_eligible(font, source, wrap)
+  if !ascii_fast && !utf8.valid(source) { return false }
+  // Fast in-place reuse: when source does not alias text.layout.text and
+  // the ASCII fast path cannot fail, reset text.payload directly with zero
+  // spare arena or OS mmap churn.
+  if ascii_fast && text.payload != nil && text.payload.backing <= 65536 && !native_aliases(source, text.layout.text) {
+    mem.arena_reset(text.payload)
+    built := native_build(text.payload, font, source, wrap) catch {
+      return false
+    }
+    text.layout = built
+    text.font = font
+    text.wrap = wrap
+    text.revision = font.revision
+    text.fallback_count = font.fallback_count
+    for i in 0..font.fallback_count {
+      text.fallback_revisions[i] = font.fallbacks[i].revision
+    }
+    return true
+  }
   payload := text.spare
   text.spare = nil
   if payload == nil {
-    payload = mem.arena_alloc(65536)
+    payload = native_acquire_payload()
   } else {
     mem.arena_reset(payload)
   }
   built := native_build(payload, font, source, wrap) catch {
-    mem.arena_release(payload)
+    native_release_payload(payload)
     return false
   }
-  // Keep only one small work arena. Large old layouts are released promptly.
-  if text.payload != nil && text.payload.backing <= 65536 {
+  // Keep only one small work arena when needed; recycle or release old layouts.
+  if text.payload != nil && text.payload.backing <= 65536 && !ascii_fast {
     text.spare = text.payload
   } else {
-    mem.arena_release(text.payload)
+    native_release_payload(text.payload)
   }
   text.payload = payload
   text.layout = built
@@ -546,7 +792,7 @@ fn ttf_destroy(text: rawptr) {
 fn ttf_destroy_engine(_engine: rawptr) {}
 fn native_create(engine: rawptr, handle: rawptr, bytes: *const u8, length: usize) rawptr {
   if engine == nil || handle == nil || (bytes == nil && length != 0) { return nil }
-  owner := mem.arena_alloc(4096)
+  owner := native_acquire_owner()
   text := mem.push<NativeText>(owner)
   text.owner = owner
   text.renderer = engine
@@ -554,8 +800,15 @@ fn native_create(engine: rawptr, handle: rawptr, bytes: *const u8, length: usize
   text.green = 255
   text.blue = 255
   text.alpha = 255
+  native_text_live += 1
   if !native_update(text, #cast(*NativeFont, handle), #slice(bytes, length), 0) {
-    mem.arena_release(owner)
+    native_release_payload(text.payload)
+    native_release_payload(text.spare)
+    native_release_owner(owner)
+    native_text_live -= 1
+    if native_text_live == 0 {
+      native_drain_freelists()
+    }
     return nil
   }
   return #cast(rawptr, text)
@@ -563,10 +816,16 @@ fn native_create(engine: rawptr, handle: rawptr, bytes: *const u8, length: usize
 fn native_destroy(handle: rawptr) {
   if handle == nil { return }
   text := #cast(*NativeText, handle)
-  mem.arena_release(text.payload)
-  mem.arena_release(text.spare)
+  native_release_payload(text.payload)
+  native_release_payload(text.spare)
   owner := text.owner
-  mem.arena_release(owner)
+  native_release_owner(owner)
+  if native_text_live > 0 {
+    native_text_live -= 1
+  }
+  if native_text_live == 0 {
+    native_drain_freelists()
+  }
 }
 fn ttf_set(handle: rawptr, bytes: *const u8, length: usize) bool {
   if handle == nil || (bytes == nil && length != 0) { return false }

@@ -1,46 +1,32 @@
 use "std/thread"
 
-// Loading a large block splits into two parallel passes over its leaves.
-// Workers are raw threads without libc thread state, so they never allocate:
-// the first pass validates UTF-8 and counts each leaf's newlines, the main
-// thread then allocates every newline table, and the second pass fills them.
-// Linking the leaves into a tree stays on the main thread.
+// Loading a large block validates UTF-8 and computes per-leaf sub-block
+// newline counts in ONE fused SWAR pass across worker threads. Workers never
+// allocate: they fill a flat LeafMeta array, and the main thread builds the
+// slab-allocated rope tree directly from it.
 
 // Below this size one thread is faster than starting more.
 const ParallelMinimum: usize = 8388608
 const ParallelWorkers: usize = 16
 const ParallelStack: usize = 65536
 
+struct LeafMeta {
+  lines: u32,
+  sublines: [SubBlocks]u16,
+}
+
 struct LoadJob {
   data: *const u8,
   total: usize,
   first, last: usize,
-  counts: *usize,
-  tables: **u16,
-  fill: bool,
+  meta: *LeafMeta,
   valid: bool,
   // Set for background loads (lazy.dyn), which count finished jobs.
   owner: *LazyLoad,
 }
 fn load_job_run(job: *LoadJob) {
-  if job.fill {
-    for leaf in job.first..job.last {
-      table := #slice(job.tables, job.last)[leaf]
-      if table == nil { continue }
-      low := leaf * LeafLimit
-      length := leaf_length(job.total, leaf)
-      count: usize = 0
-      at: usize = 0
-      for at < length {
-        hit := find_byte(&#slice(job.data, job.total)[low + at], 10, length - at)
-        if hit == nil { break }
-        position := #cast(usize, hit) - #cast(usize, &#slice(job.data, job.total)[low])
-        #slice(table, count + 1)[count] = #cast(u16, position)
-        count += 1
-        at = position + 1
-      }
-    }
-    return
+  for leaf in job.first..job.last {
+    #slice(job.meta, job.last)[leaf] = LeafMeta{}
   }
   // Validate whole characters: skip continuation bytes a previous job's
   // range finishes, and run on past the end to finish the last character.
@@ -56,15 +42,81 @@ fn load_job_run(job: *LoadJob) {
   for high < job.total && (text[high] & 192) == 128 {
     high += 1
   }
-  job.valid = valid(text[low..high])
-  for leaf in job.first..job.last {
-    #slice(job.counts, job.last)[leaf] = rope_newlines_in(&text[leaf * LeafLimit], leaf_length(job.total, leaf))
+  at := low
+  for at < high {
+    leaf_idx := at / LeafLimit
+    sub_idx := (at % LeafLimit) / SubBlock
+    sub_end := (at / SubBlock + 1) * SubBlock
+    if sub_end > high {
+      sub_end = high
+    }
+    sub_nl: usize = 0
+    for at < sub_end {
+      for at < sub_end && (#cast(usize, &text[at]) & 7) != 0 {
+        b := text[at]
+        if b == 0 {
+          job.valid = false
+          return
+        }
+        if b < 128 {
+          if b == 10 {
+            sub_nl += 1
+          }
+          at += 1
+        } else {
+          decoded := utf8.decode(text, at)
+          if !decoded.valid {
+            job.valid = false
+            return
+          }
+          at += decoded.width
+        }
+      }
+      acc: u64 = 0
+      words: usize = 0
+      for words < 31 && at + 8 <= sub_end {
+        word := (#cast(*const u64, &text[at])).*
+        if (word & 0x8080808080808080) == 0 && (#wrapping(word + 0x7f7f7f7f7f7f7f7f) & 0x8080808080808080) == 0x8080808080808080 {
+          x := word ^ 0x0a0a0a0a0a0a0a0a
+          nl_bits := (~#wrapping(x + 0x7f7f7f7f7f7f7f7f)) & 0x8080808080808080
+          acc += nl_bits >> 7
+          at += 8
+          words += 1
+        } else {
+          break
+        }
+      }
+      if acc != 0 {
+        sub_nl += #wrapping(acc * 0x0101010101010101) >> 56
+      }
+      if at < sub_end && words < 31 {
+        b := text[at]
+        if b == 0 {
+          job.valid = false
+          return
+        }
+        if b < 128 {
+          if b == 10 {
+            sub_nl += 1
+          }
+          at += 1
+        } else {
+          decoded := utf8.decode(text, at)
+          if !decoded.valid {
+            job.valid = false
+            return
+          }
+          at += decoded.width
+        }
+      }
+    }
+    if leaf_idx < job.last && sub_nl > 0 {
+      entry := &#slice(job.meta, job.last)[leaf_idx]
+      entry.sublines[sub_idx] += #cast(u16, sub_nl)
+      entry.lines += #cast(u32, sub_nl)
+    }
   }
-}
-fn leaf_length(total: usize, leaf: usize) usize {
-  low := leaf * LeafLimit
-  if total - low < LeafLimit { return total - low }
-  return LeafLimit
+  job.valid = true
 }
 // Threads worth starting for one parallel pass over text.
 pub fn parallel_workers() usize {
@@ -96,66 +148,34 @@ fn load_run(jobs: []LoadJob) {
     }
   }
 }
-// Validate a block's first total bytes and build its tree, using every CPU
-// for large blocks. Fails for text that is not valid UTF-8.
+// Validate a block's first total bytes and build its tree in a single fused
+// pass, using every CPU for large blocks. Fails for invalid UTF-8 / NUL.
 fn rope_load_block(block: *RopeBlock, total: usize) *RopeNode! {
   if total == 0 { return nil }
+  leaves := (total + LeafLimit - 1) / LeafLimit
+  meta := #cast(*LeafMeta, rope_malloc(leaves * #sizeof(LeafMeta)))
+  if meta == nil {
+    #panic("cannot allocate text tables")
+  }
+  defer rope_free(#cast(rawptr, meta))
   workers := load_cpus()
   if workers > ParallelWorkers {
     workers = ParallelWorkers
   }
   if total < ParallelMinimum || workers < 2 {
-    if !valid(#slice(block.bytes, total)) { fail }
-    return rope_from_block(block, total)
+    single := LoadJob{ data: block.bytes, total: total, first: 0, last: leaves, meta: meta }
+    load_job_run(&single)
+    if !single.valid { fail }
+    return rope_build_chunked(block, block.bytes, total, 0, leaves, meta)
   }
-  leaves := (total + LeafLimit - 1) / LeafLimit
-  counts := #cast(*usize, rope_malloc(leaves * #sizeof(usize)))
-  tables := #cast(**u16, rope_malloc(leaves * #sizeof(*u16)))
-  if counts == nil || tables == nil {
-    #panic("cannot allocate text tables")
-  }
-  defer rope_free(#cast(rawptr, counts))
-  defer rope_free(#cast(rawptr, tables))
   storage: [16]LoadJob
   jobs := storage[..workers]
   for index in 0..workers {
-    jobs[index] = LoadJob{ data: block.bytes, total: total, first: leaves * index / workers, last: leaves * (index + 1) / workers, counts: counts, tables: tables }
+    jobs[index] = LoadJob{ data: block.bytes, total: total, first: leaves * index / workers, last: leaves * (index + 1) / workers, meta: meta }
   }
   load_run(jobs)
   for index in 0..workers {
     if !jobs[index].valid { fail }
   }
-  for leaf in 0..leaves {
-    count := #slice(counts, leaves)[leaf]
-    #slice(tables, leaves)[leaf] = nil
-    if count > 0 {
-      #slice(tables, leaves)[leaf] = #cast(*u16, rope_malloc(count * #sizeof(u16)))
-      if #slice(tables, leaves)[leaf] == nil {
-        #panic("cannot allocate text node")
-      }
-    }
-  }
-  for index in 0..workers {
-    jobs[index].fill = true
-  }
-  load_run(jobs)
-  return rope_build_prepared(block, block.bytes, total, 0, leaves, counts, tables)
-}
-// Leaves over data (inside block) of total bytes, LeafLimit each from data.
-fn rope_build_prepared(block: *RopeBlock, data: *const u8, total: usize, first: usize, count: usize, counts: *usize, tables: **u16) *RopeNode {
-  if count == 1 {
-    node := rope_node_alloc()
-    node.left = nil
-    node.right = nil
-    block.refs += 1
-    node.block = block
-    node.data = &#slice(data, total)[first * LeafLimit]
-    node.length = leaf_length(total, first)
-    node.lines = #slice(counts, first + 1)[first]
-    node.newlines = #slice(tables, first + 1)[first]
-    node.height = 1
-    return node
-  }
-  half := count / 2
-  return rope_make(rope_build_prepared(block, data, total, first, half, counts, tables), rope_build_prepared(block, data, total, first + half, count - half, counts, tables))
+  return rope_build_chunked(block, block.bytes, total, 0, leaves, meta)
 }
