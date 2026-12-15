@@ -33,25 +33,24 @@ with tempfile.TemporaryDirectory(prefix='dna-host-environment-') as directory:
     (process / 'process.dyn').write_text('''use "heap/mem"
 use "core/io"
 extern fn invoked "probe_invoked"() i32
-pub fn environment(arena: *mem.Arena, name: []const u8) []u8!io.IoErr {
+pub fn environment(arena: *mem.Arena, name: str) str!io.IoErr {
   _ = name
   mode := invoked()
   if mode == 0 { #panic("rejected name reached allocating wrapper") }
   if mode == 2 { fail io.linux_err(-5) }
   if mode == 3 { fail .NotFound }
   if mode == 4 {
-    empty: []u8
-    return empty
+    return ""
   }
   value := mem.push_bytes(arena, 3)
   value[0] = 97
   value[1] = 98
   value[2] = 99
-  return value
+  return #cast(str, value)
 }
-pub fn arguments(arena: *mem.Arena) [][]const u8!io.IoErr {
+pub fn arguments(arena: *mem.Arena) []str!io.IoErr {
   _ = arena
-  empty: [][]const u8
+  empty: []str
   return empty
 }
 ''')

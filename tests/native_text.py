@@ -19,7 +19,7 @@ pub struct Substring { flags:u32, offset:i32, length:i32, line:i32, cluster:i32,
 fn check(ok:bool) { if !ok { #panic("native text contract") } }
 fn main() {
  path: [4096]u8
- name := "FONT_PATH"
+ name: []const u8 = "FONT_PATH"
  _ = slice.copy(path[..name.len],name)
  font := ttf_open(&path[0],16.0)
  check(font!=nil)
@@ -123,7 +123,7 @@ fn main() {
  check(ttf_wrap(text,30))
  check(ttf_size(text,&width,&height) && height>native_line(#cast(*NativeFont,font)))
  check(ttf_wrap(text,0))
- decomposed := "e\xcc\x81"
+ decomposed: []const u8 = "e\xcc\x81"
  check(ttf_set(text,&decomposed[0],3))
  check(ttf_substring(text,1,&hit) && hit.offset==0 && hit.length==3)
  owned_text:=#cast(*NativeText,text).layout.text

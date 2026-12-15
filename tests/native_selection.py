@@ -58,7 +58,7 @@ fn main(){
  check(init())
  defer quit()
  path: [4096]u8
- name:="FONT_PATH"
+ name: []const u8 = "FONT_PATH"
  _=slice.copy(path[..name.len],name)
  font:=ttf_open(&path[0],32.0)
  check(font!=nil)

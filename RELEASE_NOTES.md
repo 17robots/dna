@@ -1,3 +1,31 @@
+# DNA 0.1.0-preview.40
+
+Experimental preview built with the published Dyn **0.1.0-preview.76** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.40`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 39
+
+- **Dyn preview 76 & `kit v0.10.0`:** Pinned Dyn `0.1.0-preview.76` (verified
+  platform checksums in `mise.toml`) and `kit v0.10.0` in `dyn.dcf`.
+- **C-FFI `cstr` migration:** Eliminated 80+ NUL-terminated `"\0"` string
+  literals across `src/` and `installer/` using Dyn's native `cstr` type while
+  preserving C ABI parity across all 12 targets and Windows cross-object tests.
+- **Non-buffer `str` & ergonomics pass:** Migrated settings, servers, layout,
+  snippets, commands, palette, config, themes, tasks, and LSP callers to `str`
+  + `==`/`case`, adopted one-way `str` → `[]const u8`, `fs.read_text_bounded`,
+  `base64.*_str`, `process.capture_text`, `.{...}` literals, and expression
+  `if`/`case` (keeping `src/buffer/` raw file contents as `[]const u8`).
+
+## Verification
+
+- `just fmt-check`, `just check-targets` (all 12 targets), `just test`,
+  `python3 tests/site.py`, `python3 tests/native_abi.py`, Windows cross-object
+  tests (`frontend_windows.py`, `installer_windows.py`), and
+  `python3 tests/background_worksets.py --expect bounded`: pass with Dyn
+  `0.1.0-preview.76`.
+
 # DNA 0.1.0-preview.39
 
 Experimental preview built with the published Dyn **0.1.0-preview.73** compiler,

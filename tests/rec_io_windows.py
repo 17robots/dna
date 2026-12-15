@@ -41,8 +41,7 @@ fn main() {
   if fd<0 || test_read(fd,&read[0],4)!=3 || read[0]!=78 || read[2]!=87 || rec_close(fd)!=0 { #panic("replacement bytes") }
   if rec_open(&missing[0],0,0)>=0 || rec_errno().*!=2 { #panic("normalized missing error") }
   saved:=rec_errno()
-  environment:[]const u8="DNA_REC_IO_ASCII\0"
-  value:=memory_environment(&environment[0])
+  value:=memory_environment("DNA_REC_IO_ASCII")
   if value==nil || value.*!=49 || saved!=rec_errno() || saved.*!=2 { #panic("thread-local error preservation") }
   bad:[2]u8=[255,0]
   if rec_open(&bad[0],0,0)>=0 { #panic("invalid UTF-8 must fail") }

@@ -204,7 +204,7 @@ with tempfile.TemporaryDirectory(prefix='dna-worksets-') as temporary:
     (directory/'files').mkdir(); (directory/'files/files.dyn').write_text(FILES)
     (directory/'platform').mkdir(); (directory/'platform/platform.dyn').write_text(SYNTHETIC_PLATFORM)
     shutil.copytree(args.source_root/'owned_arena',directory/'owned_arena')
-    (directory/'settings').mkdir(); (directory/'settings/settings.dyn').write_text('pub fn trim(value:[]const u8) []const u8 {return value}')
+    (directory/'settings').mkdir(); (directory/'settings/settings.dyn').write_text('pub fn trim(value:str) str {return value}')
     source = BASE + '\nuse "./platform"\nuse "./settings"\nuse "std/os/linux/sys"\n'
     source += functions(args.source_root/'disk.dyn', ['disk_dirty_slot', 'disk_register', 'disk_process', 'disk_tick'])
     source += '\n' + functions(args.source_root/'syntax.dyn', ['syntax_track', 'syntax_untrack', 'slot_syntax_snapshot_release', 'slot_syntax_release', 'syntax_trim', 'syntax_uses_stream', 'syntax_slot_tick', 'syntax_copy', 'syntax_window_needed', 'syntax_snapshot_boundary', 'syntax_window_tick', 'syntax_visible', 'syntax_tick', 'syntax_waiting', 'filetype_dirty_slot', 'configured_filetype_slot', 'configured_filetypes'])

@@ -1,7 +1,6 @@
 #target(kernel: darwin)
 // macOS PostgreSQL STARTTLS upgrade via pure-Dyn std/db/postgres + std/net/tls13.
 
-use "core/bytes"
 use "core/io"
 use "heap/mem"
 use pgdb "std/db/postgres"
@@ -19,37 +18,33 @@ pub struct TlsSession {
 /// Fails with `.Unsupported` when the server declines TLS, and `.PermissionDenied` when
 /// certificate verification fails or no trust anchors are available.
 pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: str) *TlsSession!io.IoErr {
-  arena := mem.arena_alloc(0)
+  arena := mem.arena_alloc(64 * mem.KiB)
+  errdefer mem.arena_release(arena)
+  roots_arena: *mem.Arena = nil
+  defer if roots_arena != nil { mem.arena_release(roots_arena) }
   roots: []const []const u8
   hostname := sni_host
   if verify != .None {
-    if ca.len > 0 && !bytes.equal(ca, "system") {
-      ca_pem := fs.read_all(arena, ca, 2 * mem.MiB) catch {
-        mem.arena_release(arena)
+    roots_arena = mem.arena_alloc(64 * mem.KiB)
+    if ca.len > 0 && ca != "system" {
+      ca_pem := fs.read_all(roots_arena, ca, 2 * mem.MiB) catch {
         fail .PermissionDenied
       }
-      roots = tls13.load_pem_roots(arena, ca_pem) catch []
+      roots = tls13.load_pem_roots(roots_arena, ca_pem) catch []
     } else {
-      roots = tls13.load_system_roots(arena) catch []
+      roots = tls13.load_system_roots(roots_arena) catch []
     }
-    if roots.len == 0 {
-      mem.arena_release(arena)
-      fail .PermissionDenied
-    }
+    if roots.len == 0 { fail .PermissionDenied }
     if verify == .Chain { hostname = "" }
   }
-  tcfg := tls13.ClientConfig{
+  sess := try pgdb.upgrade_tls(arena, net.connection_reader(conn), net.connection_writer(conn), .{
     hostname: hostname,
     anchors: roots,
     now_unix: time.realtime_now().seconds,
     insecure_skip_verify: verify == .None,
-  }
-  sess := pgdb.upgrade_tls(arena, net.connection_reader(conn), net.connection_writer(conn), tcfg) catch err {
-    mem.arena_release(arena)
-    fail err
-  }
+  })
   s := mem.push<TlsSession>(arena)
-  s.* = TlsSession{ arena: arena, sess: sess }
+  s.* = .{ arena: arena, sess: sess }
   return s
 }
 

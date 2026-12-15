@@ -82,26 +82,21 @@ fn environment_missing(name: []const u8, storage: []u8) bool {
 fn main() {
   if !server_discovery.on_path("dna-fixture-exe --stdio") || !server_discovery.on_path("dna-fixture-cmd --stdio") || !server_discovery.on_path("dna-fixture-exe.exe --stdio") { #panic("Windows PATH, PATHEXT and executable discovery") }
   if server_discovery.on_path("dna-fixture-directory") || server_discovery.on_path("dna-nonexistent-language-server-7ab218") { #panic("server discovery must reject directories and missing commands") }
-  restricted:[]const u8="PATHEXT\0"
-  cmd_only:[]const u8=".CMD\0"
-  extensions:[]const u8=".EXE;.CMD\0"
-  if handoff_setenv(&restricted[0],&cmd_only[0],1)!=0 || server_discovery.on_path("dna-fixture-exe") || !server_discovery.on_path("dna-fixture-cmd") || server_discovery.on_path("dna-fixture-exe.exe") || handoff_setenv(&restricted[0],&extensions[0],1)!=0 { #panic("configured Windows executable extensions") }
+  if handoff_setenv("PATHEXT", ".CMD", 1)!=0 || server_discovery.on_path("dna-fixture-exe") || !server_discovery.on_path("dna-fixture-cmd") || server_discovery.on_path("dna-fixture-exe.exe") || handoff_setenv("PATHEXT", ".EXE;.CMD", 1)!=0 { #panic("configured Windows executable extensions") }
 
-  key := "DNA_FRONTEND_QUALIFICATION\0"
-  first := "session café 日本語\0"
-  second := "changed\0"
-  if handoff_setenv(&key[0], &first[0], 1) != 0 { #panic("Unicode environment set") }
+  first: []const u8 = "session café 日本語"
+  if handoff_setenv("DNA_FRONTEND_QUALIFICATION", "session café 日本語", 1) != 0 { #panic("Unicode environment set") }
   storage: [4096]u8
-  value := host.environment(key[..key.len-1], storage[..]) catch { #panic("Unicode environment read") }
-  if value.len != first.len-1 { #panic("Unicode environment read") }
+  value := host.environment("DNA_FRONTEND_QUALIFICATION", storage[..]) catch { #panic("Unicode environment read") }
+  if value.len != first.len { #panic("Unicode environment read") }
   for at in 0..value.len {
     if value[at] != first[at] { #panic("Unicode environment bytes") }
   }
-  if handoff_setenv(&key[0], &second[0], 0) != 0 { #panic("environment no-overwrite") }
-  value = host.environment(key[..key.len-1], storage[..]) catch { #panic("environment must retain original") }
-  if value.len != first.len-1 { #panic("environment must retain original") }
-  if handoff_unsetenv(&key[0]) != 0 { #panic("environment removal") }
-  if !environment_missing(key[..key.len-1], storage[..]) { #panic("removed environment") }
+  if handoff_setenv("DNA_FRONTEND_QUALIFICATION", "changed", 0) != 0 { #panic("environment no-overwrite") }
+  value = host.environment("DNA_FRONTEND_QUALIFICATION", storage[..]) catch { #panic("environment must retain original") }
+  if value.len != first.len { #panic("environment must retain original") }
+  if handoff_unsetenv("DNA_FRONTEND_QUALIFICATION") != 0 { #panic("environment removal") }
+  if !environment_missing("DNA_FRONTEND_QUALIFICATION", storage[..]) { #panic("removed environment") }
   thread_before := ThreadTime{}
   process_before := ThreadTime{}
   if thread_clock(3, &thread_before) != 0 || thread_clock(2, &process_before) != 0 { #panic("native CPU clocks") }

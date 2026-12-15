@@ -17,7 +17,7 @@ from dyn_path import real_dyn
 SOURCE = r'''use io "core/io"
 use fs "std/fs"
 use loader "std/dynlib"
-fn write_payload(executable:bool, path:[]const u8) {
+fn write_payload(executable:bool, path:str) {
   created:=fs.File{}
   if executable { created=fs.create_private_executable(path) catch { #panic("private output creation") }
   } else { created=fs.create_private(path) catch { #panic("private output creation") } }
@@ -32,12 +32,12 @@ fn write_payload(executable:bool, path:[]const u8) {
   fs.sync(&created) catch { #panic("private PE close") }
   fs.close(&created)
 }
-fn create_exec_fails(path:[]const u8) bool {
+fn create_exec_fails(path:str) bool {
   file:=fs.create_private_executable(path) catch { return true }
   fs.close(&file)
   return false
 }
-fn create_data_fails(path:[]const u8) bool {
+fn create_data_fails(path:str) bool {
   file:=fs.create_private(path) catch { return true }
   fs.close(&file)
   return false

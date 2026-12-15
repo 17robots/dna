@@ -54,7 +54,7 @@ fn check_string(input: []const u8, expected: []const u8) {
 fn check_value(input: []const u8, expected: []const u8) {
   arena := mem.arena_alloc(4096)
   defer mem.arena_release(arena)
-  root := json.parse(arena, input) catch { #panic("invalid test input") }
+  root := json.parse_borrowed_bytes(arena, input) catch { #panic("invalid test input") }
   output: [1024]u8
   for index in 0..output.len { output[index] = 165 }
   if lsp_json_encode(output[..expected.len - 1], root).len != 0 { #panic("short nested output accepted") }
@@ -70,10 +70,10 @@ fn aliased(input: []const u8) {
   if lsp_json_string(output[..64], output[4..4 + input.len]).len != 0 { #panic("alias accepted") }
   if !same(output[..], saved[..]) { #panic("alias modified backing") }
   if lsp_json_string(output[5..64], output[4..4 + input.len]).len != 0 || !same(output[..], saved[..]) { #panic("reverse alias") }
-  value := json.Value{ kind: json.Kind.Number, text: output[4..4 + input.len] }
+  value := json.Value{ kind: json.Kind.Number, text: #cast(str, output[4..4 + input.len]) }
   if lsp_json_encode(output[..64], &value).len != 0 || !same(output[..], saved[..]) { #panic("number alias") }
   value = json.Value{ kind: json.Kind.Object }
-  child := json.Value{ kind: json.Kind.Null, key: output[4..4 + input.len] }
+  child := json.Value{ kind: json.Kind.Null, key: #cast(str, output[4..4 + input.len]) }
   value.first = &child
   if lsp_json_encode(output[..64], &value).len != 0 || !same(output[..], saved[..]) { #panic("key alias") }
 }

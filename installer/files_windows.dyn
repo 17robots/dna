@@ -1,6 +1,5 @@
 #target(kernel: windows)
 #link("dna_native")
-use installer_windows_host "./host"
 use installer_windows_process "std/process"
 use installer_windows_mem "heap/mem"
 use installer_windows_std_fs "std/fs"
@@ -12,16 +11,16 @@ use "std/console"
 use "core/slice"
 
 extern fn installer_windows_temporary "dna_install_temporary"(path: *u8) *u8
-extern fn installer_windows_pointer "dna_language_pointer"(target, path: *const u8) i32
-extern fn installer_windows_read_pointer "dna_language_read_link"(path: *const u8, output: *u8, capacity: usize) isize
-extern fn installer_windows_remove "dna_install_remove_tree"(path: *const u8) i32
-extern fn installer_windows_resolve "dna_language_resolve_directory"(path: *const u8, output: *u8, capacity: usize) isize
+extern fn installer_windows_pointer "dna_language_pointer"(target, path: cstr) i32
+extern fn installer_windows_read_pointer "dna_language_read_link"(path: cstr, output: *u8, capacity: usize) isize
+extern fn installer_windows_remove "dna_install_remove_tree"(path: cstr) i32
+extern fn installer_windows_resolve "dna_language_resolve_directory"(path: cstr, output: *u8, capacity: usize) isize
 struct InstallerWindowsEnvironmentAPI {
   get: fn() *u16,
   free: fn(*u16) i32,
   utf8: fn(u32, u32, *const u16, i32, *u8, i32, rawptr, rawptr) i32,
 }
-struct InstallerWindowsEnvironment { values: [][]const u8, ok: bool }
+struct InstallerWindowsEnvironment { values: []str, ok: bool }
 installer_windows_environment_api: InstallerWindowsEnvironmentAPI
 installer_windows_environment_once: installer_windows_sync.Once
 installer_windows_tools_once: installer_windows_sync.Once
@@ -31,7 +30,7 @@ installer_windows_prefix: [4096]u8
 installer_windows_prelude: [49152]u8
 installer_windows_bash_length: usize
 installer_windows_prelude_length: usize
-fn installer_windows_symbol(library: rawptr, name: []const u8) rawptr {
+fn installer_windows_symbol(library: rawptr, name: str) rawptr {
   result := installer_windows_loader.symbol(library, name) catch {
     #panic("missing Windows installer environment routine")
   }
@@ -56,7 +55,7 @@ fn installer_windows_environment(arena: *installer_windows_mem.Arena) InstallerW
   block := installer_windows_environment_api.get()
   if block == nil { return InstallerWindowsEnvironment{} }
   defer _ = installer_windows_environment_api.free(block)
-  values := installer_windows_mem.push_array<[]const u8>(arena, 4096)
+  values := installer_windows_mem.push_array<str>(arena, 4096)
   count: usize = 0
   at: usize = 0
   for at < 32767 && #slice(block, 32767)[at] != 0 {
@@ -74,7 +73,7 @@ fn installer_windows_environment(arena: *installer_windows_mem.Arena) InstallerW
       text := installer_windows_mem.push_array<u8>(arena, #cast(usize, needed))
       written := installer_windows_environment_api.utf8(65001, 128, &#slice(block, 32767)[at], length, &text[0], needed, nil, nil)
       if written != needed { return InstallerWindowsEnvironment{} }
-      values[count] = text
+      values[count] = #cast(str, text)
       count += 1
     }
     at = end + 1
@@ -82,7 +81,7 @@ fn installer_windows_environment(arena: *installer_windows_mem.Arena) InstallerW
   if at >= 32767 { return InstallerWindowsEnvironment{} }
   return InstallerWindowsEnvironment{ values: values[..count], ok: true }
 }
-fn installer_absolute(path: []const u8) bool {
+fn installer_absolute(path: str) bool {
   if path.len >= 3 && ((path[0] >= 65 && path[0] <= 90) || (path[0] >= 97 && path[0] <= 122)) && path[1] == 58 && (path[2] == 47 || path[2] == 92) {
     return true
   }
@@ -95,23 +94,22 @@ fn installer_absolute(path: []const u8) bool {
   }
   return end > 2 && end + 1 < path.len
 }
-fn installer_windows_setting(name, fallback: []const u8, output: []u8) usize {
-  length: usize = 0
-  found := true
-  value := installer_windows_host.environment(name, output) catch err {
+fn installer_windows_setting(name, fallback: str, output: []u8) usize {
+  arena := installer_windows_mem.arena_alloc(131072)
+  defer installer_windows_mem.arena_release(arena)
+  value := installer_windows_process.environment(arena, name) catch err {
     case err {
       .NotFound => {
         if fallback.len >= output.len { return 0 }
         _ = slice.copy(output, fallback)
-        found = false
         return installer_windows_normalize_setting(output, fallback.len)
       }
       _ => { return 0 }
     }
   }
-  _ = found
-  length = value.len
-  return installer_windows_normalize_setting(output, length)
+  if value.len >= output.len { return 0 }
+  _ = slice.copy(output, value)
+  return installer_windows_normalize_setting(output, value.len)
 }
 fn installer_windows_normalize_setting(output: []u8, initial: usize) usize {
   length := initial
@@ -128,7 +126,7 @@ fn installer_windows_normalize_setting(output: []u8, initial: usize) usize {
   output[length] = 0
   return length
 }
-fn installer_windows_append(output: []u8, used: *usize, text: []const u8) bool {
+fn installer_windows_append(output: []u8, used: *usize, text: str) bool {
   if text.len >= output.len - used.* { return false }
   for byte in text {
     output[used.*] = byte
@@ -137,7 +135,7 @@ fn installer_windows_append(output: []u8, used: *usize, text: []const u8) bool {
   output[used.*] = 0
   return true
 }
-fn installer_windows_quote(output: []u8, used: *usize, text: []const u8) bool {
+fn installer_windows_quote(output: []u8, used: *usize, text: str) bool {
   if !installer_windows_append(output, used, "'") { return false }
   for byte in text {
     if byte == 39 {
@@ -150,19 +148,19 @@ fn installer_windows_quote(output: []u8, used: *usize, text: []const u8) bool {
   }
   return installer_windows_append(output, used, "'")
 }
-fn installer_windows_posix(path: []const u8, output: []u8) []const u8 {
+fn installer_windows_posix(path: str, output: []u8) str {
   used: usize = 0
   if path.len >= 3 && path[1] == 58 {
-    if path.len + 1 >= output.len { return output[..0] }
+    if path.len + 1 >= output.len { return "" }
     output[0] = 47
     output[1] = path[0]
     if output[1] >= 65 && output[1] <= 90 {
       output[1] += 32
     }
     used = 2
-    if !installer_windows_append(output, &used, path[2..]) { return output[..0] }
-  } else if !installer_windows_append(output, &used, path) { return output[..0] }
-  return output[..used]
+    if !installer_windows_append(output, &used, path[2..]) { return "" }
+  } else if !installer_windows_append(output, &used, path) { return "" }
+  return #cast(str, output[..used])
 }
 fn installer_windows_tools_prepare() {
   if installer_windows_sync.once_begin(&installer_windows_tools_once) {
@@ -172,9 +170,8 @@ fn installer_windows_tools_prepare() {
 }
 fn installer_windows_tools_configure() bool {
   prefix_length := installer_windows_setting("DNA_WINDOWS_PREFIX", "C:/msys64/ucrt64", installer_windows_prefix[..])
-  if prefix_length == 0 || !installer_absolute(installer_windows_prefix[..prefix_length]) {
-    return false
-  }
+  prefix_path := #cast(str, installer_windows_prefix[..prefix_length])
+  if prefix_length == 0 || !installer_absolute(prefix_path) { return false }
   parent := prefix_length
   for parent > 0 && installer_windows_prefix[parent - 1] != 47 {
     parent -= 1
@@ -182,14 +179,15 @@ fn installer_windows_tools_configure() bool {
   if parent == 0 { return false }
   fallback: [4096]u8
   fallback_length: usize = 0
-  if !installer_windows_append(fallback[..], &fallback_length, installer_windows_prefix[..parent]) || !installer_windows_append(fallback[..], &fallback_length, "usr/bin/bash.exe") {
+  if !installer_windows_append(fallback[..], &fallback_length, #cast(str, installer_windows_prefix[..parent])) || !installer_windows_append(fallback[..], &fallback_length, "usr/bin/bash.exe") {
     return false
   }
-  installer_windows_bash_length = installer_windows_setting("DNA_WINDOWS_BASH", fallback[..fallback_length], installer_windows_bash[..])
-  if installer_windows_bash_length == 0 || !installer_absolute(installer_windows_bash[..installer_windows_bash_length]) || !installer_windows_std_fs.is_executable(installer_windows_bash[..installer_windows_bash_length]) {
+  installer_windows_bash_length = installer_windows_setting("DNA_WINDOWS_BASH", #cast(str, fallback[..fallback_length]), installer_windows_bash[..])
+  bash_path := #cast(str, installer_windows_bash[..installer_windows_bash_length])
+  if installer_windows_bash_length == 0 || !installer_absolute(bash_path) || !installer_windows_std_fs.is_executable(bash_path) {
     return false
   }
-  directory := installer_windows_std_fs.metadata(installer_windows_prefix[..prefix_length]) catch {
+  directory := installer_windows_std_fs.metadata(prefix_path) catch {
     return false
   }
   if (directory.mode & 61440) != 16384 { return false }
@@ -200,8 +198,8 @@ fn installer_windows_tools_configure() bool {
   if bash_directory == 0 { return false }
   native_prefix: [4096]u8
   native_bash: [4096]u8
-  posix_prefix := installer_windows_posix(installer_windows_prefix[..prefix_length], native_prefix[..])
-  posix_bash := installer_windows_posix(installer_windows_bash[..bash_directory - 1], native_bash[..])
+  posix_prefix := installer_windows_posix(prefix_path, native_prefix[..])
+  posix_bash := installer_windows_posix(#cast(str, installer_windows_bash[..bash_directory - 1]), native_bash[..])
   if posix_prefix.len == 0 || posix_bash.len == 0 { return false }
   prelude := installer_windows_prelude[..]
   used: usize = 0
@@ -211,19 +209,18 @@ fn installer_windows_tools_configure() bool {
   installer_windows_prelude_length = used
   return true
 }
-fn installer_shell_tools() []const u8 {
+fn installer_shell_tools() str {
   installer_windows_tools_prepare()
-  return installer_windows_prelude[..installer_windows_prelude_length]
+  return #cast(str, installer_windows_prelude[..installer_windows_prelude_length])
 }
-fn system(command: *const u8) i32 {
+fn system(command: cstr) i32 {
   installer_windows_tools_prepare()
   if !installer_windows_tools_ready {
     console.eprintln("dna-language: Windows installer requires MSYS2 UCRT64 and its bash.exe; check DNA_WINDOWS_PREFIX and DNA_WINDOWS_BASH")
     return -1
   }
   if command == nil { return -1 }
-  length := installer_windows_c.string_length(command, 32767)
-  if length >= 32767 { return -1 }
+  command_text := installer_windows_c.str_from_cstr(command, 32767) catch { return -1 }
   arena := installer_windows_mem.arena_alloc(1048576)
   defer installer_windows_mem.arena_release(arena)
   inherited := installer_windows_environment(arena)
@@ -231,7 +228,7 @@ fn system(command: *const u8) i32 {
     console.eprintln("dna-language: cannot preserve the bounded Windows environment")
     return -1
   }
-  arguments: [5][]const u8 = [installer_windows_bash[..installer_windows_bash_length], "--noprofile", "--norc", "-c", #slice(command, length)]
+  arguments: [5]str = [#cast(str, installer_windows_bash[..installer_windows_bash_length]), "--noprofile", "--norc", "-c", command_text]
   child := installer_windows_process.spawn(arena, arguments[0], arguments[..], installer_windows_process.Options{ environment: inherited.values }) catch {
     console.eprintln("dna-language: cannot start configured MSYS2 bash.exe")
     return -1
@@ -256,56 +253,63 @@ fn system(command: *const u8) i32 {
   return #cast(i32, result.code)
 }
 fn installer_directory(output: []u8) usize {
-  length := installer_windows_host.current_directory(output)
-  for index in 0..length {
+  if output.len < 2 { return 0 }
+  output[0] = 0
+  arena := installer_windows_mem.arena_alloc(65536)
+  defer installer_windows_mem.arena_release(arena)
+  cwd := installer_windows_process.current_directory(arena) catch { return 0 }
+  if cwd.len == 0 || cwd.len >= output.len { return 0 }
+  _ = slice.copy(output, cwd)
+  output[cwd.len] = 0
+  for index in 0..cwd.len {
     if output[index] == 92 {
       output[index] = 47
     }
   }
-  return length
+  return cwd.len
 }
 fn temporary(path: *u8) *u8 {
   return installer_windows_temporary(path)
 }
-fn installer_symbolic_link(target, path: []const u8) !installer_windows_io.IoErr {
+fn installer_symbolic_link(target, path: str) !installer_windows_io.IoErr {
   arena := installer_windows_mem.arena_alloc(16384)
   defer installer_windows_mem.arena_release(arena)
-  version := try installer_windows_c.string_from_bytes(arena, target)
-  name := try installer_windows_c.string_from_bytes(arena, path)
+  version := try installer_windows_c.cstr_from_str(arena, target)
+  name := try installer_windows_c.cstr_from_str(arena, path)
   if installer_windows_pointer(version, name) != 1 { fail installer_windows_io.linux_err(-5) }
 }
-fn installer_read_link(arena: *installer_windows_mem.Arena, path: []const u8) []u8!installer_windows_io.IoErr {
-  name := try installer_windows_c.string_from_bytes(arena, path)
+fn installer_read_link(arena: *installer_windows_mem.Arena, path: str) str!installer_windows_io.IoErr {
+  name := try installer_windows_c.cstr_from_str(arena, path)
   output := installer_windows_mem.push_array<u8>(arena, 4096)
   count := installer_windows_read_pointer(name, &output[0], output.len)
   if count < 0 { fail installer_windows_io.linux_err(count) }
   if count == 0 || count >= 4096 { fail .Capacity }
-  return output[..#cast(usize, count)]
+  return #cast(str, output[..#cast(usize, count)])
 }
-fn installer_remove_tree(path: []const u8) !installer_windows_io.IoErr {
+fn installer_remove_tree(path: str) !installer_windows_io.IoErr {
   arena := installer_windows_mem.arena_alloc(8192)
   defer installer_windows_mem.arena_release(arena)
-  name := try installer_windows_c.string_from_bytes(arena, path)
+  name := try installer_windows_c.cstr_from_str(arena, path)
   if installer_windows_remove(name) != 1 { fail installer_windows_io.linux_err(-5) }
 }
-fn installer_package_path(path: []const u8, storage: []u8) []const u8 {
+fn installer_package_path(path: str, storage: []u8) str {
   if storage.len == 0 { return "" }
   arena := installer_windows_mem.arena_alloc(8192)
   defer installer_windows_mem.arena_release(arena)
-  name := installer_windows_c.string_from_bytes(arena, path) catch {
+  name := installer_windows_c.cstr_from_str(arena, path) catch {
     storage[0] = 0
-    return storage[..0]
+    return ""
   }
   count := installer_windows_resolve(name, &storage[0], storage.len)
   if count <= 0 || #cast(usize, count) >= storage.len {
     storage[0] = 0
-    return storage[..0]
+    return ""
   }
-  return storage[..#cast(usize, count)]
+  return #cast(str, storage[..#cast(usize, count)])
 }
 // npm's node_modules/.bin shims have no extension and run through bash, so
 // any regular file counts, unlike std's PATHEXT rule.
-fn installer_executable(path: []const u8) bool {
+fn installer_executable(path: str) bool {
   info := installer_windows_std_fs.metadata(path) catch { return false }
   return (info.mode & 61440) == 32768
 }

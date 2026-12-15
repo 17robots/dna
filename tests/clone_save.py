@@ -50,7 +50,7 @@ fn test_mutate_once() {
     probe_mutate(test_origin)
   }
 }
-fn test_clone(source: *fs.File, path: []const u8, scratch: []u8) fs.File!io.IoErr {
+fn test_clone(source: *fs.File, path: str, scratch: []u8) fs.File!io.IoErr {
   test_clones += 1
   test_origin = source.descriptor
   if probe_mode() == 1 { fail .Unsupported }
@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix='dna-clone-save-') as directory:
     source = files_path.read_text()
     for old, new in (('job.same && dna_fs.WholeFileClones', 'job.same'),
                      ('Mapper{ map: dna_fs.map_file, unmap: dna_fs.unmap_file }', 'Mapper{ map: test_map, unmap: test_unmap }'),
-                     ('fs.clone_file(&origin, temporary, scratch)', 'test_clone(&origin, temporary, scratch)'),
+                     ('fs.clone_file(&origin, #cast(str, temporary), scratch)', 'test_clone(&origin, #cast(str, temporary), scratch)'),
                      ('fs.write(file, source.bytes)', 'test_write(file, source.bytes)'),
                      ('fs.seek(file, #cast(isize, next), 0)', 'test_seek(file, #cast(isize, next), 0)'),
                      ('fs.copy_range(&origin,', 'test_copy_range(&origin,'),

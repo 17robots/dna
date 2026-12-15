@@ -224,14 +224,8 @@ fn main() {
   // Leave the restored console attached for the handoff child, exactly as the
   // real frontend switch does after terminating its TUI ownership.
   executable:=tty_executable_path()
-  child:[]const u8="--child\0"
-  empty:[]const u8="\0"
-  spaced:[]const u8="space value\0"
-  quoted:[]const u8="quote\"slash\\\0"
-  unicode:[]const u8="日本語\0"
-  arguments:[7]*const u8=[executable,&child[0],&empty[0],&spaced[0],&quoted[0],&unicode[0],nil]
-  session:[]const u8="session café 日本語\0"
-  if !tty_handoff_host(executable,&arguments[0],&session[0]) { #panic("frontend handoff") }
+  arguments:[7]cstr=[executable,"--child","","space value","quote\"slash\\","日本語",nil]
+  if !tty_handoff_host(executable,&arguments[0],"session café 日本語") { #panic("frontend handoff") }
   parent_value:[128]u8
   parent_environment:=win_io_host.environment("DNA_HANDOFF",parent_value[..]) catch { #panic("parent handoff environment") }
   expect_bytes(parent_environment,"parent value")

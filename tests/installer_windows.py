@@ -16,10 +16,10 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from dyn_path import real_dyn
 
 FIXTURE = r'''use "core/io"
-pub fn test_system(command:*const u8) i32 { return system(command) }
+pub fn test_system(command:cstr) i32 { return system(command) }
 pub fn test_directory(output:*u8,capacity:usize) usize { return installer_directory(#slice(output, capacity)) }
 pub fn test_absolute(path:*const u8) i32 {
-  if installer_absolute(#slice(path, installer_windows_c.string_length(path,4096))) { return 1 }
+  if installer_absolute(#cast(str, #slice(path, installer_windows_c.string_length(path,4096)))) { return 1 }
   return 0
 }
 pub fn test_tools(output:*u8,capacity:usize) usize {
@@ -32,13 +32,13 @@ pub fn test_tools(output:*u8,capacity:usize) usize {
 pub fn test_temporary(path:*u8) i32 { if temporary(path)!=nil { return 1 }
   return 0 }
 pub fn test_pointer(target,path:*const u8) i32 {
-  installer_symbolic_link(#slice(target, installer_windows_c.string_length(target,4096)),#slice(path, installer_windows_c.string_length(path,4096))) catch { return 0 }
+  installer_symbolic_link(#cast(str, #slice(target, installer_windows_c.string_length(target,4096))),#cast(str, #slice(path, installer_windows_c.string_length(path,4096)))) catch { return 0 }
   return 1
 }
 pub fn test_read(path:*const u8,output:*u8,capacity:usize) isize {
   arena:=installer_windows_mem.arena_alloc(16384)
   defer installer_windows_mem.arena_release(arena)
-  read:=installer_read_link(arena,#slice(path, installer_windows_c.string_length(path,4096))) catch err {
+  read:=installer_read_link(arena,#cast(str, #slice(path, installer_windows_c.string_length(path,4096)))) catch err {
     case err {
       .NotFound => { return -2 }
       .Capacity => { return -28 }
@@ -53,14 +53,14 @@ pub fn test_read(path:*const u8,output:*u8,capacity:usize) isize {
   return #cast(isize,read.len)
 }
 pub fn test_resolve(path:*const u8,output:*u8,capacity:usize) usize {
-  return (installer_package_path(#slice(path, installer_windows_c.string_length(path,4096)),#slice(output, capacity))).len
+  return (installer_package_path(#cast(str, #slice(path, installer_windows_c.string_length(path,4096))),#slice(output, capacity))).len
 }
 pub fn test_remove(path:*const u8) i32 {
-  installer_remove_tree(#slice(path, installer_windows_c.string_length(path,4096))) catch { return 0 }
+  installer_remove_tree(#cast(str, #slice(path, installer_windows_c.string_length(path,4096)))) catch { return 0 }
   return 1
 }
 pub fn test_executable(path:*const u8) i32 {
-  if installer_executable(#slice(path, installer_windows_c.string_length(path,4096))) { return 1 }
+  if installer_executable(#cast(str, #slice(path, installer_windows_c.string_length(path,4096)))) { return 1 }
   return 0
 }
 fn main() {}
