@@ -12,7 +12,7 @@ struct NativePicker {
   generation: atomic.AtomicU64,
   root: [4096]u8,
   published: u64,
-  count, visited: usize,
+  count, visited, published_used: usize,
   flags: u32,
   watch: *DiskDirectoryWatch,
   names: []u8,
@@ -302,6 +302,7 @@ fn picker_publish(scan: *PickerScan, complete: bool) {
   if !picker_cancelled(scan) {
     worker.count = scan.count
     worker.visited = scan.visited
+    worker.published_used = scan.used
     worker.flags = scan.flags
     if !complete {
       worker.flags |= 8
@@ -345,7 +346,10 @@ fn picker_directory(scan: *PickerScan, queue: *PickerQueue, path: *const u8, rel
     return
   }
   defer _ = install_closedir(directory)
-  picker_ignore_load_at(&scan.ignore, search_dirfd(directory), #slice(relative, string_length(relative)))
+  prefix_length := string_length(relative)
+  path_length := string_length(path)
+  dir_fd := search_dirfd(directory)
+  picker_ignore_load_at(&scan.ignore, dir_fd, #slice(relative, prefix_length))
   for !picker_cancelled(scan) && scan.visited < PickerVisitLimit {
     entry := install_readdir(directory)
     if entry == nil { return }
@@ -354,8 +358,6 @@ fn picker_directory(scan: *PickerScan, queue: *PickerQueue, path: *const u8, rel
     if !search_valid_name(name) { continue }
     if name.* == 46 && !picker_allowed_dotfile(name) { continue }
     name_length := string_length(name)
-    prefix_length := string_length(relative)
-    path_length := string_length(path)
     if prefix_length + name_length >= 512 || path_length + name_length + 2 >= 4096 {
       scan.flags |= 1
       continue
@@ -374,7 +376,7 @@ fn picker_directory(scan: *PickerScan, queue: *PickerQueue, path: *const u8, rel
     } else {
       info := InstallStat{}
       // Match the existing picker policy: follow links, bounded by depth/visits.
-      if install_fstatat(search_dirfd(directory), name, &info, 0) != 0 {
+      if install_fstatat(dir_fd, name, &info, 0) != 0 {
         scan.flags |= 2
         continue
       }
@@ -540,11 +542,79 @@ pub fn dna_picker_row(worker: *NativePicker, request_generation: u64, index: usi
   if atomic.load_u64(&worker.generation, atomic.SeqCst) != request_generation || worker.published != request_generation || index >= worker.count {
     return 0
   }
-  row := &worker.names[worker.offsets[index]]
-  length := string_length(row)
+  start := worker.offsets[index]
+  end := worker.published_used
+  if index + 1 < worker.count {
+    end = worker.offsets[index + 1]
+  }
+  length: usize = 0
+  if end > start {
+    length = end - start - 1
+  }
   if length >= capacity { return 0 }
-  _ = copy(output, row, length + 1)
+  _ = copy(output, &worker.names[start], length + 1)
   return length
+}
+pub fn dna_picker_rows(
+  worker: *NativePicker,
+  request_generation: u64,
+  start_index: usize,
+  max_count: usize,
+  names_out: *u8,
+  names_capacity: usize,
+  names_used_out: *usize,
+  offsets_out: *usize,
+  dest_base: usize,
+) usize {
+  if names_used_out != nil {
+    names_used_out.* = 0
+  }
+  if worker == nil || max_count == 0 || names_capacity == 0 || names_out == nil || offsets_out == nil {
+    return 0
+  }
+  dna_mutex_lock(worker.lock)
+  defer dna_mutex_unlock(worker.lock)
+  if atomic.load_u64(&worker.generation, atomic.SeqCst) != request_generation || worker.published != request_generation || start_index >= worker.count {
+    return 0
+  }
+  limit := start_index + max_count
+  if limit > worker.count {
+    limit = worker.count
+  }
+  base_off := worker.offsets[start_index]
+  // Binary search for the largest prefix [start_index..lo) whose packed bytes fit in names_capacity.
+  lo := start_index
+  hi := limit
+  for lo < hi {
+    mid := lo + (hi - lo + 1) / 2
+    end_off := worker.published_used
+    if mid < worker.count {
+      end_off = worker.offsets[mid]
+    }
+    if end_off >= base_off && end_off - base_off <= names_capacity {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  take := lo - start_index
+  if take == 0 { return 0 }
+  end_off := worker.published_used
+  if lo < worker.count {
+    end_off = worker.offsets[lo]
+  }
+  total_bytes := end_off - base_off
+  if total_bytes > 0 {
+    _ = copy(names_out, &worker.names[base_off], total_bytes)
+  }
+  out_offsets := #slice(offsets_out, take)
+  for i in 0..take {
+    out_offsets[i] = dest_base + (worker.offsets[start_index + i] - base_off)
+  }
+  if names_used_out != nil {
+    names_used_out.* = total_bytes
+  }
+  return take
 }
 pub fn dna_picker_changed(worker: *NativePicker) i32 {
   if worker == nil { return 0 }

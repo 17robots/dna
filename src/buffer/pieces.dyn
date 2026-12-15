@@ -61,73 +61,116 @@ fn saved_leaf_find(leaves: []const SavedLeaf, address: usize) *const SavedLeaf {
   if address >= found.address + found.length { return nil }
   return found
 }
+fn rope_leaf_count(root: *const RopeNode) usize {
+  if root == nil { return 0 }
+  stack: [128]*const RopeNode
+  top: usize = 1
+  stack[0] = root
+  count: usize = 0
+  for top > 0 {
+    top -= 1
+    node := stack[top]
+    if node.height == 0 {
+      count += 1
+    } else {
+      branch := #cast(*const RopeBranch, node)
+      i := #cast(usize, node.count)
+      for i > 0 {
+        i -= 1
+        stack[top] = branch.children[i]
+        top += 1
+      }
+    }
+  }
+  return count
+}
+struct LiteralRun { data: *const u8, length: usize }
 // Describe the document against its saved text, in arena. Fails (ok false)
 // when literal bytes would exceed limit or the arena runs out.
 pub fn saved_pieces(document: *const Document, arena: *mem.Arena, limit: usize) PieceList {
-  saved_count: usize = 0
-  at: usize = 0
-  for at < document.saved_length {
-    run := rope_run(document.saved_root, at)
-    saved_count += 1
-    at = run.high
-  }
-  current_count: usize = 0
-  at = 0
-  for at < document.length {
-    run := rope_run(document.root, at)
-    current_count += 1
-    at = run.high
-  }
-  needed := (saved_count + 1) * #sizeof(SavedLeaf) + (current_count + 1) * #sizeof(Piece) + 16
+  saved_count := rope_leaf_count(document.saved_root)
+  current_count := rope_leaf_count(document.root)
+  needed := (saved_count + 1) * #sizeof(SavedLeaf) + (current_count + 1) * (#sizeof(Piece) + #sizeof(LiteralRun)) + 32
   if mem.arena_room(arena) < needed { return PieceList{} }
   leaves := mem.push_array<SavedLeaf>(arena, saved_count + 1)[..saved_count]
   pieces := mem.push_array<Piece>(arena, current_count + 1)
-  at = 0
-  for index in 0..saved_count {
-    run := rope_run(document.saved_root, at)
-    leaves[index] = SavedLeaf{ address: #cast(usize, run.data), length: run.high - run.low, offset: run.low }
-    at = run.high
+  lit_runs := mem.push_array<LiteralRun>(arena, current_count + 1)
+  // Collect saved leaves in document order via iterative in-order walk.
+  if document.saved_root != nil {
+    stack: [128]*const RopeNode
+    top: usize = 1
+    stack[0] = document.saved_root
+    idx: usize = 0
+    offset: usize = 0
+    for top > 0 {
+      top -= 1
+      node := stack[top]
+      if node.height == 0 {
+        leaf := #cast(*const RopeLeaf, node)
+        leaves[idx] = SavedLeaf{ address: #cast(usize, leaf.data), length: node.length, offset: offset }
+        idx += 1
+        offset += node.length
+      } else {
+        branch := #cast(*const RopeBranch, node)
+        i := #cast(usize, node.count)
+        for i > 0 {
+          i -= 1
+          stack[top] = branch.children[i]
+          top += 1
+        }
+      }
+    }
   }
   saved_leaves_sort(leaves)
-  // First pass: classify runs and total the literal bytes.
+  // Single pass over current leaves: classify runs, total literal bytes, and record literal slices.
   count: usize = 0
+  lit_count: usize = 0
   literal_total: usize = 0
-  at = 0
-  for at < document.length {
-    run := rope_run(document.root, at)
-    length := run.high - run.low
-    address := #cast(usize, run.data)
-    found := saved_leaf_find(leaves, address)
-    piece := Piece{ literal: true, offset: literal_total, length: length }
-    if found != nil && address + length <= found.address + found.length {
-      piece = Piece{ offset: found.offset + (address - found.address), length: length }
-    } else {
-      literal_total += length
+  if document.root != nil {
+    stack: [128]*const RopeNode
+    top: usize = 1
+    stack[0] = document.root
+    for top > 0 {
+      top -= 1
+      node := stack[top]
+      if node.height == 0 {
+        leaf := #cast(*const RopeLeaf, node)
+        length := node.length
+        address := #cast(usize, leaf.data)
+        found := saved_leaf_find(leaves, address)
+        piece := Piece{ literal: true, offset: literal_total, length: length }
+        if found != nil && address + length <= found.address + found.length {
+          piece = Piece{ offset: found.offset + (address - found.address), length: length }
+        } else {
+          lit_runs[lit_count] = LiteralRun{ data: leaf.data, length: length }
+          lit_count += 1
+          literal_total += length
+        }
+        // Merge with a previous piece it continues.
+        if count > 0 && pieces[count - 1].literal == piece.literal && pieces[count - 1].offset + pieces[count - 1].length == piece.offset {
+          pieces[count - 1].length += piece.length
+        } else {
+          pieces[count] = piece
+          count += 1
+        }
+      } else {
+        branch := #cast(*const RopeBranch, node)
+        i := #cast(usize, node.count)
+        for i > 0 {
+          i -= 1
+          stack[top] = branch.children[i]
+          top += 1
+        }
+      }
     }
-    // Merge with a previous piece it continues.
-    if count > 0 && pieces[count - 1].literal == piece.literal && pieces[count - 1].offset + pieces[count - 1].length == piece.offset {
-      pieces[count - 1].length += piece.length
-    } else {
-      pieces[count] = piece
-      count += 1
-    }
-    at = run.high
   }
   if literal_total > limit || mem.arena_room(arena) < literal_total + 1 { return PieceList{} }
   literals := mem.push_bytes(arena, literal_total + 1)[..literal_total]
-  // Second pass: copy the literal bytes, in document order.
   written: usize = 0
-  at = 0
-  for at < document.length {
-    run := rope_run(document.root, at)
-    length := run.high - run.low
-    address := #cast(usize, run.data)
-    found := saved_leaf_find(leaves, address)
-    if found == nil || address + length > found.address + found.length {
-      _ = copy_bytes(&literals[written], run.data, length)
-      written += length
-    }
-    at = run.high
+  for i in 0..lit_count {
+    run := lit_runs[i]
+    _ = copy_bytes(&literals[written], run.data, run.length)
+    written += run.length
   }
   return PieceList{ pieces: pieces[..count], literals: literals, valid: true }
 }

@@ -30,7 +30,8 @@ pub struct Snapshot {
   cursor: usize,
   anchor: usize,
   root: *RopeNode,
-  secondary: SelectionSet,
+  // Out-of-line so normal single-cursor snapshots do not reserve 504 B inline.
+  secondary: *SelectionSet,
   // Explorer buffers track stable row offsets; normal documents leave this nil
   // so undo history does not reserve or copy 8 KiB per snapshot.
   rows: *RowAnchors,
@@ -66,12 +67,13 @@ pub struct Document {
   view_count: usize,
   secondary: SelectionSet,
   length, cursor, anchor, saved_length, history_count, history_at, line_count, goal_column, goal_cursor, goal_anchor: usize,
-  history: [HistoryCapacity]Snapshot,
+  history: []Snapshot,
   saved_epoch, checkpoint_revision, revision, goal_revision: u64,
   marks: [MarkCount]usize,
   // Bit k set: Vim mark 'a' + k holds a position in marks[NamedMarkBase + k].
   named_marks: u32,
-  rows, saved_rows: RowAnchors,
+  rows: RowAnchors,
+  saved_rows: *RowAnchors,
 }
 
 // The document borrows the context until cleared or its owner releases it.
@@ -201,12 +203,75 @@ fn same_rows_ptr(a: *const RowAnchors, b: *const RowAnchors) bool {
   if b == nil { return a.count == 0 }
   return same_rows(a, b)
 }
+fn secondary_free(slot: **SelectionSet) {
+  if slot.* != nil {
+    rope_free(#cast(rawptr, slot.*))
+    slot.* = nil
+  }
+}
+fn secondary_copy_to(dest: *SelectionSet, source: *const SelectionSet) {
+  if source == nil || source.count == 0 {
+    dest.count = 0
+    return
+  }
+  dest.count = source.count
+  for index in 0..source.count {
+    dest.ranges[index] = source.ranges[index]
+  }
+}
+fn secondary_store(slot: **SelectionSet, source: *const SelectionSet) {
+  if source.count == 0 {
+    secondary_free(slot)
+    return
+  }
+  if slot.* == nil {
+    allocated := #cast(*SelectionSet, rope_malloc(#sizeof(SelectionSet)))
+    if allocated == nil {
+      #panic("cannot allocate secondary selections")
+    }
+    slot.* = allocated
+  }
+  secondary_copy_to(slot.*, source)
+}
+fn history_ensure(document: *Document, need: usize) {
+  if need <= document.history.len { return }
+  cap := document.history.len * 2
+  if cap < 16 {
+    cap = 16
+  }
+  for cap < need {
+    cap *= 2
+  }
+  if cap > HistoryCapacity {
+    cap = HistoryCapacity
+  }
+  allocated := #cast(*Snapshot, rope_malloc(cap * #sizeof(Snapshot)))
+  if allocated == nil {
+    #panic("cannot allocate document history")
+  }
+  next := #slice(allocated, cap)
+  for i in 0..cap {
+    next[i] = Snapshot{}
+  }
+  copy_count := document.history_count
+  if copy_count > document.history.len {
+    copy_count = document.history.len
+  }
+  for i in 0..copy_count {
+    next[i] = document.history[i]
+  }
+  if document.history.len != 0 {
+    rope_free(#cast(rawptr, &document.history[0]))
+  }
+  document.history = next
+}
 fn snapshot(document: *Document, index: usize) {
+  history_ensure(document, index + 1)
   document.checkpoint_revision = document.revision
   document.checkpoint_prefix = document.length
   document.checkpoint_suffix = document.length
   entry := &document.history[index]
-  entry.secondary = document.secondary
+  secondary_store(&entry.secondary, &document.secondary)
   rows_store(&entry.rows, &document.rows)
   entry.length = document.length
   entry.cursor = document.cursor
@@ -217,7 +282,7 @@ fn snapshot(document: *Document, index: usize) {
 }
 fn set_saved(document: *Document) {
   document.saved_epoch += 1
-  rows_copy_to(&document.saved_rows, &document.rows)
+  rows_store(&document.saved_rows, &document.rows)
   document.saved_length = document.length
   retained := rope_retain(document.root)
   rope_release(document.saved_root)
@@ -272,8 +337,10 @@ fn load_root(document: *Document, root: *RopeNode) bool {
   for index in 0..document.history_count {
     rope_release(document.history[index].root)
     document.history[index].root = nil
+    secondary_free(&document.history[index].secondary)
     rows_free(&document.history[index].rows)
   }
+  history_ensure(document, 1)
   document.history_at = 0
   document.history_count = 1
   document.revision += 1
@@ -336,10 +403,10 @@ pub fn dirty_cached(document: *Document) bool {
     document.dirty_cached = true
     document.dirty_scans += 1
   }
-  return document.dirty_text || !same_rows(&document.rows, &document.saved_rows)
+  return document.dirty_text || !same_rows_ptr(&document.rows, document.saved_rows)
 }
 pub fn dirty(document: *const Document) bool {
-  return saved_text_changed(document) || !same_rows(&document.rows, &document.saved_rows)
+  return saved_text_changed(document) || !same_rows_ptr(&document.rows, document.saved_rows)
 }
 fn saved_text_changed(document: *const Document) bool {
   if document.root == document.saved_root { return false }
@@ -359,22 +426,37 @@ pub fn end(document: *const Document) usize {
 }
 // Retained view positions follow edits, including changes applied by undo/redo.
 fn move_marks(document: *Document, low: usize, high: usize, inserted: usize) {
+  length := document.length
+  removed := high - low
+  equal_len := removed == inserted
   for mark in 0..MarkCount {
     offset := document.marks[mark]
-    if offset > document.length {
-      offset = document.length
+    if offset <= low {
+      if offset < high { continue }
+      // offset == low == high: only shifts when inserting at offset.
+      if inserted == 0 { continue }
+      document.marks[mark] = offset + inserted
+      continue
+    }
+    if offset > length {
+      offset = length
     }
     if offset >= high {
-      offset = offset - (high - low) + inserted
-    } else if offset > low {
-      offset = low + inserted
+      if equal_len {
+        if offset != document.marks[mark] {
+          document.marks[mark] = offset
+        }
+      } else {
+        document.marks[mark] = offset - removed + inserted
+      }
+    } else {
+      document.marks[mark] = low + inserted
     }
-    document.marks[mark] = offset
   }
   for selection in 0..document.secondary.count {
     range := &document.secondary.ranges[selection]
-    range.cursor = shifted_mark(range.cursor, low, high, inserted, document.length)
-    range.anchor = shifted_mark(range.anchor, low, high, inserted, document.length)
+    range.cursor = shifted_mark(range.cursor, low, high, inserted, length)
+    range.anchor = shifted_mark(range.anchor, low, high, inserted, length)
   }
 }
 fn shifted_mark(position: usize, low: usize, high: usize, inserted: usize, length: usize) usize {
@@ -439,7 +521,7 @@ pub fn checkpoint(document: *Document) {
   if !checkpoint_changed(document) && same_rows_ptr(&document.rows, entry.rows) {
     entry.cursor = document.cursor
     entry.anchor = document.anchor
-    entry.secondary = document.secondary
+    secondary_store(&entry.secondary, &document.secondary)
     document.checkpoint_revision = document.revision
     document.checkpoint_prefix = document.length
     document.checkpoint_suffix = document.length
@@ -477,21 +559,25 @@ pub fn checkpoint(document: *Document) {
   for discarded in document.history_at + 1..document.history_count {
     rope_release(document.history[discarded].root)
     document.history[discarded].root = nil
+    secondary_free(&document.history[discarded].secondary)
     rows_free(&document.history[discarded].rows)
   }
   document.history_count = document.history_at + 1
   if document.history_count == HistoryCapacity {
     rope_release(document.history[0].root)
+    secondary_free(&document.history[0].secondary)
     rows_free(&document.history[0].rows)
     for shifted in 1..document.history_count {
       document.history[shifted - 1] = document.history[shifted]
     }
     document.history[HistoryCapacity - 1].root = nil
+    document.history[HistoryCapacity - 1].secondary = nil
     document.history[HistoryCapacity - 1].rows = nil
     document.history_count -= 1
   }
   document.history_at = document.history_count
   document.history_count += 1
+  history_ensure(document, document.history_count)
   target := &document.history[document.history_at]
   target.line_positions = false
   target.prefix = prefix
@@ -503,11 +589,13 @@ pub fn checkpoint(document: *Document) {
   // alive. Drop the oldest steps once their changes exceed the budget.
   for document.history_count > 2 && history_bytes(document) > HistoryBudget {
     rope_release(document.history[0].root)
+    secondary_free(&document.history[0].secondary)
     rows_free(&document.history[0].rows)
     for shifted in 1..document.history_count {
       document.history[shifted - 1] = document.history[shifted]
     }
     document.history[document.history_count - 1].root = nil
+    document.history[document.history_count - 1].secondary = nil
     document.history[document.history_count - 1].rows = nil
     document.history_count -= 1
     document.history_at -= 1
@@ -526,7 +614,12 @@ fn restore(document: *Document, delta: *const Snapshot, forward: bool) {
   retained_positions: [MarkCount]TextPosition
   if delta.line_positions {
     for saved_mark in 0..MarkCount {
-      retained_positions[saved_mark] = text_position(document, document.marks[saved_mark])
+      offset := document.marks[saved_mark]
+      if offset == 0 {
+        retained_positions[saved_mark] = TextPosition{}
+      } else {
+        retained_positions[saved_mark] = text_position(document, offset)
+      }
     }
   }
   removed := delta.inserted
@@ -542,7 +635,7 @@ fn restore(document: *Document, delta: *const Snapshot, forward: bool) {
   move_marks(document, low, high, inserted)
   entry := &document.history[document.history_at]
   set_root(document, rope_retain(entry.root))
-  document.secondary = entry.secondary
+  secondary_copy_to(&document.secondary, entry.secondary)
   rows_copy_to(&document.rows, entry.rows)
   document.cursor = entry.cursor
   document.anchor = entry.anchor
@@ -552,7 +645,12 @@ fn restore(document: *Document, delta: *const Snapshot, forward: bool) {
   document.checkpoint_suffix = document.length
   if delta.line_positions {
     for restored_mark in 0..MarkCount {
-      document.marks[restored_mark] = position_offset(document, retained_positions[restored_mark])
+      pos := retained_positions[restored_mark]
+      if pos.row == 0 && pos.column == 0 {
+        document.marks[restored_mark] = 0
+      } else {
+        document.marks[restored_mark] = position_offset(document, pos)
+      }
     }
   }
   notify_changed(document)
@@ -690,24 +788,114 @@ pub fn extend_line_above(document: *Document) {
   document.anchor = high
   document.cursor = low
 }
+fn find_forward_in(document: *const Document, low: usize, high: usize, query: []const u8) isize {
+  if low > high { return -1 }
+  first := query[0]
+  at := low
+  for at <= high {
+    chunk := chunk_at(document, at)
+    if chunk.len == 0 { break }
+    limit := chunk.len
+    if at + limit > high + 1 {
+      limit = high + 1 - at
+    }
+    sub := chunk[..limit]
+    pos: usize = 0
+    for pos < limit {
+      hit := find_byte_in(sub, pos, first)
+      if hit >= limit { break }
+      cand := at + hit
+      if query.len == 1 || rope_equal_bytes(document.root, cand, query) {
+        return #cast(isize, cand)
+      }
+      pos = hit + 1
+    }
+    at += limit
+  }
+  return -1
+}
+fn find_backward_in(document: *const Document, low: usize, high: usize, query: []const u8) isize {
+  if low > high { return -1 }
+  first := query[0]
+  // Walk chunks forward within low..=high or scan backwards chunk by chunk.
+  at := high + 1
+  for at > low {
+    run := rope_run(document.root, at - 1)
+    chunk_start := run.low
+    if chunk_start < low {
+      chunk_start = low
+    }
+    chunk_end := at
+    if chunk_end > run.high {
+      chunk_end = run.high
+    }
+    data := #slice(run.data, run.high - run.low)
+    i := chunk_end - run.low
+    stop := chunk_start - run.low
+    for i > stop {
+      i -= 1
+      if data[i] == first {
+        cand := run.low + i
+        if query.len == 1 || rope_equal_bytes(document.root, cand, query) {
+          return #cast(isize, cand)
+        }
+      }
+    }
+    at = chunk_start
+  }
+  return -1
+}
 pub fn find(document: *Document, query: []const u8, backwards: bool) bool {
   if query.len == 0 || query.len > document.length { return false }
-  base := document.cursor
-  if backwards {
-    base = start(document)
-  }
-  step: usize = 0
-  for step <= document.length + 1 {
-    at := (base + step) % (document.length + 1)
-    if backwards {
-      at = (base + document.length - (step % (document.length + 1))) % (document.length + 1)
+  max_start := document.length - query.len
+  if !backwards {
+    base := document.cursor
+    if base <= max_start {
+      hit := find_forward_in(document, base, max_start, query)
+      if hit >= 0 {
+        pos := #cast(usize, hit)
+        document.anchor = pos
+        document.cursor = pos + query.len
+        return true
+      }
     }
-    if at + query.len <= document.length && equal(range(document, at, at + query.len), query) {
-      document.anchor = at
-      document.cursor = at + query.len
+    if base > 0 {
+      wrap_end := base - 1
+      if wrap_end > max_start {
+        wrap_end = max_start
+      }
+      hit := find_forward_in(document, 0, wrap_end, query)
+      if hit >= 0 {
+        pos := #cast(usize, hit)
+        document.anchor = pos
+        document.cursor = pos + query.len
+        return true
+      }
+    }
+    return false
+  }
+  base := start(document)
+  if base > 0 {
+    hi := base - 1
+    if hi > max_start {
+      hi = max_start
+    }
+    hit := find_backward_in(document, 0, hi, query)
+    if hit >= 0 {
+      pos := #cast(usize, hit)
+      document.anchor = pos
+      document.cursor = pos + query.len
       return true
     }
-    step += 1
+  }
+  if base <= max_start {
+    hit := find_backward_in(document, base, max_start, query)
+    if hit >= 0 {
+      pos := #cast(usize, hit)
+      document.anchor = pos
+      document.cursor = pos + query.len
+      return true
+    }
   }
   return false
 }
@@ -754,8 +942,10 @@ pub fn word(document: *Document, direction: u8, big: bool, extend: bool) {
       at = previous(document, at)
     }
     backward_kind := word_class(document, at, big)
-    for at > 0 && word_class(document, previous(document, at), big) == backward_kind {
-      at = previous(document, at)
+    for at > 0 {
+      prev := previous(document, at)
+      if word_class(document, prev, big) != backward_kind { break }
+      at = prev
     }
   } else {
     for at < document.length && word_class(document, at, big) == 0 {

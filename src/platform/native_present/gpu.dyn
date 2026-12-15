@@ -3,6 +3,7 @@ use "heap/ui"
 // glyph atlas. Popup targets live in framebuffer textures; no window or popup
 // CPU image is retained during normal GPU rendering. Targets store premultiplied
 // alpha so overlapping transparent drawing composes without read/modify/write.
+const GpuVboCapacity: usize = 32768
 pub struct GpuVertex { x, y, u, v, r, g, b, a: f32 }
 struct GlyphSlot { key: u64, x, y, width, height: i32 }
 pub struct Gpu {
@@ -19,10 +20,13 @@ pub struct Gpu {
   framebuffer, window_framebuffer: u32,
   vertices: [6144]GpuVertex,
   count: usize,
+  vbo_cursor: usize,
   texture: u32,
   mask, premultiplied: bool,
   clip: ui.Rect,
   state_ready: bool,
+  scissor_enabled: bool,
+  unpack_ready: bool,
   bound_texture: u32,
   bound_mode: i32,
   bound_width, bound_height: i32,
@@ -42,7 +46,7 @@ pub fn gpu_open(gpu: *Gpu) bool {
   gpu.sub_data = #cast(fn(u32, isize, isize, rawptr), window_api.gl_proc(&name[0]))
   if gpu.sub_data == nil || !gpu_load_framebuffers(gpu) || !healthy(&gpu.api) { return false }
   api := &gpu.api
-  gpu.program = link_program(api, "#version 330 core\nlayout(location=0) in vec2 p;layout(location=1) in vec2 t;layout(location=2) in vec4 c;uniform vec2 viewport;out vec2 uv;out vec4 color;void main(){uv=t;color=c;gl_Position=vec4(p.x/viewport.x*2.-1.,1.-p.y/viewport.y*2.,0.,1.);}", "#version 330 core\nin vec2 uv;in vec4 color;uniform sampler2D image;uniform int mode;out vec4 pixel;void main(){vec4 c=color;vec4 sampleColor=vec4(1.);if(mode!=0){vec2 tc=uv-.5*dFdx(uv)+.5*dFdy(uv);ivec2 at=ivec2(tc*vec2(textureSize(image,0))+vec2(.0001));if(mode==3){at.y=textureSize(image,0).y-1-at.y;}sampleColor=texelFetch(image,at,0);}if(mode==1){c.a=floor(c.a*sampleColor.r*255.+.5)/255.;}else if(mode==2){vec4 t=sampleColor;c.rgb*=t.rgb;c.a=floor(c.a*t.a*255.+.5)/255.;}if(mode==3){pixel=vec4(sampleColor.rgb*color.rgb*color.a,floor(sampleColor.a*color.a*255.+.5)/255.);}else{pixel=vec4(c.rgb*c.a,c.a);}}")
+  gpu.program = link_program(api, "#version 330 core\nlayout(location=0) in vec2 p;layout(location=1) in vec2 t;layout(location=2) in vec4 c;uniform vec2 viewport;out vec2 uv;out vec4 color;void main(){uv=t;color=c;gl_Position=vec4(p.x/viewport.x*2.-1.,1.-p.y/viewport.y*2.,0.,1.);}", "#version 330 core\nin vec2 uv;in vec4 color;uniform sampler2D image;uniform int mode;out vec4 pixel;void main(){if(mode==0||(mode==1&&uv.x<0.)){pixel=vec4(color.rgb*color.a,color.a);return;}vec4 c=color;vec2 tc=uv-.5*dFdx(uv)+.5*dFdy(uv);ivec2 at=ivec2(tc*vec2(textureSize(image,0))+vec2(.0001));if(mode==3){at.y=textureSize(image,0).y-1-at.y;}vec4 sampleColor=texelFetch(image,at,0);if(mode==1){c.a=floor(c.a*sampleColor.r*255.+.5)/255.;pixel=vec4(c.rgb*c.a,c.a);}else if(mode==2){c.rgb*=sampleColor.rgb;c.a=floor(c.a*sampleColor.a*255.+.5)/255.;pixel=vec4(c.rgb*c.a,c.a);}else{pixel=vec4(sampleColor.rgb*color.rgb*color.a,floor(sampleColor.a*color.a*255.+.5)/255.);}}")
   if gpu.program == 0 {
     gpu_close(gpu)
     return false
@@ -60,7 +64,8 @@ pub fn gpu_open(gpu: *Gpu) bool {
   api.gen_textures(1, &gpu.scratch)
   api.bind_vertex_array(gpu.vao)
   api.bind_buffer(gl.ArrayBuffer, gpu.buffer)
-  api.buffer_data(gl.ArrayBuffer, #cast(isize, 6144 * #sizeof(GpuVertex)), nil, gl.DynamicDraw)
+  api.buffer_data(gl.ArrayBuffer, #cast(isize, GpuVboCapacity * #sizeof(GpuVertex)), nil, gl.DynamicDraw)
+  gpu.vbo_cursor = 0
   api.enable_vertex_attribute(0)
   api.enable_vertex_attribute(1)
   api.enable_vertex_attribute(2)
@@ -95,6 +100,7 @@ pub fn gpu_close(gpu: *Gpu) {
   gpu.* = Gpu{}
 }
 fn gpu_unpack(gpu: *Gpu) {
+  if gpu.unpack_ready { return }
   api := &gpu.api
   api.active_texture(gl.Texture0)
   api.bind_sampler(0, 0)
@@ -103,6 +109,7 @@ fn gpu_unpack(gpu: *Gpu) {
   api.pixel_store_i(gl.UnpackRowLength, 0)
   api.pixel_store_i(gl.UnpackSkipRows, 0)
   api.pixel_store_i(gl.UnpackSkipPixels, 0)
+  gpu.unpack_ready = true
 }
 pub fn gpu_texture_setup(gpu: *Gpu, texture: u32) {
   api := &gpu.api
@@ -152,12 +159,17 @@ pub fn gpu_flush(gpu: *Gpu) bool {
     api.blend_equation_separate(gl.FuncAdd, gl.FuncAdd)
     api.blend_func_separate(gl.One, gl.OneMinusSrcAlpha, gl.One, gl.OneMinusSrcAlpha)
     gpu.state_ready = true
+    gpu.scissor_enabled = true
     gpu.bound_texture = gpu.texture
     gpu.bound_mode = mode
     gpu.bound_width = gpu.width
     gpu.bound_height = gpu.height
     gpu.bound_clip = gpu.clip
   } else {
+    if !gpu.scissor_enabled {
+      api.enable(gl.ScissorTest)
+      gpu.scissor_enabled = true
+    }
     if gpu.bound_width != gpu.width || gpu.bound_height != gpu.height {
       api.viewport(0, 0, gpu.width, gpu.height)
       api.uniform_2f(gpu.viewport, #cast(f32, gpu.width), #cast(f32, gpu.height))
@@ -178,10 +190,15 @@ pub fn gpu_flush(gpu: *Gpu) bool {
       gpu.bound_clip = gpu.clip
     }
   }
-  // Orphan the streaming VBO so the driver does not stall waiting on in-flight draws.
-  api.buffer_data(gl.ArrayBuffer, #cast(isize, 6144 * #sizeof(GpuVertex)), nil, gl.DynamicDraw)
-  gpu.sub_data(gl.ArrayBuffer, 0, #cast(isize, gpu.count * #sizeof(GpuVertex)), #cast(rawptr, &gpu.vertices[0]))
-  api.draw_arrays(gl.Triangles, 0, #cast(i32, gpu.count))
+  // Stream into an append-offset ring VBO; orphan only on wraparound so
+  // scissor flushes do not reallocate the entire VBO dozens of times per frame.
+  if gpu.vbo_cursor + gpu.count > GpuVboCapacity {
+    api.buffer_data(gl.ArrayBuffer, #cast(isize, GpuVboCapacity * #sizeof(GpuVertex)), nil, gl.DynamicDraw)
+    gpu.vbo_cursor = 0
+  }
+  gpu.sub_data(gl.ArrayBuffer, #cast(isize, gpu.vbo_cursor * #sizeof(GpuVertex)), #cast(isize, gpu.count * #sizeof(GpuVertex)), #cast(rawptr, &gpu.vertices[0]))
+  api.draw_arrays(gl.Triangles, #cast(i32, gpu.vbo_cursor), #cast(i32, gpu.count))
+  gpu.vbo_cursor += gpu.count
   gpu.count = 0
   return true
 }
@@ -189,13 +206,17 @@ pub fn gpu_clear(gpu: *Gpu, width, height: i32, color: ui.Color) bool {
   if !gpu_flush(gpu) || width <= 0 || height <= 0 { return false }
   gpu.width = width
   gpu.height = height
-  gpu.state_ready = false
-  gpu.api.color_mask(1, 1, 1, 1)
-  gpu.api.disable(gl.ScissorTest)
+  if !gpu.state_ready {
+    gpu.api.color_mask(1, 1, 1, 1)
+  }
+  if !gpu.state_ready || gpu.scissor_enabled {
+    gpu.api.disable(gl.ScissorTest)
+    gpu.scissor_enabled = false
+  }
+  gpu.bound_texture = 0
   alpha := #cast(f32, color.a) / 255.0
   gpu.api.clear_color(#cast(f32, color.r) / 255.0 * alpha, #cast(f32, color.g) / 255.0 * alpha, #cast(f32, color.b) / 255.0 * alpha, alpha)
   gpu.api.clear(gl.ColorBufferBit)
-  gpu.failed = !healthy(&gpu.api)
   return !gpu.failed
 }
 fn gpu_batch(gpu: *Gpu, texture: u32, mask, premultiplied: bool, clip: ui.Rect, needed: usize) bool {
@@ -211,7 +232,7 @@ fn gpu_batch(gpu: *Gpu, texture: u32, mask, premultiplied: bool, clip: ui.Rect, 
 }
 pub fn gpu_triangle(gpu: *Gpu, a, b, c: GpuVertex, clip: ui.Rect) bool {
   if clip.width <= 0 || clip.height <= 0 { return true }
-  white_uv: f32 = 0.5 / 1024.0
+  white_uv: f32 = -1.0
   if !gpu_batch(gpu, gpu.atlas, true, false, clip, 3) { return false }
   va := a
   vb := b
@@ -238,9 +259,9 @@ pub fn gpu_quad(gpu: *Gpu, bounds: ui.Rect, clip: ui.Rect, color: ui.Color, text
   u1 := right
   v1 := bottom
   if batch_texture == 0 && !batch_mask && !batch_premultiplied {
-    // Route solid fills through the 1x1 white texel in the glyph atlas so
-    // backgrounds, cursors and text stay in one batch.
-    white_uv: f32 = 0.5 / 1024.0
+    // Route solid fills through the atlas batch with a negative UV sentinel
+    // so backgrounds, cursors and text stay in one batch without texture sampling.
+    white_uv: f32 = -1.0
     batch_texture = gpu.atlas
     batch_mask = true
     u0 = white_uv
@@ -395,14 +416,15 @@ fn gpu_load_framebuffers(gpu: *Gpu)bool {
   gpu.delete_framebuffers = #cast(fn(i32, *const u32), window_api.gl_proc(&remove[0]))
   return gpu.gen_framebuffers != nil && gpu.bind_framebuffer != nil && gpu.attach_texture != nil && gpu.framebuffer_status != nil && gpu.delete_framebuffers != nil
 }
-pub fn gpu_bind(gpu: *Gpu, framebuffer: u32, width, height: i32)bool {
+pub fn gpu_bind(gpu: *Gpu, framebuffer: u32, width, height: i32) bool {
   if !gpu_flush(gpu) { return false }
   gpu.bind_framebuffer(36160, framebuffer)
-  if !healthy(&gpu.api) { return false }
+  if framebuffer != gpu.window_framebuffer && !healthy(&gpu.api) { return false }
   gpu.framebuffer = framebuffer
   gpu.width = width
   gpu.height = height
-  gpu.state_ready = false
+  gpu.bound_width = -1
+  gpu.bound_clip.width = -1
   return true
 }
 pub fn gpu_target_create(gpu: *Gpu, texture, framebuffer: *u32, pixels: *const u8, width, height: i32)bool {

@@ -10,7 +10,7 @@ const TreeCapacity: usize = 4096
 const TreeNameCapacity: usize = 262144
 const TreeDepthLimit: u16 = 48
 
-struct TreeNode { offset: u32, length: u16, depth: u16, directory: bool, expanded: bool }
+struct TreeNode { offset: u32, length: u16, depth: u16, parent: u16, directory: bool, expanded: bool }
 struct TreeState {
   storage: *mem.Arena,
   nodes: []TreeNode,
@@ -100,18 +100,13 @@ fn tree_relative(tree: *const TreeState, index: usize, output: []u8) []const u8 
   chain: [48]usize
   count: usize = 0
   if index < tree.count && tree.nodes[index].depth > 0 {
-    chain[0] = index
-    count = 1
-    wanted := tree.nodes[index].depth
     probe := index
     // Depth 1 is a child of the root row, which adds nothing to the path.
-    for wanted > 1 && probe > 0 {
-      probe -= 1
-      if tree.nodes[probe].depth == wanted - 1 {
-        chain[count] = probe
-        count += 1
-        wanted -= 1
-      }
+    for count < 48 && tree.nodes[probe].depth > 0 {
+      chain[count] = probe
+      count += 1
+      if tree.nodes[probe].depth <= 1 { break }
+      probe = tree.nodes[probe].parent
     }
   }
   used: usize = 0
@@ -146,6 +141,37 @@ fn tree_before(tree: *const TreeState, a: *const TreeNode, b: *const TreeNode) b
     index += 1
   }
   return left.len < right.len
+}
+fn tree_sift_down(tree: *const TreeState, items: []TreeNode, root: usize, end: usize) {
+  pos := root
+  for {
+    child := pos * 2 + 1
+    if child >= end { break }
+    if child + 1 < end && tree_before(tree, &items[child], &items[child + 1]) {
+      child += 1
+    }
+    if !tree_before(tree, &items[pos], &items[child]) { break }
+    tmp := items[pos]
+    items[pos] = items[child]
+    items[child] = tmp
+    pos = child
+  }
+}
+fn tree_sort(tree: *const TreeState, items: []TreeNode) {
+  if items.len < 2 { return }
+  start := items.len / 2
+  for start > 0 {
+    start -= 1
+    tree_sift_down(tree, items, start, items.len)
+  }
+  end := items.len
+  for end > 1 {
+    end -= 1
+    tmp := items[0]
+    items[0] = items[end]
+    items[end] = tmp
+    tree_sift_down(tree, items, 0, end)
+  }
 }
 // Collapsed folders leave their names behind in `names`. Repack the names
 // of live nodes so repeated fold/unfold does not exhaust the store.
@@ -220,32 +246,34 @@ fn tree_expand(app: *App, parent: usize) {
       info := files.metadata(child[..used]) catch fs.Metadata{}
       is_directory = (info.mode & 61440) == 16384
     }
+    parent_idx: u16 = 0
+    if nested {
+      parent_idx = #cast(u16, parent)
+    }
     offset := tree.names_used
     tree.names_used += copy_text(tree.names[offset..], name)
-    fresh[count] = TreeNode{ offset: #cast(u32, offset), length: #cast(u16, name.len), depth: depth, directory: is_directory }
+    fresh[count] = TreeNode{ offset: #cast(u32, offset), length: #cast(u16, name.len), depth: depth, parent: parent_idx, directory: is_directory }
     count += 1
   }
-  for index in 1..count {
-    moving := fresh[index]
-    position := index
-    for position > 0 && tree_before(tree, &moving, &fresh[position - 1]) {
-      fresh[position] = fresh[position - 1]
-      position -= 1
-    }
-    fresh[position] = moving
-  }
+  tree_sort(tree, fresh[..count])
   at: usize = 0
   if nested {
     at = parent + 1
     tree.nodes[parent].expanded = true
   }
-  _ = slice.move(tree.nodes[at + count..], tree.nodes[at..tree.count])
+  old_count := tree.count
+  _ = slice.move(tree.nodes[at + count..], tree.nodes[at..old_count])
+  for k in at + count..old_count + count {
+    if tree.nodes[k].parent >= at {
+      tree.nodes[k].parent += #cast(u16, count)
+    }
+  }
   _ = slice.copy(tree.nodes[at..], fresh[..count])
   tree.watch_dirty = true
-  if nested && tree.selected >= at && tree.selected < tree.count {
+  if nested && tree.selected >= at && tree.selected < old_count {
     tree.selected += count
   }
-  tree.count += count
+  tree.count = old_count + count
 }
 fn tree_subtree_end(tree: *const TreeState, index: usize) usize {
   end := index + 1
@@ -261,6 +289,11 @@ fn tree_collapse(tree: *TreeState, index: usize) {
   removed := end - index - 1
   _ = slice.move(tree.nodes[end - removed..], tree.nodes[end..tree.count])
   tree.count -= removed
+  for k in index + 1..tree.count {
+    if tree.nodes[k].parent >= end {
+      tree.nodes[k].parent -= #cast(u16, removed)
+    }
+  }
   tree.nodes[index].expanded = false
   tree.watch_dirty = true
   if tree.selected > index && tree.selected < end {
@@ -500,12 +533,7 @@ fn tree_open_split(app: *App, index: usize, vertical: bool) {
 }
 fn tree_parent_index(tree: *const TreeState, index: usize) usize {
   if index >= tree.count || tree.nodes[index].depth == 0 { return TreeCapacity }
-  probe := index
-  for probe > 0 {
-    probe -= 1
-    if tree.nodes[probe].depth < tree.nodes[index].depth { return probe }
-  }
-  return TreeCapacity
+  return tree.nodes[index].parent
 }
 // Search only expanded/visible rows. Keep folders, ordering and file actions
 // intact; matches move selection rather than rebuilding a filtered tree.

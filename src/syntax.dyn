@@ -8,6 +8,8 @@ extern fn syntax_update "dna_syntax_update"(syntax: rawptr, text: *const u8, len
 struct SyntaxChange { revision: u64, low, old_high, high, old_length, row, column: u32 }
 extern fn syntax_update_begin "dna_syntax_update_begin"(syntax: rawptr, length: u32, revision: u64) *u8
 extern fn syntax_update_commit "dna_syntax_update_commit"(syntax: rawptr, length: u32, revision: u64, change: *const SyntaxChange)
+struct SyntaxPoint { row, column: u32 }
+struct SyntaxEdit { start_byte, old_end_byte, new_end_byte: u32, start_point, old_end_point, new_end_point: SyntaxPoint }
 struct SyntaxStream {
   context: rawptr,
   read: fn(rawptr, u32, *u32) *const u8,
@@ -16,6 +18,7 @@ struct SyntaxStream {
   revision, document_revision: u64,
 }
 extern fn syntax_stream "dna_syntax_stream"(syntax: rawptr, request: *const SyntaxStream) i32
+extern fn syntax_stream_edit "dna_syntax_stream_edit"(syntax: rawptr, request: *const SyntaxStream, edit: *const SyntaxEdit, edit_revision: u64, edit_old_length: u32) i32
 extern fn syntax_stream_needed "dna_syntax_stream_needed"(syntax: rawptr, revision: u64) i32
 // Rope reference counts belong to the UI thread. Workers only mark sources
 // done; collection releases snapshots after their last read has finished.
@@ -126,8 +129,15 @@ fn syntax_untrack(slot: *Slot) {
   slot.syntax_next = nil
   slot.syntax_previous = nil
 }
+fn slot_syntax_snapshot_release(slot: *Slot) {
+  if slot.syntax_last_snapshot_valid {
+    buffer.snapshot_release(&slot.syntax_last_snapshot)
+    slot.syntax_last_snapshot_valid = false
+  }
+}
 fn slot_syntax_release(slot: *Slot) {
   syntax_untrack(slot)
+  slot_syntax_snapshot_release(slot)
   if slot.syntax != nil {
     syntax_close(slot.syntax)
     slot.syntax = nil
@@ -189,11 +199,34 @@ fn syntax_trim(app: *App) {
     if count <= 2 { return }
     if syntax_retire(oldest.syntax) == 0 { return }
     syntax_untrack(oldest)
+    slot_syntax_snapshot_release(oldest)
     oldest.syntax = nil
     oldest.syntax_checked = false
     oldest.syntax_revision = 0
     oldest.syntax_used = 0
+    oldest.syntax_window_tag = 0
+    oldest.syntax_shown_tag = 0
+    oldest.syntax_shown_high = 0
   }
+}
+const SyntaxStreamThreshold: usize = 65536
+const SyntaxInjectStreamThreshold: usize = 1048576
+fn syntax_uses_stream(slot: *const Slot) bool {
+  if slot.document == nil { return false }
+  if slot.document.length >= buffer.LargeFile { return true }
+  if slot.document.length < SyntaxStreamThreshold { return false }
+  if slot.document.length < SyntaxInjectStreamThreshold && syntax_real(slot.syntax) {
+    name := syntax_name(slot.syntax)
+    nlen: usize = 0
+    for nlen < 65 && #slice(name, 65)[nlen] != 0 {
+      nlen += 1
+    }
+    lang := #slice(name, nlen)
+    if buffer.equal(lang, "markdown") || buffer.equal(lang, "html") || buffer.equal(lang, "vue") || buffer.equal(lang, "svelte") {
+      return false
+    }
+  }
+  return true
 }
 fn syntax_slot_tick(app: *App, slot: *Slot) bool {
   if slot.document == nil || slot.terminal.handle != nil || (slot.file.length == 0 && slot.filetype_length == 0) {
@@ -209,12 +242,20 @@ fn syntax_slot_tick(app: *App, slot: *Slot) bool {
     slot.syntax_window_tag = 0
     slot.syntax_shown_tag = 0
     slot.syntax_shown_high = 0
+    slot_syntax_snapshot_release(slot)
   }
   syntax_track(app, slot)
   if slot.syntax == nil { return false }
   slot.syntax_used = platform.ticks()
   doc := slot.document
-  if doc.length >= buffer.LargeFile { return syntax_window_tick(slot) }
+  if syntax_uses_stream(slot) { return syntax_window_tick(slot) }
+  if slot.syntax_window_tag != 0 {
+    slot.syntax_window_tag = 0
+    slot.syntax_shown_tag = 0
+    slot.syntax_shown_high = 0
+    slot.syntax_revision = 0
+    slot_syntax_snapshot_release(slot)
+  }
   if slot.syntax_revision == doc.revision { return false }
   change := buffer.changes_since(doc, slot.syntax_revision)
   mapped := change.found && change.old_length < buffer.LargeFile
@@ -276,8 +317,9 @@ fn syntax_colors_ensure(slot: *Slot, needed: usize) bool {
   slot.colors = next
   return true
 }
-// Color output extends beyond the drawn view. Parsing reads the whole snapshot.
-const SyntaxMargin: usize = 524288
+// Color output extends beyond the drawn view. Parsing reads the whole snapshot
+// incrementally via zero-copy rope chunks without duplicating the file text.
+const SyntaxMargin: usize = 16384
 // Parser revisions for windows carry this bit, so they never match a document
 // revision; tree queries use the window tag (syntax_tree_revision).
 const SyntaxWindowBit: u64 = 9223372036854775808
@@ -290,7 +332,12 @@ fn syntax_window_needed(slot: *const Slot) bool {
   return true
 }
 // Largest retained color window while scrolling. Parsing uses the full snapshot.
-const SyntaxWindowLimit: usize = 8388608
+const SyntaxWindowLimit: usize = 262144
+fn syntax_snapshot_boundary(snapshot: *const buffer.TextSnapshot, offset: usize) bool {
+  if offset >= snapshot.length { return true }
+  chunk := buffer.snapshot_chunk(snapshot, offset)
+  return chunk.len > 0 && (chunk[0] & 192) != 128
+}
 fn syntax_window_tick(slot: *Slot) bool {
   doc := slot.document
   if doc.length > 4294967294 { return false }
@@ -321,7 +368,38 @@ fn syntax_window_tick(slot: *Slot) bool {
     source.text = buffer.snapshot_take(doc)
     request := SyntaxStream{ context: #cast(rawptr, source), read: syntax_snapshot_read, done: syntax_snapshot_done,
       length: #cast(u32, doc.length), low: #cast(u32, low), high: #cast(u32, high), revision: tag, document_revision: doc.revision }
-    if syntax_stream(slot.syntax, &request) == 0 {
+    edit := SyntaxEdit{}
+    edit_ptr: *const SyntaxEdit = nil
+    edit_rev: u64 = 0
+    edit_old_len: u32 = 0
+    if slot.syntax_last_snapshot_valid && slot.syntax_last_snapshot.revision != doc.revision {
+      prev := &slot.syntax_last_snapshot
+      change := buffer.changes_since(doc, prev.revision)
+      if change.found && change.old_length == prev.length && change.low <= change.old_high && change.old_high <= prev.length && change.low <= change.high && change.high <= doc.length && prev.length - change.old_high == doc.length - change.high {
+        low_ok := (change.low == doc.length || (buffer.byte_at(doc, change.low) & 192) != 128) && syntax_snapshot_boundary(prev, change.low)
+        high_ok := (change.high == doc.length || (buffer.byte_at(doc, change.high) & 192) != 128) && syntax_snapshot_boundary(prev, change.old_high)
+        if low_ok && high_ok {
+          start_row := buffer.row_at(doc, change.low)
+          start_col := change.low - buffer.row_start(doc, start_row)
+          new_end_row := buffer.row_at(doc, change.high)
+          new_end_col := change.high - buffer.row_start(doc, new_end_row)
+          old_end_row := buffer.snapshot_row_at(prev, change.old_high)
+          old_end_col := change.old_high - buffer.snapshot_row_start(prev, old_end_row)
+          edit = SyntaxEdit{
+            start_byte: #cast(u32, change.low),
+            old_end_byte: #cast(u32, change.old_high),
+            new_end_byte: #cast(u32, change.high),
+            start_point: SyntaxPoint{ row: #cast(u32, start_row), column: #cast(u32, start_col) },
+            old_end_point: SyntaxPoint{ row: #cast(u32, old_end_row), column: #cast(u32, old_end_col) },
+            new_end_point: SyntaxPoint{ row: #cast(u32, new_end_row), column: #cast(u32, new_end_col) },
+          }
+          edit_ptr = &edit
+          edit_rev = prev.revision
+          edit_old_len = #cast(u32, prev.length)
+        }
+      }
+    }
+    if syntax_stream_edit(slot.syntax, &request, edit_ptr, edit_rev, edit_old_len) == 0 {
       buffer.snapshot_release(&source.text)
       arena_owner.release(arena)
       return false
@@ -341,7 +419,12 @@ fn syntax_window_tick(slot: *Slot) bool {
     slot.syntax_shown_low = slot.syntax_window_low
     slot.syntax_shown_high = slot.syntax_window_high
     slot.syntax_shown_tag = slot.syntax_window_tag
-    slot.syntax_revision = doc.revision
+    slot.syntax_revision = slot.syntax_window_revision
+    if slot.syntax_window_revision == doc.revision && (!slot.syntax_last_snapshot_valid || slot.syntax_last_snapshot.revision != doc.revision) {
+      slot_syntax_snapshot_release(slot)
+      slot.syntax_last_snapshot = buffer.snapshot_take(doc)
+      slot.syntax_last_snapshot_valid = true
+    }
     return true
   }
   return false
@@ -378,7 +461,7 @@ fn syntax_waiting(app: *App) bool {
   for item in 0..visible.count {
     slot := app.documents.slots[visible.indices[item]]
     if slot.document == nil || slot.syntax == nil { continue }
-    if slot.document.length >= buffer.LargeFile {
+    if syntax_uses_stream(slot) {
       if slot.document.length > 4294967294 { continue }
       if syntax_window_needed(slot) || slot.syntax_shown_tag != slot.syntax_window_tag {
         return true
@@ -401,10 +484,20 @@ fn syntax_color(style: u8) Rgb {
 // Display-only projection while the asynchronous parser catches up. Journal
 // ranges identify unchanged prefix/suffix bytes; edited bytes stay uncolored.
 // Parser revision checks for selections, objects and indentation remain strict.
-fn syntax_display_style(slot: *const Slot, change: buffer.ChangedRange, current: bool, at: usize) u8 {
-  if slot.document.length >= buffer.LargeFile {
-    if !current || at < slot.syntax_shown_low || at >= slot.syntax_shown_high { return 0 }
-    return slot.colors[at - slot.syntax_shown_low]
+fn syntax_display_style(slot: *const Slot, change: buffer.ChangedRange, current: bool, windowed: bool, at: usize) u8 {
+  if windowed {
+    old_at := at
+    if !current {
+      if at < change.low {
+        old_at = at
+      } else if at < change.high {
+        return 0
+      } else {
+        old_at = change.old_high + (at - change.high)
+      }
+    }
+    if old_at < slot.syntax_shown_low || old_at >= slot.syntax_shown_high { return 0 }
+    return slot.colors[old_at - slot.syntax_shown_low]
   }
   // Documents past the color table (only plain-text large files) stay uncolored.
   if at >= slot.colors.len || change.old_high + at >= slot.colors.len + change.high { return 0 }
@@ -417,6 +510,7 @@ struct SyntaxDisplayInk {
   slot: *const Slot,
   change: buffer.ChangedRange,
   current: bool,
+  windowed: bool,
   has_treesitter: bool,
   semantic: *const SemanticTokens,
   semantic_cursor: usize,
@@ -431,7 +525,7 @@ fn syntax_display_ink(data: rawptr, offset: usize) u32 {
     style = semantic_style_at(state.semantic, at, &state.semantic_cursor)
   }
   if style == 0 && state.has_treesitter {
-    style = syntax_display_style(state.slot, state.change, state.current, at)
+    style = syntax_display_style(state.slot, state.change, state.current, state.windowed, at)
   }
   if style > 6 {
     style = 0
@@ -447,8 +541,8 @@ fn draw_syntax(renderer: rawptr, app: *App, typography: *Typography, viewport: T
     semantic = slot.semantic_tokens
   }
   has_ts := slot.syntax != nil
-  large := doc.length >= buffer.LargeFile
-  if has_ts && large {
+  streamed := syntax_uses_stream(slot)
+  if has_ts && streamed {
     // Remember what is drawn so the next tick parses around it.
     writable := #cast(*Slot, slot)
     writable.syntax_view_low = viewport.start
@@ -464,16 +558,21 @@ fn draw_syntax(renderer: rawptr, app: *App, typography: *Typography, viewport: T
       }
     }
   }
-  if has_ts && (slot.syntax_revision == 0 || (large && slot.syntax_revision != doc.revision)) {
+  windowed := slot.syntax_shown_tag != 0
+  if has_ts && (slot.syntax_revision == 0 || (streamed && !windowed)) {
     has_ts = false
   }
   current := has_ts && slot.syntax_revision == doc.revision
   display_change := buffer.ChangedRange{}
   if has_ts && !current {
     display_change = buffer.changes_since(doc, slot.syntax_revision)
+    bounds_ok := display_change.old_length <= slot.colors.len && doc.length <= slot.colors.len
+    if windowed {
+      bounds_ok = slot.syntax_shown_high >= slot.syntax_shown_low && slot.syntax_shown_high - slot.syntax_shown_low <= slot.colors.len
+    }
     // Never reuse unrelated/stale offsets when history was lost or a complete
     // replacement cannot be mapped safely. A fresh parse restores its colors.
-    if !display_change.found || display_change.low > display_change.old_high || display_change.old_high > display_change.old_length || display_change.low > display_change.high || display_change.high > doc.length || display_change.old_length > slot.colors.len || doc.length > slot.colors.len {
+    if !display_change.found || display_change.low > display_change.old_high || display_change.old_high > display_change.old_length || display_change.low > display_change.high || display_change.high > doc.length || !bounds_ok {
       has_ts = false
     } else if display_change.old_length - display_change.old_high != doc.length - display_change.high {
       has_ts = false
@@ -490,7 +589,7 @@ fn draw_syntax(renderer: rawptr, app: *App, typography: *Typography, viewport: T
     }
   }
   if !has_ts && semantic == nil { return false }
-  state := SyntaxDisplayInk{ slot: slot, change: display_change, current: current, has_treesitter: has_ts, semantic: semantic }
+  state := SyntaxDisplayInk{ slot: slot, change: display_change, current: current, windowed: windowed, has_treesitter: has_ts, semantic: semantic }
   state.palette[0] = rgb_value(theme().text)
   is_tui := platform.tui_active()
   for style in 1..7 {
@@ -693,7 +792,7 @@ fn configured_filetypes(app: *App) {
 // whole document once the window for this document revision is shown.
 fn syntax_tree_revision(slot: *const Slot) u64 {
   doc := slot.document
-  if doc.length >= buffer.LargeFile && slot.syntax_window_tag != 0 && slot.syntax_window_revision == doc.revision && slot.syntax_shown_tag == slot.syntax_window_tag {
+  if syntax_uses_stream(slot) && slot.syntax_window_tag != 0 && slot.syntax_window_revision == doc.revision && slot.syntax_shown_tag == slot.syntax_window_tag {
     return slot.syntax_window_tag
   }
   return doc.revision

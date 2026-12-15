@@ -34,6 +34,7 @@ struct NativeGui {
   injected: [128]Event,
   injected_arena: *mem.Arena,
   injected_text: []u8,
+  injected_head: usize,
   injected_count: usize,
   deferred: [128]events.Event,
   deferred_count: usize,
@@ -163,6 +164,8 @@ fn native_resize() bool {
     native_gui.viewport = PixelRect{ width: width, height: height }
     native_gui.gpu.width = width
     native_gui.gpu.height = height
+    native_gui.gpu.state_ready = false
+    native_gui.gpu.unpack_ready = false
     return true
   }
   if native_gui.pixels == nil {
@@ -551,19 +554,28 @@ pub fn native_text_cached_bitmap(_renderer: rawptr, key: u64, pixels: *const u8,
   }
   mask := #slice(pixels, #cast(usize, width) * #cast(usize, height))
   unit_x := native_gui.sx == 1.0
+  inv_sx: f32 = 1.0
+  if !unit_x {
+    inv_sx = 1.0 / native_gui.sx
+  }
+  inv_sy := 1.0 / native_gui.sy
+  a_u32 := #cast(u32, a)
   for row in 0..clip.height {
-    source_row := #cast(usize, #cast(f32, clip.y - top + row) / native_gui.sy)
+    source_row := #cast(usize, #cast(f32, clip.y - top + row) * inv_sy)
     source_start := source_row * #cast(usize, width)
     target := #cast(usize, clip.y + row) * surface.stride + #cast(usize, clip.x) * 4
     for col in 0..clip.width {
       source_col := #cast(usize, clip.x - left + col)
       if !unit_x {
-        source_col = #cast(usize, #cast(f32, clip.x - left + col) / native_gui.sx)
+        source_col = #cast(usize, #cast(f32, clip.x - left + col) * inv_sx)
       }
       coverage := mask[source_start + source_col]
-      alpha := #cast(u8, (#cast(u32, a) * #cast(u32, coverage) + 127) / 255)
-      if alpha != 0 {
-        native_blend_at(&surface, target + #cast(usize, col) * 4, r, g, b, alpha)
+      if coverage != 0 {
+        prod := a_u32 * coverage + 128
+        alpha := #cast(u8, (prod + (prod >> 8)) >> 8)
+        if alpha != 0 {
+          native_blend_at(&surface, target + #cast(usize, col) * 4, r, g, b, alpha)
+        }
       }
     }
   }
@@ -751,21 +763,17 @@ fn native_event(source: *const events.Event, event: *Event) bool {
 }
 fn gui_poll(event: *Event) bool {
   if native_gui.injected_count != 0 {
-    event.* = native_gui.injected[0]
+    head := native_gui.injected_head
+    event.* = native_gui.injected[head]
     kind := #cast(u32, event.words[0] & 4294967295)
     if kind == 770 || kind == 771 {
-      slot := injected_slot(0)
+      slot := injected_slot(head)
       n := c.string_length(&slot[0], 4097)
       _ = slice.copy(native_gui.payload[..n + 1], slot[..n + 1])
       #cast(*TextEvent, event).text = &native_gui.payload[0]
     }
+    native_gui.injected_head = (head + 1) & 127
     native_gui.injected_count -= 1
-    for i in 0..native_gui.injected_count {
-      native_gui.injected[i] = native_gui.injected[i + 1]
-      if native_gui.injected_arena != nil {
-        _ = slice.copy(injected_slot(i), injected_slot(i + 1))
-      }
-    }
     return true
   }
   for native_gui.deferred_count != 0 {
@@ -816,7 +824,7 @@ fn injected_slot(index: usize) []u8 {
 }
 fn gui_push(event: *Event) bool {
   if event == nil || native_gui.injected_count >= 128 { return false }
-  at := native_gui.injected_count
+  at := (native_gui.injected_head + native_gui.injected_count) & 127
   native_gui.injected[at] = event.*
   kind := #cast(u32, event.words[0] & 4294967295)
   if kind == 770 || kind == 771 {

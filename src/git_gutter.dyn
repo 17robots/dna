@@ -22,9 +22,14 @@ enum GitActionKind { None, Preview, Revert, Blame }
 // Rows of the current text; a deletion has count 0 and marks the row after it.
 struct GitHunk { first: usize, count: usize, old_first: usize, old_count: usize, kind: GitHunkKind }
 struct GitDiff {
-  // owner holds this struct; arena owns base_hashes (8 bytes per HEAD line).
+  // owner holds this struct; arena owns base_hashes (8 bytes per HEAD line);
+  // current_arena owns reusable current_hashes updated incrementally on edits.
   owner: *mem.Arena,
   arena: *mem.Arena,
+  current_arena: *mem.Arena,
+  current_hashes: []u64,
+  current_count: usize,
+  current_revision: u64,
   job: rawptr,
   action_job: rawptr,
   action: GitActionKind,
@@ -62,6 +67,9 @@ fn git_release(slot: *Slot) {
   }
   if diff.arena != nil {
     arena_owner.release(diff.arena)
+  }
+  if diff.current_arena != nil {
+    arena_owner.release(diff.current_arena)
   }
   slot.git = nil
   arena_owner.release(diff.owner)
@@ -347,41 +355,64 @@ fn git_hash_text(arena: *mem.Arena, text: []const u8) []u64 {
   }
   return hashes[..line_idx]
 }
-fn git_hash_document(arena: *mem.Arena, doc: *const buffer.Document) []u64 {
-  if doc.length == 0 { return mem.push_array<u64>(arena, 0) }
-  capacity := doc.line_count + 1
-  hashes := mem.push_array<u64>(arena, capacity)
-  line_idx: usize = 0
+fn git_doc_line_count(doc: *const buffer.Document) usize {
+  if doc.length == 0 { return 0 }
+  if buffer.byte_at(doc, doc.length - 1) == 10 { return doc.line_count - 1 }
+  return doc.line_count
+}
+fn git_hash_rows(doc: *const buffer.Document, first_row: usize, row_count: usize, out: []u64) usize {
+  if row_count == 0 || doc.length == 0 { return 0 }
+  at := buffer.row_start(doc, first_row)
+  written: usize = 0
   h: u64 = GitHashOffset
   line_len: u64 = 0
-  chunk_buf: [65536]u8
-  at: usize = 0
-  for at < doc.length {
-    take := doc.length - at
-    if take > chunk_buf.len {
-      take = chunk_buf.len
-    }
-    buffer.copy_range(doc, at, at + take, chunk_buf[..take])
-    for i in 0..take {
-      byte := chunk_buf[i]
+  for at < doc.length && written < row_count {
+    chunk := buffer.chunk_at(doc, at)
+    if chunk.len == 0 { break }
+    i: usize = 0
+    for i < chunk.len {
+      byte := chunk[i]
       h = #wrapping((h ^ byte) * GitHashPrime)
       line_len += 1
+      i += 1
       if byte == 10 {
-        if line_idx < hashes.len {
-          hashes[line_idx] = h ^ #wrapping(line_len * 0x9e3779b97f4a7c15)
-          line_idx += 1
-        }
+        out[written] = h ^ #wrapping(line_len * 0x9e3779b97f4a7c15)
+        written += 1
         h = GitHashOffset
         line_len = 0
+        if written == row_count { break }
       }
     }
-    at += take
+    at += i
   }
-  if line_len > 0 && line_idx < hashes.len {
-    hashes[line_idx] = h ^ #wrapping(line_len * 0x9e3779b97f4a7c15)
-    line_idx += 1
+  if line_len > 0 && written < row_count {
+    out[written] = h ^ #wrapping(line_len * 0x9e3779b97f4a7c15)
+    written += 1
   }
-  return hashes[..line_idx]
+  return written
+}
+fn git_current_ensure(diff: *GitDiff, needed: usize) bool {
+  if needed <= diff.current_hashes.len { return true }
+  cap := diff.current_hashes.len * 2
+  if cap < 256 {
+    cap = 256
+  }
+  for cap < needed {
+    cap *= 2
+  }
+  next_arena := arena_owner.try_create(cap * #sizeof(u64) + 64)
+  if next_arena == nil { return false }
+  host.small_pages(next_arena.data)
+  next := mem.push_array<u64>(next_arena, cap)
+  if diff.current_count > 0 {
+    _ = buffer.copy_bytes(#cast(*u8, &next[0]), #cast(*const u8, &diff.current_hashes[0]), diff.current_count * #sizeof(u64))
+  }
+  if diff.current_arena != nil {
+    arena_owner.release(diff.current_arena)
+  }
+  diff.current_arena = next_arena
+  diff.current_hashes = next
+  return true
 }
 // Bounded Myers diff on line hashes with common prefix/suffix trimming.
 fn git_diff_hashes(diff: *GitDiff, a: []const u64, b: []const u64) {
@@ -411,15 +442,31 @@ fn git_diff_hashes(diff: *GitDiff, a: []const u64, b: []const u64) {
     max_d = GitMaxEdits
   }
   // Store diagonal x-coordinates per edit distance d: offset(d) = d * (d + 1) / 2
-  // plus d+1 entries for k = -d, -d+2, ..., d.
+  // plus d+1 entries for k = -d, -d+2, ..., d. Use stack storage for small diffs
+  // (max_d <= 32) so ordinary edits never mmap/munmap a scratch arena.
   trace_count := (max_d + 1) * (max_d + 2) / 2 + max_d + 4
-  work_bytes := (2 * max_d + 3) * #sizeof(isize) + trace_count * #sizeof(i32) + (max_d + 2) * #sizeof(GitHunk) + 4096
-  work := arena_owner.create(work_bytes)
-  defer arena_owner.release(work)
-  host.small_pages(work.data)
+  stack_v: [68]isize
+  stack_trace: [600]i32
+  stack_rev: [36]GitHunk
+  work: *mem.Arena = nil
+  defer {
+    if work != nil {
+      arena_owner.release(work)
+    }
+  }
+  v: []isize = stack_v[..0]
+  trace: []i32 = stack_trace[..0]
+  if max_d > 32 {
+    work_bytes := (2 * max_d + 3) * #sizeof(isize) + trace_count * #sizeof(i32) + (max_d + 2) * #sizeof(GitHunk) + 4096
+    work = arena_owner.create(work_bytes)
+    host.small_pages(work.data)
+    v = mem.push_array<isize>(work, 2 * max_d + 3)
+    trace = mem.push_array<i32>(work, trace_count)
+  } else {
+    v = stack_v[..2 * max_d + 3]
+    trace = stack_trace[..trace_count]
+  }
   offset := #cast(isize, max_d)
-  v := mem.push_array<isize>(work, 2 * max_d + 3)
-  trace := mem.push_array<i32>(work, trace_count)
   found_d: isize = -1
   for d_u in 0..max_d + 1 {
     d := #cast(isize, d_u)
@@ -454,7 +501,12 @@ fn git_diff_hashes(diff: *GitDiff, a: []const u64, b: []const u64) {
     return
   }
   // Backtrack to collect hunks in reverse, then emit in forward order.
-  reversed := mem.push_array<GitHunk>(work, #cast(usize, found_d) + 2)
+  reversed: []GitHunk = stack_rev[..0]
+  if work != nil {
+    reversed = mem.push_array<GitHunk>(work, #cast(usize, found_d) + 2)
+  } else {
+    reversed = stack_rev[..#cast(usize, found_d) + 2]
+  }
   rev_count: usize = 0
   x := #cast(isize, na)
   y := #cast(isize, nb)
@@ -551,11 +603,48 @@ fn git_compute(diff: *GitDiff, doc: *const buffer.Document) {
   diff.hunk_count = 0
   diff.revision = doc.revision
   if doc.length > GitMaxBytes { return }
-  hash_arena := arena_owner.create((doc.line_count + 2) * #sizeof(u64) + 64)
-  defer arena_owner.release(hash_arena)
-  host.small_pages(hash_arena.data)
-  current_hashes := git_hash_document(hash_arena, doc)
-  git_diff_hashes(diff, diff.base_hashes, current_hashes)
+  new_total := git_doc_line_count(doc)
+  if new_total == 0 {
+    diff.current_count = 0
+    diff.current_revision = doc.revision
+    git_diff_hashes(diff, diff.base_hashes, diff.current_hashes[..0])
+    return
+  }
+  if !git_current_ensure(diff, new_total) { return }
+  updated := false
+  if diff.current_revision != 0 {
+    if diff.current_revision == doc.revision {
+      updated = true
+    } else {
+      change := buffer.changes_since(doc, diff.current_revision)
+      if change.found && change.low <= change.high && change.high <= doc.length {
+        old_total := diff.current_count
+        start_row := buffer.row_at(doc, change.low)
+        new_end_row := buffer.row_at(doc, change.high)
+        suffix_rows: usize = 0
+        if new_end_row + 1 < new_total {
+          suffix_rows = new_total - (new_end_row + 1)
+        }
+        if start_row <= old_total && suffix_rows <= old_total - start_row && start_row + suffix_rows <= new_total {
+          old_suffix := old_total - suffix_rows
+          new_suffix := new_total - suffix_rows
+          if suffix_rows > 0 && old_suffix != new_suffix {
+            _ = buffer.move_bytes(#cast(*u8, &diff.current_hashes[new_suffix]), #cast(*const u8, &diff.current_hashes[old_suffix]), suffix_rows * #sizeof(u64))
+          }
+          rehash_count := new_suffix - start_row
+          _ = git_hash_rows(doc, start_row, rehash_count, diff.current_hashes[start_row..new_suffix])
+          diff.current_count = new_total
+          diff.current_revision = doc.revision
+          updated = true
+        }
+      }
+    }
+  }
+  if !updated {
+    diff.current_count = git_hash_rows(doc, 0, new_total, diff.current_hashes[..new_total])
+    diff.current_revision = doc.revision
+  }
+  git_diff_hashes(diff, diff.base_hashes, diff.current_hashes[..diff.current_count])
 }
 fn git_fetch(slot: *Slot, path: []const u8) {
   diff := slot.git
@@ -697,6 +786,8 @@ fn git_tick(app: *App) bool {
       diff.head_checked = now
       diff.path_length = copy_text(diff.path[..], path)
       diff.hunk_count = 0
+      diff.current_revision = 0
+      diff.current_count = 0
       git_fetch(slot, path)
       fetching = diff.state == .Fetching
       changed = true

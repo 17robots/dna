@@ -75,9 +75,10 @@ struct UiState {
   cache_arena: *mem.Arena,
   shared: *box_ui.State,
   frame_arena: *mem.Arena,
-  free_slots: [512]usize,
+  free_slots: []usize,
   free_count: usize,
-  boxes: [512]UiBox,
+  high_water: usize,
+  boxes: []UiBox,
   frame: u64,
   // Set while draw() builds one frame shared by every panel on screen.
   in_draw: bool,
@@ -147,11 +148,15 @@ fn ui_release(ui: *UiState) {
   ui.frame_arena = nil
   mem.arena_release(ui.cache_arena)
   ui.cache_arena = nil
-  #init(&ui.boxes)
+  empty_boxes: []UiBox
+  empty_free: []usize
+  ui.boxes = empty_boxes
+  ui.free_slots = empty_free
   ui.root = 0
   ui.depth = 0
   ui.frame = 0
   ui.free_count = 0
+  ui.high_water = 0
   ui.mouse_seen = false
 }
 // Panels call this; inside draw() the frame is already begun, so every panel
@@ -171,7 +176,10 @@ fn ui_begin(ui: *UiState, typography: *const Typography) {
   ui.cell = typography.cell
   ui.line = typography.line
   if ui.cache_arena == nil {
-    ui.cache_arena = mem.arena_alloc(65536)
+    ui.cache_arena = mem.arena_alloc(204800)
+    host.small_pages(ui.cache_arena.data)
+    ui.boxes = mem.push_array<UiBox>(ui.cache_arena, UiCapacity)
+    ui.free_slots = mem.push_array<usize>(ui.cache_arena, UiCapacity)
   }
   if ui.frame_arena == nil {
     ui.frame_arena = mem.arena_alloc(65536)
@@ -187,10 +195,15 @@ fn ui_begin(ui: *UiState, typography: *const Typography) {
   ui.shared.scale = ui.scale
   ui.shared.line_height = ui.line
   ui.free_count = 0
+  if ui.high_water == 0 {
+    ui.high_water = 1
+  }
   // Application metadata uses bounded integer handles. Identity lookup,
   // duplicate derivation and persistent box recycling belong to heap/ui/box.
-  for offset in 1..UiCapacity {
-    index := UiCapacity - offset
+  // Only sweep up to high_water so idle frames never touch all 511 slots.
+  index := ui.high_water
+  for index > 1 {
+    index -= 1
     candidate := &ui.boxes[index]
     if candidate.key == 0 || candidate.touched + 1 < ui.frame {
       ui.free_slots[ui.free_count] = index
@@ -214,11 +227,15 @@ fn ui_make(ui: *UiState, key: u64, flags: u32) usize {
   }
   found := shared.user_data
   if found == 0 {
-    if ui.free_count == 0 {
+    if ui.free_count > 0 {
+      ui.free_count -= 1
+      found = ui.free_slots[ui.free_count]
+    } else if ui.high_water < UiCapacity {
+      found = ui.high_water
+      ui.high_water += 1
+    } else {
       #panic("UI box capacity")
     }
-    ui.free_count -= 1
-    found = ui.free_slots[ui.free_count]
     ui.boxes[found] = UiBox{}
     shared.user_data = found
   }
@@ -395,55 +412,76 @@ fn ui_shared_size(size: UiSize) box_ui.Size {
 // Compatibility boundary for the indexed DNA widgets and custom native renderer.
 // Geometry is solved by heap/ui/box; these records retain application-specific
 // colors, values, tweening and lookup identities until widget migration ends.
-fn ui_layout(ui: *UiState) {
-  if ui.root == 0 { return }
-  for index in 1..UiCapacity {
-    source := &ui.boxes[index]
-    if source.touched != ui.frame || source.top != ui.root { continue }
-    target := source.shared
-    target.key = source.key
-    target.axis = #cast(u8, source.axis)
-    target.width = ui_shared_size(source.size[0])
-    target.height = ui_shared_size(source.size[1])
-    target.text = ui_text_of(ui, index)
-    target.padding = source.padding
-    target.floating = source.floating
-    target.flags = box_ui.GreedyShrink
-    if (source.flags & UiClickable) != 0 {
-      target.flags |= box_ui.Clickable
+fn ui_layout_sync_in(ui: *UiState, index: usize) {
+  source := &ui.boxes[index]
+  target := source.shared
+  target.key = source.key
+  target.axis = #cast(u8, source.axis)
+  target.width = ui_shared_size(source.size[0])
+  target.height = ui_shared_size(source.size[1])
+  target.text = ui_text_of(ui, index)
+  target.padding = source.padding
+  target.floating = source.floating
+  target.flags = box_ui.GreedyShrink
+  if (source.flags & UiClickable) != 0 {
+    target.flags |= box_ui.Clickable
+  }
+  if (source.flags & UiFloating) != 0 {
+    target.flags |= box_ui.AbsoluteX | box_ui.AbsoluteY
+  }
+  if (source.flags & UiClip) != 0 {
+    target.flags |= box_ui.Clip
+  }
+  if (source.flags & UiScroll) != 0 {
+    target.flags |= box_ui.ScrollY
+    target.view[1] = source.scroll.value
+    target.view_target[1] = source.scroll_target
+  }
+  if source.parent != 0 {
+    target.parent = ui.boxes[source.parent].shared
+    // DNA fills the cross axis to its parent's available width regardless
+    // of semantic-size strictness. Keep this policy at the adapter boundary.
+    if ui.boxes[source.parent].axis != UiAxisX {
+      target.width.strictness = 0.0
     }
-    if (source.flags & UiFloating) != 0 {
-      target.flags |= box_ui.AbsoluteX | box_ui.AbsoluteY
-    }
-    if (source.flags & UiClip) != 0 {
-      target.flags |= box_ui.Clip
-    }
-    if (source.flags & UiScroll) != 0 {
-      target.flags |= box_ui.ScrollY
-      target.view[1] = source.scroll.value
-      target.view_target[1] = source.scroll_target
-    }
-    if source.parent != 0 {
-      target.parent = ui.boxes[source.parent].shared
-      // DNA fills the cross axis to its parent's available width regardless
-      // of semantic-size strictness. Keep this policy at the adapter boundary.
-      if ui.boxes[source.parent].axis != UiAxisX {
-        target.width.strictness = 0.0
-      }
-      if ui.boxes[source.parent].axis != UiAxisY {
-        target.height.strictness = 0.0
-      }
-    }
-    if source.first != 0 {
-      target.first = ui.boxes[source.first].shared
-    }
-    if source.last != 0 {
-      target.last = ui.boxes[source.last].shared
-    }
-    if source.next != 0 {
-      target.next = ui.boxes[source.next].shared
+    if ui.boxes[source.parent].axis != UiAxisY {
+      target.height.strictness = 0.0
     }
   }
+  if source.first != 0 {
+    target.first = ui.boxes[source.first].shared
+  }
+  if source.last != 0 {
+    target.last = ui.boxes[source.last].shared
+  }
+  if source.next != 0 {
+    target.next = ui.boxes[source.next].shared
+  }
+  child := source.first
+  for child != 0 {
+    ui_layout_sync_in(ui, child)
+    child = ui.boxes[child].next
+  }
+}
+fn ui_layout_sync_out(ui: *UiState, index: usize) {
+  source := &ui.boxes[index]
+  target := source.shared
+  source.extent = target.size
+  source.position[0] = target.rect[0]
+  source.position[1] = target.rect[1]
+  source.rect = platform.Rect{ x: target.rect[0], y: target.rect[1], width: target.size[0], height: target.size[1] }
+  if source.first != 0 && (source.flags & UiScroll) != 0 {
+    source.content = target.content[1] - target.padding[1] * 2.0
+  }
+  child := source.first
+  for child != 0 {
+    ui_layout_sync_out(ui, child)
+    child = ui.boxes[child].next
+  }
+}
+fn ui_layout(ui: *UiState) {
+  if ui.root == 0 { return }
+  ui_layout_sync_in(ui, ui.root)
   root := ui.boxes[ui.root].shared
   // std's frame root is at the origin; DNA's root represents an independently
   // placed panel. A synthetic screen root gives it normal absolute positioning.
@@ -463,18 +501,7 @@ fn ui_layout(ui: *UiState) {
   box_ui.layout(&state)
   root.parent = previous_parent
   root.next = following
-  for index in 1..UiCapacity {
-    source := &ui.boxes[index]
-    if source.touched != ui.frame || source.top != ui.root { continue }
-    target := source.shared
-    source.extent = target.size
-    source.position[0] = target.rect[0]
-    source.position[1] = target.rect[1]
-    source.rect = platform.Rect{ x: target.rect[0], y: target.rect[1], width: target.size[0], height: target.size[1] }
-    if source.first != 0 && (source.flags & UiScroll) != 0 {
-      source.content = target.content[1] - target.padding[1] * 2.0
-    }
-  }
+  ui_layout_sync_out(ui, ui.root)
 }
 
 fn ui_mix(from: Rgb, to: Rgb, amount: f32) Rgb {
@@ -551,8 +578,11 @@ fn ui_draw_box(renderer: rawptr, ui: *UiState, typography: *Typography, index: u
     text := ui_text_of(ui, index)
     x := rect.x + made.padding[0]
     // Right-aligned text that does not fit keeps its start visible instead.
-    if (made.flags & UiTextRight) != 0 && ui_text_width(ui, text) + made.padding[0] * 2.0 <= rect.width {
-      x = rect.x + rect.width - made.padding[0] - ui_text_width(ui, text)
+    if (made.flags & UiTextRight) != 0 {
+      text_w := ui_text_width(ui, text)
+      if text_w + made.padding[0] * 2.0 <= rect.width {
+        x = rect.x + rect.width - made.padding[0] - text_w
+      }
     }
     ink := colors.text
     if (made.flags & UiMuted) != 0 {

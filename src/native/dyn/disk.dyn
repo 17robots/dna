@@ -14,6 +14,7 @@ struct DiskWatched {
 }
 struct DiskWorker {
   thread: rawptr, lock: rawptr, wake: rawptr, stop: bool,
+  dirs_dirty: bool, dirs_complete: bool,
   changes: i32, control: [2]i32, watches: []i32, files: []DiskWatched,
   ready_first, ready_last: usize,
 }
@@ -160,7 +161,7 @@ fn disk_directories(d: *DiskWorker) bool {
   search_free(#cast(rawptr, previous))
   return complete
 }
-fn disk_wait(d: *DiskWorker, complete: bool) {
+fn disk_wait(d: *DiskWorker, complete: bool) bool {
   if d.control[0] < 0 {
     dna_mutex_lock(d.lock)
     if !d.stop {
@@ -168,7 +169,7 @@ fn disk_wait(d: *DiskWorker, complete: bool) {
       _ = sync.condition_wait_timeout(#cast(*NativeCondition, d.wake), #cast(*NativeMutex, d.lock), 250000000) catch .TimedOut
     }
     dna_mutex_unlock(d.lock)
-    return
+    return false
   }
   fds: [2]PollDescriptor = [PollDescriptor{ fd: d.control[0], events: 1 }, PollDescriptor{ fd: d.changes, events: 1 }]
   timeout: i32 = 250
@@ -178,18 +179,40 @@ fn disk_wait(d: *DiskWorker, complete: bool) {
   for {
     if proc_poll(&fds[0], 2, timeout) >= 0 || rec_errno().* != 4 { break }
   }
-  events: [8192]u8
-  for i in 0..2 {
-    if (fds[i].returned & 1) != 0 {
-      for proc_read_raw(fds[i].fd, &events[0], 8192) > 0 {}
+  rescan_dirs := false
+  if (fds[0].returned & 1) != 0 {
+    ctrl_buf: [256]u8
+    for proc_read_raw(fds[0].fd, &ctrl_buf[0], 256) > 0 {}
+  }
+  if (fds[1].returned & 1) != 0 {
+    storage: [1024]u64
+    ev_bytes := #cast(*u8, &storage[0])
+    for {
+      count := proc_read_raw(fds[1].fd, ev_bytes, 8192)
+      if count < 0 && rec_errno().* == 4 { continue }
+      if count <= 0 { break }
+      offset: usize = 0
+      for offset + #sizeof(DiskEvent) <= #cast(usize, count) {
+        event := #cast(*DiskEvent, &#slice(ev_bytes, 8192)[offset])
+        // IN_DELETE_SELF(1024) | IN_MOVE_SELF(2048) | IN_UNMOUNT(8192) | IN_Q_OVERFLOW(16384) | IN_IGNORED(32768) = 60416
+        if (event.mask & 60416) != 0 {
+          rescan_dirs = true
+        }
+        offset += #sizeof(DiskEvent) + #cast(usize, event.length)
+      }
     }
   }
+  return rescan_dirs
 }
 fn disk_worker(context: rawptr) i32 {
   d := #cast(*DiskWorker, context)
   for {
     dna_mutex_lock(d.lock)
-    complete := disk_directories(d)
+    if d.dirs_dirty || !d.dirs_complete {
+      d.dirs_complete = disk_directories(d)
+      d.dirs_dirty = false
+    }
+    complete := d.dirs_complete
     slot_count := d.files.len
     dna_mutex_unlock(d.lock)
     for i in 0..slot_count {
@@ -198,14 +221,19 @@ fn disk_worker(context: rawptr) i32 {
         dna_mutex_unlock(d.lock)
         return 0
       }
+      if d.files[i].identity == 0 {
+        dna_mutex_unlock(d.lock)
+        continue
+      }
       snapshot := d.files[i]
       dna_mutex_unlock(d.lock)
-      if snapshot.identity == 0 { continue }
       stamp := InstallStat{}
       status: i32 = 0
       bytes: *u8 = nil
       length: usize = 0
       unchanged_hash := false
+      computed_hash: u64 = 0
+      has_computed_hash := false
       if install_lstat(&snapshot.path[0], &stamp) != 0 {
         status = 3
         if rec_errno().* == 2 {
@@ -224,6 +252,43 @@ fn disk_worker(context: rawptr) i32 {
         opened := InstallStat{}
         if fd < 0 || install_fstat(fd, &opened) != 0 || (opened.mode & 61440) != 32768 || !disk_same(&stamp, &opened) {
           status = 3
+        } else if stamp.size <= 65536 {
+          // Single-pass read+hash for small files (<=64 KiB): avoids lseek, second read, and second hash.
+          size := #cast(usize, stamp.size)
+          small: [65536]u8
+          done: usize = 0
+          for done < size {
+            count := proc_read_raw(fd, &small[done], size - done)
+            if count < 0 && rec_errno().* == 4 { continue }
+            if count <= 0 {
+              status = 3
+              break
+            }
+            done += #cast(usize, count)
+          }
+          after := InstallStat{}
+          if status == 0 && (install_fstat(fd, &after) != 0 || !disk_same(&stamp, &after)) {
+            status = 3
+          }
+          if status == 0 {
+            h := disk_hash(&small[0], size)
+            computed_hash = h
+            has_computed_hash = true
+            length = size
+            if snapshot.trusted && disk_trusted(&snapshot, &stamp) {
+              unchanged_hash = true
+              snapshot.baseline = h
+            } else if h == snapshot.baseline && size == snapshot.baseline_length {
+              unchanged_hash = true
+            } else {
+              bytes = search_alloc(size + 1, 3)
+              if bytes == nil {
+                status = 3
+              } else if size > 0 {
+                _ = copy(bytes, &small[0], size)
+              }
+            }
+          }
         } else {
           // Hash in a small buffer first; most checks find the file unchanged
           // and never hold its whole contents in memory.
@@ -265,8 +330,21 @@ fn disk_worker(context: rawptr) i32 {
       }
       // A trusted watch whose file no longer carries its stamp has no
       // baseline to compare; report the contents as changed.
-      changed := status != 0 || (!unchanged_hash && (snapshot.trusted || length != snapshot.baseline_length || disk_hash(bytes, length) != snapshot.baseline))
+      hash_mismatch := false
+      if status == 0 && !unchanged_hash {
+        if snapshot.trusted || length != snapshot.baseline_length {
+          hash_mismatch = true
+        } else if has_computed_hash {
+          hash_mismatch = computed_hash != snapshot.baseline
+        } else {
+          hash_mismatch = disk_hash(bytes, length) != snapshot.baseline
+        }
+      }
+      changed := status != 0 || hash_mismatch
       dna_mutex_lock(d.lock)
+      if status != 0 || (snapshot.stamped && snapshot.stamp.inode != stamp.inode) {
+        d.dirs_dirty = true
+      }
       target := &d.files[i]
       if target.generation == snapshot.generation {
         target.stamp = stamp
@@ -295,8 +373,11 @@ fn disk_worker(context: rawptr) i32 {
       search_free(#cast(rawptr, bytes))
       dna_notify()
     }
-    disk_wait(d, complete)
+    rescan_dirs := disk_wait(d, complete)
     dna_mutex_lock(d.lock)
+    if rescan_dirs {
+      d.dirs_dirty = true
+    }
     stop := d.stop
     dna_mutex_unlock(d.lock)
     if stop { return 0 }
@@ -328,6 +409,7 @@ fn disk_release(d: *DiskWorker) {
 pub fn dna_disk_open() *DiskWorker {
   d := #cast(*DiskWorker, search_calloc(1, #sizeof(DiskWorker), 3))
   if d == nil { return nil }
+  d.dirs_dirty = true
   d.changes = disk_inotify(526336)
   d.control[0] = -1
   d.control[1] = -1
@@ -450,6 +532,7 @@ fn disk_watch_baseline(d: *DiskWorker, index: usize, identity: u64, path: *const
   }
   w.baseline = baseline
   w.baseline_length = length
+  d.dirs_dirty = true
   disk_wake(d)
   dna_mutex_unlock(d.lock)
   return 1

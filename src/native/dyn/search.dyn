@@ -28,9 +28,15 @@ struct SearchScan {
   code, data, context: rawptr,
   deadline: time.Instant, deadline_valid: bool,
   partial: bool,
+  full: bool,
   literal: bool,
+  literal_ci: bool,
   query: *const u8,
   query_length: usize,
+  literal_query: *const u8,
+  literal_length: usize,
+  literal_lower: [256]u8,
+  cancel_ticks: u32,
   ignore: *PickerIgnore,
   file_buf: []u8,
 }
@@ -44,6 +50,7 @@ fn search_free(value: rawptr) {
   dna_memory_free(value)
 }
 extern fn search_compile "pcre2_compile_8"(pattern: *const u8, length: usize, options: u32, error: *i32, offset: *usize, context: rawptr) rawptr
+extern fn search_jit "pcre2_jit_compile_8"(code: rawptr, options: u32) i32
 extern fn search_data "pcre2_match_data_create_from_pattern_8"(code: rawptr, context: rawptr) rawptr
 extern fn search_context "pcre2_match_context_create_8"(context: rawptr) rawptr
 extern fn search_match_limit "pcre2_set_match_limit_8"(context: rawptr, limit: u32) i32
@@ -61,12 +68,18 @@ fn search_cancelled(scan: *SearchScan) bool {
     scan.partial = true
     return true
   }
-  now := time.monotonic_now()
-  if now.seconds > scan.deadline.seconds || (now.seconds == scan.deadline.seconds && now.nanoseconds >= scan.deadline.nanoseconds) {
-    scan.partial = true
+  if atomic.load_u32(&scan.owner.stop, atomic.Relaxed) != 0 || atomic.load_u64(&scan.owner.generation, atomic.Relaxed) != scan.generation {
     return true
   }
-  return atomic.load_u32(&scan.owner.stop, atomic.SeqCst) != 0 || atomic.load_u64(&scan.owner.generation, atomic.SeqCst) != scan.generation
+  scan.cancel_ticks += 1
+  if (scan.cancel_ticks & 63) == 0 {
+    now := time.monotonic_now()
+    if now.seconds > scan.deadline.seconds || (now.seconds == scan.deadline.seconds && now.nanoseconds >= scan.deadline.nanoseconds) {
+      scan.partial = true
+      return true
+    }
+  }
+  return false
 }
 fn search_callout(block: rawptr, data: rawptr) i32 {
   if search_cancelled(#cast(*SearchScan, data)) { return -37 }
@@ -119,18 +132,96 @@ fn search_plain_literal(query: *const u8, length: usize) bool {
   }
   return true
 }
+fn search_ascii_lower(byte: u8) u8 {
+  if byte >= 'A' && byte <= 'Z' { return byte + 32 }
+  return byte
+}
 fn search_literal_match(scan: *SearchScan, bytes: *const u8, length: usize, start: usize) rawptr {
-  at := start
-  for at < length && !search_cancelled(scan) {
-    chunk := length - at
-    limit := 65536 + scan.query_length - 1
-    if chunk > limit {
-      chunk = limit
+  needle := scan.literal_query
+  nlen := scan.literal_length
+  if nlen == 0 || start + nlen > length { return nil }
+  if !scan.literal_ci {
+    at := start
+    for at < length && !search_cancelled(scan) {
+      chunk := length - at
+      limit := 65536 + nlen - 1
+      if chunk > limit {
+        chunk = limit
+      }
+      found := pred_find(&#slice(bytes, length)[at], chunk, needle, nlen)
+      if found != nil { return found }
+      if chunk < limit { break }
+      at += 65536
     }
-    found := pred_find(&#slice(bytes, length)[at], chunk, scan.query, scan.query_length)
-    if found != nil { return found }
-    if chunk < limit { break }
-    at += 65536
+    return nil
+  }
+  // ASCII case-insensitive literal search (used for smartcase (?i) queries).
+  hay := #slice(bytes, length)
+  pat := #slice(needle, nlen)
+  use_lower_buf := nlen <= 256
+  first_lo := search_ascii_lower(pat[0])
+  first_hi := first_lo
+  if first_lo >= 'a' && first_lo <= 'z' {
+    first_hi = first_lo - 32
+  }
+  at := start
+  last_possible := length - nlen
+  for at <= last_possible && !search_cancelled(scan) {
+    chunk_end := at + 65536
+    if chunk_end > last_possible + 1 {
+      chunk_end = last_possible + 1
+    }
+    i := at
+    if first_lo == first_hi {
+      for i < chunk_end {
+        hit := search_byte(&hay[i], first_lo, chunk_end - i)
+        if hit == nil { break }
+        pos := #cast(usize, hit) - #cast(usize, bytes)
+        ok := true
+        for j in 1..nlen {
+          want := search_ascii_lower(pat[j])
+          if use_lower_buf {
+            want = scan.literal_lower[j]
+          }
+          if search_ascii_lower(hay[pos + j]) != want {
+            ok = false
+            break
+          }
+        }
+        if ok { return hit }
+        i = pos + 1
+      }
+    } else {
+      first_splat := #wrapping(#cast(u64, first_lo) * 0x0101010101010101)
+      for i < chunk_end {
+        for i + 8 <= chunk_end {
+          word: u64 = 0
+          _ = copy(#cast(*u8, &word), &hay[i], 8)
+          x := (word | 0x2020202020202020) ^ first_splat
+          x_low := x & 0x7f7f7f7f7f7f7f7f
+          if ((~#wrapping(x_low + 0x7f7f7f7f7f7f7f7f)) & (~x) & 0x8080808080808080) != 0 { break }
+          i += 8
+        }
+        if i >= chunk_end { break }
+        b := hay[i]
+        if b == first_lo || b == first_hi {
+          ok := true
+          for j in 1..nlen {
+            want := search_ascii_lower(pat[j])
+            if use_lower_buf {
+              want = scan.literal_lower[j]
+            }
+            if search_ascii_lower(hay[i + j]) != want {
+              ok = false
+              break
+            }
+          }
+          if ok { return #cast(rawptr, &hay[i]) }
+        }
+        i += 1
+      }
+    }
+    at = chunk_end
   }
   return nil
 }
@@ -193,6 +284,7 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     }
   }
   length: usize = 0
+  binary_checked: usize = 0
   for length < room {
     if search_cancelled(scan) {
       _ = rec_close(fd)
@@ -211,21 +303,25 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     }
     if count == 0 { break }
     length += #cast(usize, count)
+    // Early-reject binary files as soon as the first <=8 KiB arrive, before reading up to 256 MiB.
+    if binary_checked < 8192 {
+      check_end := length
+      if check_end > 8192 {
+        check_end = 8192
+      }
+      if check_end > binary_checked {
+        if search_byte(&#slice(bytes, room)[binary_checked], 0, check_end - binary_checked) != nil {
+          _ = rec_close(fd)
+          return
+        }
+        binary_checked = check_end
+      }
+    }
   }
   _ = rec_close(fd)
   if length > 268435455 || length == room {
     scan.partial = true
     return
-  }
-  binary_at: usize = 0
-  for binary_at < length {
-    if search_cancelled(scan) { return }
-    chunk := length - binary_at
-    if chunk > 65536 {
-      chunk = 65536
-    }
-    if search_byte(&#slice(bytes, room)[binary_at], 0, chunk) != nil { return }
-    binary_at += chunk
   }
   at: usize = 0
   previous: usize = 0
@@ -257,7 +353,7 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
         range[1] = matched[1]
       } else {
         range[0] = #cast(usize, found) - #cast(usize, bytes)
-        range[1] = range[0] + scan.query_length
+        range[1] = range[0] + scan.literal_length
       }
     } else {
       result := search_match(scan.code, bytes, length, at, match_options, scan.data, scan.context)
@@ -274,11 +370,15 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
       range[1] = matched[1]
     }
     for previous < range[0] {
-      if #slice(bytes, room)[previous] == 10 {
-        line += 1
-        line_start = previous + 1
+      nl := search_byte(&#slice(bytes, room)[previous], 10, range[0] - previous)
+      if nl == nil {
+        previous = range[0]
+        break
       }
-      previous += 1
+      nl_pos := #cast(usize, nl) - #cast(usize, bytes)
+      line += 1
+      line_start = nl_pos + 1
+      previous = nl_pos + 1
     }
     end := line_start
     for end < length && #slice(bytes, room)[end] != 10 && end - line_start < 255 {
@@ -329,6 +429,7 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     dna_mutex_unlock(scan.owner.lock)
     if full {
       scan.partial = true
+      scan.full = true
       break
     }
     at = range[1]
@@ -392,7 +493,8 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
     saved_ignore_count = scan.ignore.count
     saved_ignore_used = scan.ignore.used
   }
-  picker_ignore_load_at(&scan.ignore, search_dirfd(directory), #slice(prefix, string_length(prefix)))
+  prefix_len := string_length(prefix)
+  picker_ignore_load_at(&scan.ignore, search_dirfd(directory), #slice(prefix, prefix_len))
   defer {
     if scan.ignore != nil {
       scan.ignore.count = saved_ignore_count
@@ -400,6 +502,7 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
     }
     _ = install_closedir(directory)
   }
+  parent := search_dirfd(directory)
   for !search_cancelled(scan) {
     entry := install_readdir(directory)
     if entry == nil { break }
@@ -417,7 +520,7 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
       continue
     }
     path: [4096]u8
-    length := string_length(prefix)
+    length := prefix_len
     name_length := string_length(name)
     separator: usize = 0
     if length > 0 {
@@ -432,7 +535,6 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
       path[length] = 47
     }
     _ = copy(&path[length + separator], name, name_length + 1)
-    parent := search_dirfd(directory)
     is_dir := false
     is_reg := false
     // Use dirent d_type (DT_DIR=4, DT_REG=8, DT_LNK=10) to avoid fstatat on every entry.
@@ -471,10 +573,7 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: *const u8, depth: usize) {
     } else if is_reg {
       search_file(scan, parent, name, &path[0])
     }
-    dna_mutex_lock(scan.owner.lock)
-    full := scan.owner.count == 1024
-    dna_mutex_unlock(scan.owner.lock)
-    if full || scan.visited > 20000 {
+    if scan.full || scan.visited > 20000 {
       scan.partial = true
       break
     }
@@ -497,13 +596,31 @@ fn search_worker(opaque: rawptr) i32 {
     query := search.query
     dna_mutex_unlock(search.lock)
     scan := SearchScan{ owner: search, generation: completed, query: &query[0], query_length: string_length(&query[0]) }
-    scan.literal = search_plain_literal(scan.query, scan.query_length)
+    if scan.query_length > 4 && query[0] == '(' && query[1] == '?' && query[2] == 'i' && query[3] == ')' && search_plain_literal(&query[4], scan.query_length - 4) {
+      scan.literal = true
+      scan.literal_ci = true
+      scan.literal_query = &query[4]
+      scan.literal_length = scan.query_length - 4
+      if scan.literal_length <= 256 {
+        for j in 0..scan.literal_length {
+          scan.literal_lower[j] = search_ascii_lower(query[4 + j])
+        }
+      }
+    } else if search_plain_literal(scan.query, scan.query_length) {
+      scan.literal = true
+      scan.literal_ci = false
+      scan.literal_query = scan.query
+      scan.literal_length = scan.query_length
+    }
     error: i32 = 0
     offset: usize = 0
     deadline := time.deadline_after(5 * time.Second)
     scan.deadline = deadline.at
     scan.deadline_valid = true
     scan.code = search_compile(&query[0], #cast(usize, -1), 1704964, &error, &offset, nil)
+    if scan.code != nil {
+      _ = search_jit(scan.code, 1)
+    }
     status: i32 = 0
     if query[0] != 0 && scan.code == nil {
       status = 2

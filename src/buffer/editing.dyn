@@ -169,9 +169,26 @@ fn indent_lines_one(document: *Document, unindent: bool, count: usize, width: us
 
   // Mapping by row avoids collapsing marks or explorer identities inside a
   // single large replacement. Byte columns preserve even non-boundary marks.
+  // Marks strictly before low or after high shift by a constant offset and
+  // need no tree descents.
   positions: [MarkCount]TextPosition
+  mark_mode: [MarkCount]u8
+  old_length := document.length
   for marker in 0..MarkCount {
-    position := text_position(document, document.marks[marker])
+    offset := document.marks[marker]
+    if offset < low {
+      mark_mode[marker] = 0
+      continue
+    }
+    if offset > high && offset <= old_length {
+      mark_mode[marker] = 1
+      continue
+    }
+    mark_mode[marker] = 2
+    position := TextPosition{}
+    if offset > 0 {
+      position = text_position(document, offset)
+    }
     if position.row >= first_row && position.row <= last_row {
       if unindent {
         remove := indentation_removed(document, row_start(document, position.row), count, width)
@@ -199,7 +216,8 @@ fn indent_lines_one(document: *Document, unindent: bool, count: usize, width: us
   if unindent {
     changed_end += indentation_removed(document, changed_end, count, width)
   }
-  // Build the rewritten rows once, then swap them in as one tree edit.
+  // Build the rewritten rows in one linear chunk pass, then swap them in as
+  // one tree edit.
   capacity := high - low
   if !unindent {
     capacity += rows * spaces
@@ -208,31 +226,65 @@ fn indent_lines_one(document: *Document, unindent: bool, count: usize, width: us
   if output == nil {
     #panic("cannot allocate indentation")
   }
+  out_slice := #slice(output, capacity + 1)
   written: usize = 0
-  for row in first_row..=last_row {
-    at := row_start(document, row)
-    ending := high
-    if row < last_row {
-      ending = row_start(document, row + 1)
+  pos := low
+  at_line_start := true
+  for pos < high {
+    if at_line_start {
+      if unindent {
+        pos += indentation_removed(document, pos, count, width)
+        if pos > high {
+          pos = high
+        }
+      } else {
+        _ = copy_bytes(&out_slice[written], &padding[0], spaces)
+        written += spaces
+      }
+      at_line_start = false
+      if pos >= high { break }
     }
-    if unindent {
-      at += indentation_removed(document, at, count, width)
+    chunk := chunk_at(document, pos)
+    take := chunk.len
+    if take > high - pos {
+      take = high - pos
+    }
+    nl := find_byte_in(chunk[..take], 0, 10)
+    if nl < take {
+      seg := nl + 1
+      _ = copy_bytes(&out_slice[written], &chunk[0], seg)
+      written += seg
+      pos += seg
+      at_line_start = true
     } else {
-      _ = copy_bytes(&#slice(output, capacity + 1)[written], &padding[0], spaces)
-      written += spaces
+      _ = copy_bytes(&out_slice[written], &chunk[0], take)
+      written += take
+      pos += take
     }
-    if ending > at {
-      rope_copy(document.root, at, ending, &#slice(output, capacity + 1)[written])
-      written += ending - at
-    }
+  }
+  if at_line_start && !unindent {
+    _ = copy_bytes(&out_slice[written], &padding[0], spaces)
+    written += spaces
   }
   root := rope_replace(rope_retain(document.root), low, high, #slice(output, written))
   rope_free(#cast(rawptr, output))
   before_change(document, low, changed_end)
   set_root(document, root)
   result_end := low + written
+  old_span := high - low
   for marker in 0..MarkCount {
-    document.marks[marker] = row_start(document, positions[marker].row) + positions[marker].column
+    mode_m := mark_mode[marker]
+    if mode_m == 0 { continue }
+    if mode_m == 1 {
+      document.marks[marker] = document.marks[marker] - old_span + written
+    } else {
+      pos_m := positions[marker]
+      if pos_m.row == 0 {
+        document.marks[marker] = pos_m.column
+      } else {
+        document.marks[marker] = row_start(document, pos_m.row) + pos_m.column
+      }
+    }
   }
   for identity in 0..document.rows.count {
     if identity_rows[identity] < document.line_count {
@@ -362,14 +414,7 @@ fn batch_lines(document: *Document, operation: u8, mode: u8, repeats: usize, wid
     if mode == 0 {
       rows: usize = 0
       for index in 0..merged {
-        row_point := ranges[index].low
-        rows += 1
-        for row_point < ranges[index].high {
-          row_point = line_end(document, row_point)
-          if row_point >= ranges[index].high { break }
-          row_point += 1
-          rows += 1
-        }
+        rows += row_at(document, ranges[index].high) - row_at(document, ranges[index].low) + 1
       }
       if rows > Capacity / (repeats * level) { return false }
     }

@@ -50,7 +50,7 @@ fn syntax_stream_drop(worker: *SyntaxWorker) {
     worker.stream_pending = false
   }
 }
-pub fn dna_syntax_stream(worker: *SyntaxWorker, request: *const SyntaxStream) i32 {
+pub fn dna_syntax_stream_edit(worker: *SyntaxWorker, request: *const SyntaxStream, edit: *const SyntaxEdit, edit_revision: u64, edit_old_length: u32) i32 {
   if worker == nil || request == nil || request.read == nil || request.done == nil || request.low > request.high || request.high > request.length || request.high - request.low >= 16777216 {
     return 0
   }
@@ -62,6 +62,16 @@ pub fn dna_syntax_stream(worker: *SyntaxWorker, request: *const SyntaxStream) i3
   syntax_stream_drop(worker)
   worker.stream = request.*
   worker.stream_pending = true
+  if edit != nil {
+    worker.stream_edit = edit.*
+    worker.stream_has_edit = true
+    worker.stream_edit_revision = edit_revision
+    worker.stream_edit_old_length = edit_old_length
+  } else {
+    worker.stream_has_edit = false
+    worker.stream_edit_revision = 0
+    worker.stream_edit_old_length = 0
+  }
   worker.length = request.high - request.low
   worker.revision = request.revision
   worker.pending = true
@@ -72,54 +82,64 @@ pub fn dna_syntax_stream(worker: *SyntaxWorker, request: *const SyntaxStream) i3
   dna_mutex_unlock(worker.mutex)
   return 1
 }
-fn syntax_stream_run(worker: *SyntaxWorker, request: *const SyntaxStream, cache: *SyntaxStreamCache) {
+pub fn dna_syntax_stream(worker: *SyntaxWorker, request: *const SyntaxStream) i32 {
+  return dna_syntax_stream_edit(worker, request, nil, 0, 0)
+}
+fn syntax_stream_run(worker: *SyntaxWorker, request: *const SyntaxStream, cache: *SyntaxStreamCache, edit: *const SyntaxEdit, has_edit: bool, edit_revision: u64, edit_old_length: u32, scratch_colors: *[]u8, scratch_ranges: *[]u8) {
   input := SyntaxStreamInput{ request: request }
   defer syntax_buffer_free(input.captures[0])
   defer syntax_buffer_free(input.captures[1])
   deadline := SyntaxDeadline{ worker: worker, end: syntax_millis() + 2 }
   if cache.tree == nil || cache.revision != request.document_revision || cache.length != request.length {
-    syntax_tree_delete(cache.tree)
-    cache.tree = nil
-    syntax_parser_reset(worker.parser)
+    retained: rawptr = nil
+    if cache.tree != nil && has_edit && cache.revision == edit_revision && cache.length == edit_old_length && edit.start_byte <= edit.old_end_byte && edit.old_end_byte <= cache.length && edit.start_byte <= edit.new_end_byte && edit.new_end_byte <= request.length && cache.length - edit.old_end_byte == request.length - edit.new_end_byte {
+      syntax_tree_edit(cache.tree, edit)
+      retained = cache.tree
+    } else {
+      syntax_tree_delete(cache.tree)
+      cache.tree = nil
+      syntax_parser_reset(worker.parser)
+    }
     source := SyntaxSource{ payload: #cast(rawptr, &input), read: syntax_stream_read }
     options := SyntaxParseOptions{ payload: #cast(rawptr, &deadline), progress: syntax_progress }
-    cache.tree = syntax_parse(worker.parser, nil, source, options)
+    next_tree := syntax_parse(worker.parser, retained, source, options)
+    syntax_tree_delete(retained)
+    if next_tree == nil {
+      syntax_parser_reset(worker.parser)
+    }
+    cache.tree = next_tree
     cache.revision = request.document_revision
     cache.length = request.length
   }
-  empty: [0]u8
-  stream_colors := empty[..]
-  defer syntax_buffer_free(stream_colors)
-  complete := cache.tree != nil && syntax_reserve(&stream_colors, request.high - request.low)
+  complete := cache.tree != nil && syntax_reserve(scratch_colors, request.high - request.low)
   if complete {
-    _ = syntax_fill(&stream_colors[0], 0, request.high - request.low)
+    _ = syntax_fill(&scratch_colors.*[0], 0, request.high - request.low)
     source := PredicateSource{ context: #cast(rawptr, &input), length: request.length, range: syntax_stream_capture }
-    complete = syntax_query_colors(worker, cache.tree, &deadline, &source, request.low, request.high, true, &stream_colors[0]) && !input.failed
+    complete = syntax_query_colors(worker, cache.tree, &deadline, &source, request.low, request.high, true, &scratch_colors.*[0]) && !input.failed
   }
   // Every text object overlapping the colored window, from the same full
   // tree. The window bounds the count; the storage replaces the worker's.
-  no_ranges: [0]u8
-  ranges: []u8 = no_ranges[..]
   object_count: u32 = 0
   if complete {
     source := PredicateSource{ context: #cast(rawptr, &input), length: request.length, range: syntax_stream_capture }
-    complete = syntax_query_objects(worker, cache.tree, &deadline, &source, request.low, request.high, true, &ranges, &object_count)
+    complete = syntax_query_objects(worker, cache.tree, &deadline, &source, request.low, request.high, true, scratch_ranges, &object_count)
   }
   dna_mutex_lock(worker.mutex)
   if worker.revision == request.revision && atomic.load_u32(&worker.cancel, atomic.SeqCst) == 0 {
     if complete {
       spare := worker.colors
-      worker.colors = stream_colors
-      stream_colors = spare
+      worker.colors = scratch_colors.*
+      scratch_colors.* = spare
       syntax_tree_delete(worker.published)
       // Selections and objects walk the full tree; it covers the document.
       worker.published = syntax_tree_copy(cache.tree)
       worker.tree_length = request.length
       worker.published_text = worker.published_text[..0]
       worker.object_count = object_count
+      worker.objects_revision = request.revision
       spare_ranges := worker.ranges
-      worker.ranges = ranges
-      ranges = spare_ranges
+      worker.ranges = scratch_ranges.*
+      scratch_ranges.* = spare_ranges
       worker.finished = request.revision
       worker.ready = true
     } else {
@@ -127,8 +147,6 @@ fn syntax_stream_run(worker: *SyntaxWorker, request: *const SyntaxStream, cache:
     }
   }
   dna_mutex_unlock(worker.mutex)
-  // The worker's previous ranges, or these when they were not published.
-  syntax_buffer_free(ranges)
 }
 pub fn dna_syntax_stream_needed(worker: *SyntaxWorker, revision: u64) i32 {
   if !sync.try_lock(#cast(*NativeMutex, worker.mutex)) { return 0 }

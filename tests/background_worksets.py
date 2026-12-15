@@ -54,9 +54,12 @@ def functions(path, names):
         result.append(body)
     return '\n'.join(result)
 
-BUFFER = '''pub struct TextSnapshot { length:usize }
-pub fn snapshot_take(doc:*const Document) TextSnapshot { return TextSnapshot{length:doc.length} }
+BUFFER = '''pub struct TextSnapshot { length:usize, revision:u64 }
+pub fn snapshot_take(doc:*const Document) TextSnapshot { return TextSnapshot{length:doc.length,revision:doc.revision} }
 pub fn snapshot_release(text:*TextSnapshot) {}
+pub fn snapshot_chunk(text:*const TextSnapshot, offset:usize) []const u8 { return "" }
+pub fn snapshot_row_at(text:*const TextSnapshot, offset:usize) usize { return 0 }
+pub fn snapshot_row_start(text:*const TextSnapshot, row:usize) usize { return 0 }
 pub struct Document { bytes:[32]u8, length:usize, revision:u64, saved_epoch:u64, saved_length:usize }
 pub const LargeFile:usize=100000
 pub const Capacity:usize=31
@@ -108,6 +111,8 @@ probe_pending:usize=0
 probe_updates:usize=0
 probe_visits:usize=0
 probe_visible:usize=0
+struct SyntaxPoint { row, column: u32 }
+struct SyntaxEdit { start_byte, old_end_byte, new_end_byte: u32, start_point, old_end_point, new_end_point: SyntaxPoint }
 struct SyntaxStream { context:rawptr,read:fn(rawptr,u32,*u32)*const u8,done:fn(rawptr),length,low,high:u32,revision,document_revision:u64 }
 struct SyntaxSnapshot { next:*SyntaxSnapshot,arena:*mem.Arena,text:buffer.TextSnapshot }
 syntax_snapshots:*SyntaxSnapshot=nil
@@ -115,14 +120,17 @@ fn syntax_snapshot_read(context:rawptr,byte:u32,length:*u32) *const u8 { return 
 fn syntax_snapshot_done(context:rawptr) {}
 fn syntax_snapshot_collect() {}
 fn syntax_stream(handle:rawptr,request:*const SyntaxStream) i32 { probe_updates+=1 return 0 }
+fn syntax_stream_edit(handle:rawptr,request:*const SyntaxStream,edit:*const SyntaxEdit,edit_revision:u64,edit_old_length:u32) i32 { probe_updates+=1 return 0 }
 fn syntax_stream_needed(handle:rawptr,revision:u64) i32 { return 0 }
+fn syntax_real(handle:rawptr) bool { return false }
+fn syntax_name(handle:rawptr) *const u8 { return nil }
 fn syntax_colors_ensure(slot:*Slot,needed:usize) bool { return needed <= slot.colors.len }
 struct SyntaxChange { revision:u64, low, old_high, high, old_length, row, column:u32 }
 struct SyntaxKeep { low, old_high, high, old_length, line_low, line_high:u32 }
 struct DiskWatch { identity,epoch:u64, path:[4096]u8,length:usize, dirty,ready:bool,next:*Slot }
 struct DiskState { worker:rawptr,retry:bool,first,last:*Slot, initialized:bool }
 struct SyntaxState { first,filetype_first,filetype_last:*Slot }
-struct Slot { document:*buffer.Document,file:files.State,terminal:Terminal,watch:DiskWatch,disk_changed:bool,colors:[]u8,identity:u64,index:usize,syntax:rawptr,syntax_checked:bool,syntax_revision,syntax_used:u64,syntax_window_low,syntax_window_high,syntax_shown_low,syntax_shown_high,syntax_view_low,syntax_view_high:usize,syntax_window_tag,syntax_shown_tag,syntax_window_revision:u64,syntax_owner:*App,syntax_next,syntax_previous:*Slot,filetype_length:usize,filetype:[65]u8,filetype_dirty:bool,filetype_next:*Slot,inferred_filetype:bool,recovery_revision,recovery_identity:u64 }
+struct Slot { document:*buffer.Document,file:files.State,terminal:Terminal,watch:DiskWatch,disk_changed:bool,colors:[]u8,identity:u64,index:usize,syntax:rawptr,syntax_checked:bool,syntax_revision,syntax_used:u64,syntax_window_low,syntax_window_high,syntax_shown_low,syntax_shown_high,syntax_view_low,syntax_view_high:usize,syntax_window_tag,syntax_shown_tag,syntax_window_revision:u64,syntax_last_snapshot:buffer.TextSnapshot,syntax_last_snapshot_valid:bool,syntax_owner:*App,syntax_next,syntax_previous:*Slot,filetype_length:usize,filetype:[65]u8,filetype_dirty:bool,filetype_next:*Slot,inferred_filetype:bool,recovery_revision,recovery_identity:u64 }
 struct Terminal {handle:rawptr}
 struct Pane {used,branch:bool,slot:usize}
 struct View {panes:[15]Pane,revision:u64}
@@ -199,8 +207,8 @@ with tempfile.TemporaryDirectory(prefix='dna-worksets-') as temporary:
     (directory/'settings').mkdir(); (directory/'settings/settings.dyn').write_text('pub fn trim(value:[]const u8) []const u8 {return value}')
     source = BASE + '\nuse "./platform"\nuse "./settings"\nuse "std/os/linux/sys"\n'
     source += functions(args.source_root/'disk.dyn', ['disk_dirty_slot', 'disk_register', 'disk_process', 'disk_tick'])
-    source += '\n' + functions(args.source_root/'syntax.dyn', ['syntax_track', 'syntax_untrack', 'slot_syntax_release', 'syntax_trim', 'syntax_slot_tick', 'syntax_copy', 'syntax_window_needed', 'syntax_window_tick', 'syntax_visible', 'syntax_tick', 'syntax_waiting', 'filetype_dirty_slot', 'configured_filetype_slot', 'configured_filetypes'])
-    source += '\nconst SyntaxMargin: usize = 524288\nconst SyntaxWindowBit: u64 = 9223372036854775808\nconst SyntaxWindowLimit: usize = 8388608\n'
+    source += '\n' + functions(args.source_root/'syntax.dyn', ['syntax_track', 'syntax_untrack', 'slot_syntax_snapshot_release', 'slot_syntax_release', 'syntax_trim', 'syntax_uses_stream', 'syntax_slot_tick', 'syntax_copy', 'syntax_window_needed', 'syntax_snapshot_boundary', 'syntax_window_tick', 'syntax_visible', 'syntax_tick', 'syntax_waiting', 'filetype_dirty_slot', 'configured_filetype_slot', 'configured_filetypes'])
+    source += '\nconst SyntaxStreamThreshold: usize = 65536\nconst SyntaxInjectStreamThreshold: usize = 1048576\nconst SyntaxMargin: usize = 16384\nconst SyntaxWindowBit: u64 = 9223372036854775808\nconst SyntaxWindowLimit: usize = 262144\n'
     source += '\n' + functions(args.source_root/'persistence.dyn', ['recovery_needed'])
     source += '''
 fn probe_number(value:usize) {

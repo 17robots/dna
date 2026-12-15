@@ -286,32 +286,25 @@ fn draw_word_highlights(renderer: rawptr, app: *App, doc: *const buffer.Document
   }
   if all_digits { return }
   if viewport.end - viewport.start > 131072 { return }
+  window_text := buffer.range(doc, viewport.start, viewport.end)
   first := word_buf[0]
-  at := viewport.start
+  rel: usize = 0
   drawn: usize = 0
-  for at + w_len <= viewport.end && drawn < 64 {
-    if buffer.byte_at(doc, at) == first {
-      left_ok := at == 0 || !word_byte(buffer.byte_at(doc, at - 1))
-      right_ok := at + w_len >= doc.length || !word_byte(buffer.byte_at(doc, at + w_len))
-      if left_ok && right_ok {
-        matched := true
-        for j in 1..w_len {
-          if buffer.byte_at(doc, at + j) != word_buf[j] {
-            matched = false
-            break
-          }
-        }
-        if matched {
-          if at != w_start {
-            _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, at, at + w_len, word_occurrence_paint, renderer)
-            drawn += 1
-          }
-          at += w_len
-          continue
-        }
+  for rel + w_len <= window_text.len && drawn < 64 {
+    hit := buffer.find_byte_in(window_text, rel, first)
+    if hit + w_len > window_text.len { break }
+    at := viewport.start + hit
+    left_ok := at == 0 || (hit > 0 && !word_byte(window_text[hit - 1])) || (hit == 0 && !word_byte(buffer.byte_at(doc, at - 1)))
+    right_ok := at + w_len >= doc.length || (hit + w_len < window_text.len && !word_byte(window_text[hit + w_len])) || (hit + w_len == window_text.len && !word_byte(buffer.byte_at(doc, at + w_len)))
+    if left_ok && right_ok && buffer.equal(window_text[hit..hit + w_len], word_buf[..w_len]) {
+      if at != w_start {
+        _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, at, at + w_len, word_occurrence_paint, renderer)
+        drawn += 1
       }
+      rel = hit + w_len
+      continue
     }
-    at += 1
+    rel = hit + 1
   }
 }
 
@@ -458,9 +451,17 @@ fn draw_substitute_preview(renderer: rawptr, app: *App, doc: *const buffer.Docum
     add_text(pat_buf[..], &pat_len, "(?i)")
   }
   add_text(pat_buf[..], &pat_len, query[spec.pat_start..spec.pat_end])
-  compiled := pattern.open_lines(pat_buf[..pat_len])
+  if !app.search_state.sub_cached || app.search_state.sub_query_len != pat_len || !buffer.equal(app.search_state.sub_query[..app.search_state.sub_query_len], pat_buf[..pat_len]) {
+    if app.search_state.sub_cached {
+      pattern.close(&app.search_state.sub_pattern)
+      app.search_state.sub_cached = false
+    }
+    app.search_state.sub_pattern = pattern.open_lines(pat_buf[..pat_len])
+    app.search_state.sub_query_len = copy_text(app.search_state.sub_query[..], pat_buf[..pat_len])
+    app.search_state.sub_cached = true
+  }
+  compiled := &app.search_state.sub_pattern
   if !compiled.valid { return }
-  defer pattern.close(&compiled)
   first_vis := buffer.row_at(doc, viewport.start)
   last_vis := buffer.row_at(doc, viewport.end - 1)
   r_start := spec.first_row
@@ -480,7 +481,7 @@ fn draw_substitute_preview(renderer: rawptr, app: *App, doc: *const buffer.Docum
     if line_high <= line_low { continue }
     search_at := line_low
     for search_at < line_high && drawn < 64 {
-      m := pattern.find_document(&compiled, doc, search_at)
+      m := pattern.find_document(compiled, doc, search_at)
       if !m.found || m.start >= line_high { break }
       m_end := m.end
       if m_end > line_high {
@@ -499,8 +500,20 @@ fn draw_substitute_preview(renderer: rawptr, app: *App, doc: *const buffer.Docum
     }
   }
 }
+struct BracketMatchCache {
+  doc: *const buffer.Document,
+  revision: u64,
+  head: usize,
+  insert: bool,
+  result: MatchingBracket,
+}
+bracket_match_cache: BracketMatchCache
 fn draw_matching_brackets(renderer: rawptr, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, head: usize, insert: bool) {
-  pair := find_matching_bracket(doc, head, insert)
+  if doc == nil { return }
+  if bracket_match_cache.doc != doc || bracket_match_cache.revision != doc.revision || bracket_match_cache.head != head || bracket_match_cache.insert != insert {
+    bracket_match_cache = BracketMatchCache{ doc: doc, revision: doc.revision, head: head, insert: insert, result: find_matching_bracket(doc, head, insert) }
+  }
+  pair := bracket_match_cache.result
   if !pair.found { return }
   if pair.open_pos >= viewport.start && pair.open_pos < viewport.end {
     _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, pair.open_pos, pair.open_pos + 1, bracket_match_paint, renderer)
@@ -572,11 +585,27 @@ fn draw_search_match_range(renderer: rawptr, doc: *const buffer.Document, text: 
 // Callback rectangles borrow this traversal and must be copied if retained.
 fn selection_regions(doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, low, high: usize, emit: fn(rawptr, *const platform.Rect)bool, data: rawptr) bool {
   if low > high || high > doc.length || emit == nil { return false }
-  if low == high { return true }
-  at := viewport.start
-  row: usize = 0
+  if low == high || high <= viewport.start || low >= viewport.end { return true }
+  start_offset := low
+  if start_offset < viewport.start {
+    start_offset = viewport.start
+  }
+  first_vis_row := text.first_row
+  start_row := buffer.row_at(doc, start_offset)
+  if start_row < first_vis_row {
+    start_row = first_vis_row
+  }
+  at := buffer.row_start(doc, start_row)
+  if at < viewport.start {
+    at = viewport.start
+  }
+  row := start_row - first_vis_row
+  logical_row := start_row
   for at < viewport.end && at < high {
-    ending := buffer.line_end(doc, at)
+    ending := doc.length
+    if logical_row + 1 < doc.line_count {
+      ending = buffer.row_start(doc, logical_row + 1) - 1
+    }
     after := ending
     if after < doc.length {
       after += 1
@@ -593,7 +622,6 @@ fn selection_regions(doc: *const buffer.Document, text: *const LineLayout, viewp
       if high < finish {
         finish = high
       }
-      logical_row := buffer.row_at(doc, at)
       if logical_row < text.first_row || logical_row >= text.first_row + text.count { return false }
       handle := text.lines[text.rows[logical_row - text.first_row]].text
       bands := SelectionBands{ emit: emit, data: data, x: x - scroll_x, y: y + viewport.y + #cast(f32, row) * typography.line - scroll_y, height: typography.line }
@@ -625,6 +653,7 @@ fn selection_regions(doc: *const buffer.Document, text: *const LineLayout, viewp
     if after <= at { break }
     at = after
     row += 1
+    logical_row += 1
   }
   return true
 }

@@ -15,7 +15,8 @@ struct Explorer {
   path: [4096]u8,
   context: ExplorerContext,
   document: *buffer.Document,
-  vim: VimState,
+  vim_arena: *mem.Arena,
+  vim: *VimState,
   insert: bool,
   extend: bool,
   commands: bool,
@@ -31,29 +32,86 @@ struct Explorer {
   path_length: usize,
   edit_count: usize,
   preview_row: usize,
-  retiring_text: [8192]u8,
+  retiring_text: []u8,
   retiring_length: usize,
   columns_geometry: motion.Rectangle,
   columns_frame: u64,
 }
 
-fn directory_entries_ensure(app: *App) bool {
-  if app.directory_state.entries.len != 0 { return true }
-  allocated := arena_owner.create(buffer.RowAnchorLimit * #sizeof(Entry) + 64)
+fn explorer_vim_ensure(app: *App) *VimState {
+  if app.explorer.vim != nil { return app.explorer.vim }
+  allocated := arena_owner.create(#sizeof(VimState) + 64)
   host.small_pages(allocated.data)
-  raw := mem.push_bytes(allocated, buffer.RowAnchorLimit * #sizeof(Entry))
+  app.explorer.vim_arena = allocated
+  app.explorer.vim = mem.push<VimState>(allocated)
+  app.explorer.vim.* = VimState{}
+  return app.explorer.vim
+}
+
+fn directory_entries_reserve(app: *App, need: usize) bool {
+  if need <= app.directory_state.entries.len { return true }
+  if need > buffer.RowAnchorLimit { return false }
+  cap := app.directory_state.entries.len * 2
+  if cap < 64 {
+    cap = 64
+  }
+  for cap < need {
+    cap *= 2
+  }
+  if cap > buffer.RowAnchorLimit {
+    cap = buffer.RowAnchorLimit
+  }
+  allocated := arena_owner.try_create(cap * #sizeof(Entry) + 64)
+  if allocated == nil { return false }
+  host.small_pages(allocated.data)
+  raw := mem.push_bytes(allocated, cap * #sizeof(Entry))
+  next := #slice(#cast(*Entry, &raw[0]), cap)
+  if app.directory_state.count > 0 && app.directory_state.entries.len > 0 {
+    _ = slice.copy(next[..app.directory_state.count], app.directory_state.entries[..app.directory_state.count])
+  }
+  if app.directory_state.entries_arena != nil {
+    arena_owner.release(app.directory_state.entries_arena)
+  }
   app.directory_state.entries_arena = allocated
-  app.directory_state.entries = #slice(#cast(*Entry, &raw[0]), buffer.RowAnchorLimit)
+  app.directory_state.entries = next
   return true
 }
 
-fn explorer_edits_ensure(app: *App) bool {
-  if app.explorer.edits.len != 0 { return true }
-  allocated := arena_owner.create(buffer.RowAnchorLimit * #sizeof(FileEdit) + 64)
+fn directory_entries_ensure(app: *App) bool {
+  return directory_entries_reserve(app, 64)
+}
+
+fn explorer_edits_ensure(app: *App, need: usize) bool {
+  if need <= app.explorer.edits.len { return true }
+  if need > buffer.RowAnchorLimit { return false }
+  cap := app.explorer.edits.len * 2
+  if cap < 64 {
+    cap = 64
+  }
+  for cap < need {
+    cap *= 2
+  }
+  if cap > buffer.RowAnchorLimit {
+    cap = buffer.RowAnchorLimit
+  }
+  allocated := arena_owner.try_create(cap * #sizeof(FileEdit) + 64)
+  if allocated == nil { return false }
   host.small_pages(allocated.data)
-  raw := mem.push_bytes(allocated, buffer.RowAnchorLimit * #sizeof(FileEdit))
+  raw := mem.push_bytes(allocated, cap * #sizeof(FileEdit))
+  next := #slice(#cast(*FileEdit, &raw[0]), cap)
+  if app.explorer.edit_count > 0 && app.explorer.edits.len > 0 {
+    _ = slice.copy(next[..app.explorer.edit_count], app.explorer.edits[..app.explorer.edit_count])
+  }
+  if app.explorer.vim_arena != nil {
+    arena_owner.release(app.explorer.vim_arena)
+    app.explorer.vim_arena = nil
+    app.explorer.vim = nil
+  }
+  if app.explorer.edits_arena != nil {
+    arena_owner.release(app.explorer.edits_arena)
+  }
   app.explorer.edits_arena = allocated
-  app.explorer.edits = #slice(#cast(*FileEdit, &raw[0]), buffer.RowAnchorLimit)
+  app.explorer.edits = next
   return true
 }
 
@@ -142,7 +200,11 @@ fn explorer_load(app: *App) {
       retiring_length -= 1
     }
   }
-  app.explorer.retiring_length = copy_text(app.explorer.retiring_text[..], buffer.range(app.explorer.document, 0, retiring_length))
+  if explorer_context_ensure(app) {
+    app.explorer.retiring_length = copy_text(app.explorer.retiring_text, buffer.range(app.explorer.document, 0, retiring_length))
+  } else {
+    app.explorer.retiring_length = 0
+  }
   _ = buffer.load(app.explorer.document, listing[..used])
   buffer.track_rows(app.explorer.document, app.directory_state.count)
   buffer.move_to(app.explorer.document, selected_cursor, false)
@@ -151,7 +213,9 @@ fn explorer_load(app: *App) {
   app.explorer.scroll_y = 0.0
   app.explorer.insert = false
   app.explorer.extend = false
-  app.explorer.vim = VimState{}
+  if app.explorer.vim != nil {
+    app.explorer.vim.* = VimState{}
+  }
   app.explorer.stale = false
   app.explorer.edit_count = 0
   explorer_context_reset(app)
@@ -168,7 +232,7 @@ fn explorer_selected(app: *App) {
 }
 fn explorer_add_edit(app: *App, kind: FileAction, original: usize, name: []const u8) bool {
   if app.explorer.edit_count == buffer.RowAnchorLimit { return false }
-  if !explorer_edits_ensure(app) { return false }
+  if !explorer_edits_ensure(app, app.explorer.edit_count + 1) { return false }
   edit := &app.explorer.edits[app.explorer.edit_count]
   edit.kind = kind
   edit.original = original
@@ -748,6 +812,11 @@ fn explorer_release(app: *App) {
     app.explorer.arena = nil
     app.explorer.document = nil
   }
+  if app.explorer.vim_arena != nil {
+    arena_owner.release(app.explorer.vim_arena)
+    app.explorer.vim_arena = nil
+    app.explorer.vim = nil
+  }
   if app.explorer.edits_arena != nil {
     arena_owner.release(app.explorer.edits_arena)
     app.explorer.edits_arena = nil
@@ -767,10 +836,19 @@ fn explorer_release(app: *App) {
     app.explorer.context.storage = nil
     empty_children: []Entry
     empty_trail: []ExplorerColumn
+    empty_bytes: []u8
     app.explorer.context.children = empty_children
     app.explorer.context.trail = empty_trail
+    app.explorer.context.anchor = empty_bytes
+    app.explorer.context.preview = empty_bytes
+    app.explorer.context.preview_path = empty_bytes
+    app.explorer.retiring_text = empty_bytes
     app.explorer.context.child_count = 0
     app.explorer.context.trail_count = 0
+    app.explorer.context.anchor_length = 0
+    app.explorer.context.preview_length = 0
+    app.explorer.context.preview_path_length = 0
+    app.explorer.retiring_length = 0
   }
 }
 // Mouse in the explorer: click a row to select it, double-click to open;

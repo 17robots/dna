@@ -2,6 +2,7 @@ extern fn picker_native_open "dna_picker_open"() rawptr
 extern fn picker_native_submit "dna_picker_submit"(worker: rawptr, root: *const u8) u64
 extern fn picker_native_poll "dna_picker_poll"(worker: rawptr, generation: u64, count: *usize, visited: *usize, flags: *u32) i32
 extern fn picker_native_row "dna_picker_row"(worker: rawptr, generation: u64, index: usize, output: *u8, capacity: usize) usize
+extern fn picker_native_rows "dna_picker_rows"(worker: rawptr, generation: u64, start_index: usize, max_count: usize, names_out: *u8, names_capacity: usize, names_used_out: *usize, offsets_out: *usize, dest_base: usize) usize
 extern fn picker_native_changed "dna_picker_changed"(worker: rawptr) i32
 extern fn picker_native_close "dna_picker_close"(worker: rawptr)
 fn picker_index_submit(app: *App) {
@@ -62,8 +63,8 @@ fn picker_index_grow_names(index: *PickerIndex, need: usize) bool {
   next_arena := arena_owner.try_create(capacity + 64)
   if next_arena == nil { return false }
   next := mem.push_bytes(next_arena, capacity)
-  for i in 0..index.used {
-    next[i] = index.names[i]
+  if index.used > 0 {
+    _ = copy_text(next, index.names[..index.used])
   }
   if index.names_arena != nil {
     arena_owner.release(index.names_arena)
@@ -102,17 +103,46 @@ fn picker_index_receive(app: *App) bool {
   index.limited = (flags & 1) != 0
   index.error = (flags & 2) != 0
   state.watch_fallback = (flags & 4) != 0
-  for row in state.received_count..count {
-    if !picker_index_grow_offsets(index, index.count + 1) || !picker_index_grow_names(index, index.used + 512) {
+  row := state.received_count
+  if row < count {
+    want_rows := index.count + (count - row)
+    if want_rows > PickerIndexRows {
+      want_rows = PickerIndexRows
       index.limited = true
-      break
     }
-    length := picker_native_row(state.worker, state.generation, row, &index.names[index.used], index.names.len - index.used)
-    if length > 0 {
-      index.names[index.used + length] = 0
-      index.offsets[index.count] = index.used
-      index.used += length + 1
-      index.count += 1
+    if !picker_index_grow_offsets(index, want_rows) {
+      index.limited = true
+      want_rows = index.offsets.len
+    }
+    row_limit := row + (want_rows - index.count)
+    for row < row_limit {
+      remaining := row_limit - row
+      if index.names.len - index.used < 512 {
+        want_bytes := index.used + remaining * 64
+        if want_bytes < index.used + 8192 {
+          want_bytes = index.used + 8192
+        }
+        if want_bytes > PickerIndexBytes {
+          want_bytes = PickerIndexBytes
+        }
+        if want_bytes <= index.names.len || !picker_index_grow_names(index, want_bytes) {
+          if index.names.len - index.used < 512 {
+            index.limited = true
+            break
+          }
+        }
+      }
+      bytes_copied: usize = 0
+      got := picker_native_rows(state.worker, state.generation, row, remaining, &index.names[index.used], index.names.len - index.used, &bytes_copied, &index.offsets[index.count], index.used)
+      if got == 0 {
+        if index.names.len - index.used < 512 {
+          index.limited = true
+        }
+        break
+      }
+      index.used += bytes_copied
+      index.count += got
+      row += got
     }
   }
   state.received_count = count
@@ -123,11 +153,14 @@ fn picker_index_receive(app: *App) bool {
 }
 fn picker_index_name(index: *PickerIndex, row: usize) []const u8 {
   start := index.offsets[row]
-  length: usize = 0
-  for index.names[start + length] != 0 {
-    length += 1
+  end := index.used
+  if row + 1 < index.count {
+    end = index.offsets[row + 1]
   }
-  return index.names[start..start + length]
+  if end > start && index.names[end - 1] == 0 {
+    end -= 1
+  }
+  return index.names[start..end]
 }
 fn picker_index_tick(app: *App) bool {
   state := &app.picker_state
