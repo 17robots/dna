@@ -59,7 +59,9 @@ while True:
         result=[edit('formatted')]
     elif method=='textDocument/hover':result={'contents':{'kind':'markdown','value':'**fixture hover**'}}
     elif method=='textDocument/inlayHint':result=[{'position':{'line':0,'character':0},'label':': Str','kind':1}]
-    elif method=='textDocument/semanticTokens/full':result={'data':[0,0,2,0,0,0,3,4,1,0]}
+    elif method=='textDocument/semanticTokens/full':
+        extra=int(os.environ.get('FAKE_LSP_SEMANTIC_TOKENS','0'))
+        result={'data':[0,0,2,0,0,0,3,4,1,0]+[0,0,1,0,0]*extra}
     elif method=='textDocument/documentSymbol':
         # Nested DocumentSymbols: every line naming 'fn NAME' becomes a symbol,
         # and lines naming 'method NAME' become its children.
