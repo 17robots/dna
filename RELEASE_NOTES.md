@@ -1,3 +1,30 @@
+# DNA 0.1.0-preview.39
+
+Experimental preview built with the published Dyn **0.1.0-preview.73** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.39`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 38
+
+- **Fix LSP arena exhaustion crash on dense semantic token responses:** Sized
+  the `lsp_receive` work arena in `src/lsp_requests.dyn` via
+  `lsp_receive_budget(size)` using `#sizeof(json.Value)` (up to `~38×` payload
+  bytes + `64 KiB` slack, with overflow protection) instead of `size * 16 +
+  65536`. Dense integer arrays returned by `textDocument/semanticTokens/full`
+  (such as `dyn lsp` on medium/large `.dyn` files) expand by `~33–36×` into
+  `json.Value` nodes and previously panicked with `arena exhausted: it reached
+  its limit`.
+- **Regression coverage:** Added dense `textDocument/semanticTokens/full`
+  regression tests in `tests/editor/operation_smoke.dyn` and end-to-end
+  JSON-RPC coverage in `tests/lsp_symbols.py` / `tests/fake_lsp.py`.
+
+## Verification
+
+- `dyn vet src`, `just fmt-check`, `just check-targets` (all 12 targets),
+  `python3 tests/site.py`, `just smoke`, and direct `dyn lsp` verification on
+  `src/main.dyn` and `src/buffer/rope.dyn`: pass with Dyn `0.1.0-preview.73`.
+
 # DNA 0.1.0-preview.38
 
 Experimental preview built with the published Dyn **0.1.0-preview.73** compiler,

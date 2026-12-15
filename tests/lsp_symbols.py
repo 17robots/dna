@@ -39,6 +39,7 @@ for binary in binaries:
                    TERM='xterm-256color', DNA_CONFIG=str(config), DNA_RECOVERY='0',
                    DNA_DEFAULT_SERVERS='0', DNA_LANGUAGE_DIR=str(directory / 'languages'),
                    DNA_DYN_LSP=shlex.join([sys.executable, str(ROOT / 'tests/fake_lsp.py')]),
+                   FAKE_LSP_SEMANTIC_TOKENS='1500',
                    LD_LIBRARY_PATH=str(ROOT / 'build/deps/install/lib'))
         for name in ('LD_PRELOAD', 'DNA_RENDER_TRACE', 'DYN_EDITOR_SMOKE'):
             env.pop(name, None)
