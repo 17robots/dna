@@ -259,7 +259,6 @@ fn main() {
  snapshot(actual)
  at:=#cast(usize,150*native_gui.surface.width+250)*4
  check(actual[at]==55 && actual[at+4]==111 && actual[at+8]==199,"atlas eviction overwrote pending glyph pixels")
- }
  check(gui_present(renderer),"swap")
  retained:=gui_create_texture(renderer,0,2,2,2)
  check(retained!=nil,"retained target")
@@ -309,6 +308,7 @@ fn main() {
  gui_destroy_texture(retained)
  check(native_gui.textures==nil,"texture owner list leaked")
  gui_destroy_renderer(renderer)
+ }
 }
 '''
 with tempfile.TemporaryDirectory(prefix='dna-native-gpu-') as directory:

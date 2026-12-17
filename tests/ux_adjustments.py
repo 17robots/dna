@@ -431,12 +431,20 @@ for binary in binaries:
             # Currently open buffers (e.g. first.txt) also rank at the top when the query is empty.
             session.send(b' f', 0.5)
             wait(lambda: '.editorconfig' in screen() and 'pkg/keep.txt' in screen() and 'first.txt' in screen(), 'picker includes allowed dotfiles, nested files, and open buffers')
-            assert 'ignored.log' not in screen(), ('picker must skip root gitignored file', screen())
-            assert 'secret.tmp' not in screen(), ('picker must skip nested .gitignore file', screen())
-            assert 'deep_skip.txt' not in screen(), ('picker must skip **/ globstar gitignored file', screen())
-            first_idx = screen().find('first.txt')
-            keep_idx = screen().find('pkg/keep.txt')
+            # Inspect the left file-list column so previewing .gitignore cannot cause false positives.
+            picker_list = '\n'.join(
+                row.split('│')[1]
+                for row in session.rows()
+                if row.count('│') >= 3
+            )
+            assert 'ignored.log' not in picker_list, ('picker must skip root gitignored file', screen())
+            assert 'secret.tmp' not in picker_list, ('picker must skip nested .gitignore file', screen())
+            assert 'deep_skip.txt' not in picker_list, ('picker must skip **/ globstar gitignored file', screen())
+            first_idx = picker_list.find('first.txt')
+            keep_idx = picker_list.find('pkg/keep.txt')
+            gitignore_idx = picker_list.find('.gitignore')
             assert first_idx != -1 and keep_idx != -1 and first_idx < keep_idx, ('open buffer first.txt should rank ahead of unopened pkg/keep.txt', screen())
+            assert gitignore_idx != -1 and first_idx < gitignore_idx, ('open buffer first.txt should rank ahead of unopened .gitignore', screen())
             session.send(b'\x1b', 0.15)
             # Global search (Space /): smartcase matches FIRST_BODY with lowercase query and renders live file preview.
             session.send(b' /', 0.25)

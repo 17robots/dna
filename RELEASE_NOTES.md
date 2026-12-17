@@ -1,3 +1,39 @@
+# DNA 0.1.0-preview.43
+
+Experimental preview built with the published Dyn **0.1.0-preview.79** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.43`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 42
+
+- **Dyn preview 79 & `kit v0.11.1`:** Pinned Dyn `0.1.0-preview.79` (verified
+  platform checksums in `mise.toml`) and updated `kit` to `v0.11.1` in
+  `dyn.dcf` / `dyn.lock`.
+- **Fixed cross-thread region borrow race in desktop threads (`src/native/dyn/sync_desktop.dyn`):**
+  Moved worker entry/state/result into a separate `DesktopThreadWork` struct
+  without a `region` field so spawned worker threads on Windows and macOS no
+  longer auto-pin `DesktopThread.mem` concurrently with creator/joiner threads
+  (which could leave `active_count` non-zero and panic with
+  `region: destroyed while still borrowed by an active 'in' or read scope` on
+  `dna --gui` exit).
+- **Fixed file picker open-buffer ranking (`src/completion.dyn`):**
+  `picker_open_paths` now resolves `directory == "."` against the active
+  working directory, enforces directory-boundary matching, and deduplicates
+  relative paths so open buffers reliably rank ahead of unopened files
+  (including `.gitignore`) in `Space f`; updated `tests/ux_adjustments.py` to
+  assert ignored entries against the picker's left file-list column and verify
+  open-buffer ranking ahead of `.gitignore`.
+- **Fixed `tests/native_gpu.py` region scope:** Extended the test's lexical
+  `region` block to cover the recreated-renderer `snapshot(actual)` checks.
+
+## Verification
+
+- `just fmt-check`, `dyn vet src`, `just check-targets` (all 12 targets),
+  `python3 tests/site.py`, `just test`, `just smoke`, `tests/ux_adjustments.py`,
+  `tests/native_gpu.py` staged compile check, and Windows cross-object checks:
+  pass with Dyn `0.1.0-preview.79`.
+
 # DNA 0.1.0-preview.42
 
 Experimental preview built with the published Dyn **0.1.0-preview.78** compiler,

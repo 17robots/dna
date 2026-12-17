@@ -4,15 +4,21 @@ use "core/io"
 // SDK threads on macOS and Windows provide the native TLS required by libc
 // and the linked parser/font libraries. Each adapter owns its region until join;
 // a failed join retains that owner for the common retirement/retry path.
-struct DesktopThread {
-  mem: region,
-  worker: *thread.Thread,
+// Keep worker state separate from DesktopThread.mem so the spawned thread
+// never auto-pins the parent-owned region while desktop_thread_create or
+// desktop_thread_join pins/unpins or destroys it on another thread.
+struct DesktopThreadWork {
   entry: fn(rawptr) rawptr,
   state: rawptr,
   result: usize,
 }
-fn desktop_thread_run(owner: *DesktopThread) {
-  owner.result = #cast(usize, owner.entry(owner.state))
+struct DesktopThread {
+  mem: region,
+  worker: *thread.Thread,
+  work: DesktopThreadWork,
+}
+fn desktop_thread_run(work: *DesktopThreadWork) {
+  work.result = #cast(usize, work.entry(work.state))
 }
 fn desktop_thread_create(output: *usize, attributes: rawptr, entry: fn(rawptr) rawptr, state: rawptr) i32 {
   _ = attributes
@@ -22,10 +28,10 @@ fn desktop_thread_create(output: *usize, attributes: rawptr, entry: fn(rawptr) r
   for i in 0..bytes.len {
     bytes[i] = 0
   }
-  owner.entry = entry
-  owner.state = state
+  owner.work.entry = entry
+  owner.work.state = state
   in owner.mem {
-    owner.worker = thread.spawn(desktop_thread_run, owner, thread.SpawnOptions{ stack_size: 1048576 }) catch nil
+    owner.worker = thread.spawn(desktop_thread_run, &owner.work, thread.SpawnOptions{ stack_size: 1048576 }) catch nil
   }
   if owner.worker == nil {
     {
@@ -44,7 +50,7 @@ fn desktop_thread_join(handle: usize, result: rawptr) i32 {
     return 1
   }
   if result != nil {
-    #cast(*rawptr, result).* = #cast(rawptr, owner.result)
+    #cast(*rawptr, result).* = #cast(rawptr, owner.work.result)
   }
   {
     dead := #take(&owner.mem)

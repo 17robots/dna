@@ -5,7 +5,7 @@
 DNA pins one Dyn preview at a time and ports in batches; see
 [dyn-versions.md](dyn-versions.md).
 
-Current source uses **Dyn 0.1.0-preview.78**, pinned with verified platform
+Current source uses **Dyn 0.1.0-preview.79**, pinned with verified platform
 checksums in `mise.toml`. Its installed SDK includes the required `heap/ui/box`,
 native window bridge sources, and runtime objects; a sibling checkout is optional.
 
