@@ -29,7 +29,7 @@ struct LazyLoad {
   meta: *LeafMeta,
   jobs: [16]LoadJob,
   workers: usize,
-  arena: *mem.Arena,
+  thread_mem: region,
   threads: [16]*thread.Thread,
   started: [16]bool,
   done: atomic.AtomicU32,
@@ -64,11 +64,16 @@ pub fn load_storage_lazy(document: *Document, storage: *TextStorage, length: usi
   if shown == 0 || !valid(bytes[..shown]) { return load_storage(document, storage, length) }
   load := #cast(*LazyLoad, rope_malloc(#sizeof(LazyLoad)))
   if load == nil { return load_storage(document, storage, length) }
-  load.* = LazyLoad{ block: storage.block, offset: shown, total: length - shown }
+  raw_load := #slice(#cast(*u8, load), #sizeof(LazyLoad))
+  for i in 0..raw_load.len {
+    raw_load[i] = 0
+  }
+  load.block = storage.block
+  load.offset = shown
+  load.total = length - shown
   storage.block.refs += 1
   load.leaves = (load.total + LeafLimit - 1) / LeafLimit
   load.meta = #cast(*LeafMeta, rope_malloc(load.leaves * #sizeof(LeafMeta)))
-  load.arena = mem.arena_alloc(4096)
   if load.meta == nil {
     #panic("cannot allocate text tables")
   }
@@ -92,11 +97,13 @@ pub fn load_storage_lazy(document: *Document, storage: *TextStorage, length: usi
 }
 fn lazy_launch(load: *LazyLoad) {
   atomic.store_u32(&load.done, 0, atomic.SeqCst)
-  for index in 0..load.workers {
-    load.threads[index] = thread.spawn(load.arena, lazy_job_run, &load.jobs[index], thread.SpawnOptions{ stack_size: ParallelStack }) catch nil
-    load.started[index] = load.threads[index] != nil
-    if !load.started[index] {
-      lazy_job_run(&load.jobs[index])
+  in load.thread_mem {
+    for index in 0..load.workers {
+      load.threads[index] = thread.spawn(lazy_job_run, &load.jobs[index], thread.SpawnOptions{ stack_size: ParallelStack }) catch nil
+      load.started[index] = load.threads[index] != nil
+      if !load.started[index] {
+        lazy_job_run(&load.jobs[index])
+      }
     }
   }
 }
@@ -113,7 +120,10 @@ fn lazy_join(load: *LazyLoad) {
 fn lazy_free(load: *LazyLoad) {
   lazy_join(load)
   rope_free(#cast(rawptr, load.meta))
-  mem.arena_release(load.arena)
+  {
+    dropped := #take(&load.thread_mem)
+    _ = dropped
+  }
   rope_block_release(load.block)
   rope_free(#cast(rawptr, load))
 }

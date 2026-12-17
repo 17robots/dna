@@ -1,9 +1,8 @@
-use "heap/mem"
 // Vim registers, text operators, formatting, put, replace, and insert finish.
 // ---------------------------------------------------------------------------
 // Registers
 
-struct VimText { text: []const u8, linewise: bool, system: rawptr }
+struct VimText { text: []const u8, linewise: bool }
 
 fn vim_register_slot(app: *App) *Clipboard {
   if vim_state(app).register >= 1 && vim_state(app).register <= 26 {
@@ -18,86 +17,82 @@ fn vim_store(app: *App, text: []const u8, linewise_in: bool) {
   slot := vim_register_slot(app)
   // "A appends. Lines added to characters make the register linewise with
   // the old text as its own line, as in Vim.
-  old: []const u8 = ""
-  separator: []const u8 = ""
   if vim_state(app).register_append && slot != &app.register_state.clipboard && slot.owned {
-    old = slot.text
-    if linewise && !slot.linewise && old.len > 0 {
-      separator = "\n"
-    }
-    if !linewise && slot.linewise {
-      linewise = true
-      separator = ""
-      if text.len > 0 && text[text.len - 1] != 10 {
-        // The appended characters become a line of their own.
-        total := old.len + text.len + 1
-        allocated := arena_owner.create(total + 1)
-        storage := mem.push_bytes(allocated, total + 1)
-        _ = buffer.copy_bytes(&storage[0], &old[0], old.len)
-        _ = buffer.copy_bytes(&storage[old.len], &text[0], text.len)
-        storage[total - 1] = 10
-        storage[total] = 0
-        vim_store_owned(app, slot, allocated, storage[..total], true)
-        return
+    region {
+      old := #clone(slot.text)
+      separator: []const u8 = ""
+      trailing_newline := false
+      if linewise && !slot.linewise && old.len > 0 {
+        separator = "\n"
       }
+      if !linewise && slot.linewise {
+        linewise = true
+        separator = ""
+        if text.len > 0 && text[text.len - 1] != 10 {
+          // The appended characters become a line of their own.
+          trailing_newline = true
+        }
+      }
+      extra: usize = 0
+      if trailing_newline {
+        extra = 1
+      }
+      total := old.len + separator.len + text.len + extra
+      combined := #alloc([]u8, total)
+      if old.len > 0 {
+        _ = buffer.copy_bytes(&combined[0], &old[0], old.len)
+      }
+      if separator.len > 0 {
+        combined[old.len] = 10
+      }
+      _ = buffer.copy_bytes(&combined[old.len + separator.len], &text[0], text.len)
+      if trailing_newline {
+        combined[total - 1] = 10
+      }
+      vim_store_owned(app, slot, combined, linewise)
+    }
+    return
+  }
+  vim_store_owned(app, slot, text, linewise)
+}
+fn vim_store_owned(app: *App, slot: *Clipboard, text: []const u8, linewise: bool) {
+  clipboard_slot_clear(slot)
+  in slot.mem {
+    storage := #alloc([]u8, text.len + 1)
+    _ = buffer.copy_bytes(&storage[0], &text[0], text.len)
+    storage[text.len] = 0
+    slot.text = storage[..text.len]
+    if slot == &app.register_state.clipboard && !platform.clipboard_set(&storage[0]) {
+      notice(app, "Clipboard copy failed.")
     }
   }
-  total := old.len + separator.len + text.len
-  allocated := arena_owner.create(total + 1)
-  storage := mem.push_bytes(allocated, total + 1)
-  if old.len > 0 {
-    _ = buffer.copy_bytes(&storage[0], &old[0], old.len)
-  }
-  if separator.len > 0 {
-    storage[old.len] = 10
-  }
-  _ = buffer.copy_bytes(&storage[old.len + separator.len], &text[0], text.len)
-  storage[total] = 0
-  vim_store_owned(app, slot, allocated, storage[..total], linewise)
-}
-fn vim_store_owned(app: *App, slot: *Clipboard, allocated_in: *mem.Arena, storage: []u8, linewise: bool) {
-  allocated := allocated_in
-  text := storage
-  if slot.owned {
-    arena_owner.release(slot.arena)
-    slot.arena = nil
-  }
-  slot.arena = allocated
-  allocated = nil
   slot.owned = true
-  slot.text = storage[..text.len]
   slot.count = 1
   slot.starts[0] = 0
   slot.lengths[0] = text.len
   slot.linewise = linewise
-  if slot == &app.register_state.clipboard && !platform.clipboard_set(&storage[0]) {
-    notice(app, "Clipboard copy failed.")
-  }
 }
 // Text to put. The system clipboard wins when another program changed it;
 // text ending in a newline then counts as whole lines, like Vim's "+.
-fn vim_fetch(app: *App) VimText {
+fn vim_fetch(app: *App) VimText in region {
   slot := vim_register_slot(app)
-  if slot != &app.register_state.clipboard { return .{ text: slot.text, linewise: slot.linewise } }
+  if slot != &app.register_state.clipboard {
+    return .{ text: #clone(slot.text), linewise: slot.linewise }
+  }
   incoming := platform.clipboard_get()
-  if incoming == nil { return .{ text: slot.text, linewise: slot.linewise } }
+  if incoming == nil { return .{ text: #clone(slot.text), linewise: slot.linewise } }
+  defer platform.free(#cast(rawptr, incoming))
   length := c.string_length(incoming, buffer.Capacity + 1)
   if length == 0 {
     // No system clipboard (or it is empty): the stored text stands.
-    platform.free(#cast(rawptr, incoming))
-    return .{ text: slot.text, linewise: slot.linewise }
+    return .{ text: #clone(slot.text), linewise: slot.linewise }
   }
   system := #slice(incoming, length)
+  copied := #clone(system)
   if slot.owned && buffer.equal(system, slot.text) {
-    return .{ text: system, linewise: slot.linewise, system: #cast(rawptr, incoming) }
+    return .{ text: copied, linewise: slot.linewise }
   }
-  return .{ text: system, linewise: length > 0 && system[length - 1] == 10, system: #cast(rawptr, incoming) }
-}
-fn vim_fetch_release(fetched: *VimText) {
-  if fetched.system != nil {
-    platform.free(fetched.system)
-    fetched.system = nil
-  }
+  return .{ text: copied, linewise: length > 0 && system[length - 1] == 10 }
 }
 fn vim_register_done(app: *App) {
   vim_state(app).register = 0
@@ -247,87 +242,87 @@ fn vim_format_lines(app: *App, first: usize, last: usize) {
   low := buffer.line_start(doc, first)
   high := vim_text_end(doc, last)
   if high <= low { return }
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  source := mem.push_bytes(app.scratch, high - low)
-  buffer.copy_range(doc, low, high, source)
-  output := mem.push_bytes(app.scratch, (high - low) * 2 + 4096)
   used: usize = 0
-  leader := comment_token(app)
-  at: usize = 0
-  for at < source.len {
-    // One paragraph: consecutive non-blank lines with the first line's prefix.
-    line_end := at
-    for line_end < source.len && source[line_end] != 10 {
-      line_end += 1
-    }
-    if vim_format_blank(source[at..line_end]) {
-      add_text(output, &used, source[at..line_end])
-      if line_end < source.len {
-        add_text(output, &used, "\n")
-      }
-      at = line_end + 1
-      continue
-    }
-    prefix_length := vim_format_prefix(source[at..line_end], leader)
-    prefix: [256]u8
-    if prefix_length > 255 {
-      prefix_length = 255
-    }
-    _ = copy_text(prefix[..], source[at..at + prefix_length])
-    column: usize = 0
+  region {
+    source := #alloc([]u8, high - low)
+    buffer.copy_range(doc, low, high, source)
+    output := #alloc([]u8, (high - low) * 2 + 4096)
+    leader := comment_token(app)
+    at: usize = 0
     for at < source.len {
-      line_end = at
+      // One paragraph: consecutive non-blank lines with the first line's prefix.
+      line_end := at
       for line_end < source.len && source[line_end] != 10 {
         line_end += 1
       }
-      line := source[at..line_end]
-      if vim_format_blank(line) { break }
-      // A different indentation or comment leader starts a new paragraph,
-      // so code is never folded into a comment or the reverse.
-      if !buffer.equal(vim_format_kind(line, leader), vim_format_kind(prefix[..prefix_length], leader)) {
-        break
-      }
-      word := vim_format_prefix(line, leader)
-      for word < line.len {
-        for word < line.len && (line[word] == ' ' || line[word] == 9) {
-          word += 1
-        }
-        word_end := word
-        for word_end < line.len && line[word_end] != ' ' && line[word_end] != 9 {
-          word_end += 1
-        }
-        if word_end == word { break }
-        if column > 0 && column + 1 + (word_end - word) > VimFormatWidth {
+      if vim_format_blank(source[at..line_end]) {
+        add_text(output, &used, source[at..line_end])
+        if line_end < source.len {
           add_text(output, &used, "\n")
-          column = 0
         }
-        if column == 0 {
-          add_text(output, &used, prefix[..prefix_length])
-          column = prefix_length
-        } else {
-          add_text(output, &used, " ")
-          column += 1
-        }
-        add_text(output, &used, line[word..word_end])
-        column += word_end - word
-        word = word_end
+        at = line_end + 1
+        continue
       }
-      at = line_end + 1
+      prefix_length := vim_format_prefix(source[at..line_end], leader)
+      prefix: [256]u8
+      if prefix_length > 255 {
+        prefix_length = 255
+      }
+      _ = copy_text(prefix[..], source[at..at + prefix_length])
+      column: usize = 0
+      for at < source.len {
+        line_end = at
+        for line_end < source.len && source[line_end] != 10 {
+          line_end += 1
+        }
+        line := source[at..line_end]
+        if vim_format_blank(line) { break }
+        // A different indentation or comment leader starts a new paragraph,
+        // so code is never folded into a comment or the reverse.
+        if !buffer.equal(vim_format_kind(line, leader), vim_format_kind(prefix[..prefix_length], leader)) {
+          break
+        }
+        word := vim_format_prefix(line, leader)
+        for word < line.len {
+          for word < line.len && (line[word] == ' ' || line[word] == 9) {
+            word += 1
+          }
+          word_end := word
+          for word_end < line.len && line[word_end] != ' ' && line[word_end] != 9 {
+            word_end += 1
+          }
+          if word_end == word { break }
+          if column > 0 && column + 1 + (word_end - word) > VimFormatWidth {
+            add_text(output, &used, "\n")
+            column = 0
+          }
+          if column == 0 {
+            add_text(output, &used, prefix[..prefix_length])
+            column = prefix_length
+          } else {
+            add_text(output, &used, " ")
+            column += 1
+          }
+          add_text(output, &used, line[word..word_end])
+          column += word_end - word
+          word = word_end
+        }
+        at = line_end + 1
+      }
+      if at <= source.len {
+        add_text(output, &used, "\n")
+      }
     }
-    if at <= source.len {
-      add_text(output, &used, "\n")
+    // The text ends where the range did: drop a newline added after the last line.
+    if used > 0 && output[used - 1] == 10 && source[source.len - 1] != 10 {
+      used -= 1
     }
-  }
-  // The text ends where the range did: drop a newline added after the last line.
-  if used > 0 && output[used - 1] == 10 && source[source.len - 1] != 10 {
-    used -= 1
-  }
-  buffer.checkpoint(doc)
-  vim_set_range(doc, low, high)
-  if !buffer.replace(doc, output[..used]) {
-    status_error(app, "Formatting exceeds document capacity.")
-    return
+    buffer.checkpoint(doc)
+    vim_set_range(doc, low, high)
+    if !buffer.replace(doc, output[..used]) {
+      status_error(app, "Formatting exceeds document capacity.")
+      return
+    }
   }
   buffer.checkpoint(doc)
   vim_state(app).changed = true
@@ -370,64 +365,63 @@ fn vim_format_prefix(line: []const u8, leader: []const u8) usize {
 // non-blank of the first pasted line.
 fn vim_put(app: *App, after: bool, count: usize) {
   doc := vim_doc(app)
-  fetched := vim_fetch(app)
-  defer vim_fetch_release(&fetched)
-  vim_register_done(app)
-  if fetched.text.len == 0 { return }
-  body := fetched.text
-  size := body.len * count
-  if fetched.linewise && body[body.len - 1] != 10 {
-    size += count
-  }
-  reserved := arena_owner.create(size + 2)
-  defer arena_owner.release(reserved)
-  storage := mem.push_bytes(reserved, size + 2)
-  used: usize = 0
-  for copy in 0..count {
-    _ = buffer.copy_bytes(&storage[used], &body[0], body.len)
-    used += body.len
+  region {
+    fetched := vim_fetch(app)
+    vim_register_done(app)
+    if fetched.text.len == 0 { return }
+    body := fetched.text
+    size := body.len * count
     if fetched.linewise && body[body.len - 1] != 10 {
-      storage[used] = 10
-      used += 1
+      size += count
     }
-  }
-  head := buffer.head(doc)
-  buffer.checkpoint(doc)
-  vim_state(app).changed = true
-  if fetched.linewise {
-    position := buffer.line_start(doc, head)
-    inserted := storage[..used]
-    first_line := position
-    if after {
-      position = buffer.line_end(doc, head)
-      if position < doc.length {
-        position += 1
-        first_line = position
-      } else {
-        // After a last line without a newline: the newline goes first.
-        _ = buffer.move_bytes(&storage[1], &storage[0], used - 1)
-        storage[0] = 10
-        first_line = position + 1
+    storage := #alloc([]u8, size + 2)
+    used: usize = 0
+    for copy in 0..count {
+      _ = buffer.copy_bytes(&storage[used], &body[0], body.len)
+      used += body.len
+      if fetched.linewise && body[body.len - 1] != 10 {
+        storage[used] = 10
+        used += 1
       }
     }
-    if !vim_insert_at(doc, position, inserted) {
+    head := buffer.head(doc)
+    buffer.checkpoint(doc)
+    vim_state(app).changed = true
+    if fetched.linewise {
+      position := buffer.line_start(doc, head)
+      inserted := storage[..used]
+      first_line := position
+      if after {
+        position = buffer.line_end(doc, head)
+        if position < doc.length {
+          position += 1
+          first_line = position
+        } else {
+          // After a last line without a newline: the newline goes first.
+          _ = buffer.move_bytes(&storage[1], &storage[0], used - 1)
+          storage[0] = 10
+          first_line = position + 1
+        }
+      }
+      if !vim_insert_at(doc, position, inserted) {
+        notice(app, "Paste exceeds document capacity.")
+        return
+      }
+      buffer.checkpoint(doc)
+      vim_place(app, buffer.line_nonblank(doc, first_line))
+      return
+    }
+    position := head
+    if after && !vim_line_empty(doc, head) {
+      position = buffer.next(doc, head)
+    }
+    if !vim_insert_at(doc, position, storage[..used]) {
       notice(app, "Paste exceeds document capacity.")
       return
     }
     buffer.checkpoint(doc)
-    vim_place(app, buffer.line_nonblank(doc, first_line))
-    return
+    vim_place(app, buffer.previous(doc, position + used))
   }
-  position := head
-  if after && !vim_line_empty(doc, head) {
-    position = buffer.next(doc, head)
-  }
-  if !vim_insert_at(doc, position, storage[..used]) {
-    notice(app, "Paste exceeds document capacity.")
-    return
-  }
-  buffer.checkpoint(doc)
-  vim_place(app, buffer.previous(doc, position + used))
 }
 // r{char}: replace count characters with the character.
 fn vim_replace_characters(app: *App, character: u32, count: usize) {
@@ -445,21 +439,21 @@ fn vim_replace_characters(app: *App, character: u32, count: usize) {
     encoded[0] = 10
     length = 1
   }
-  reserved := arena_owner.create(length * count + 1)
-  defer arena_owner.release(reserved)
-  payload := mem.push_bytes(reserved, length * count + 1)
   used: usize = 0
-  repeats := count
-  if length == 1 && encoded[0] == 10 {
-    repeats = 1
+  region {
+    payload := #alloc([]u8, length * count + 1)
+    repeats := count
+    if length == 1 && encoded[0] == 10 {
+      repeats = 1
+    }
+    for _ in 0..repeats {
+      buffer.copy(payload[used..], encoded[..length])
+      used += length
+    }
+    buffer.checkpoint(doc)
+    vim_set_range(doc, head, high)
+    _ = buffer.replace(doc, payload[..used])
   }
-  for _ in 0..repeats {
-    buffer.copy(payload[used..], encoded[..length])
-    used += length
-  }
-  buffer.checkpoint(doc)
-  vim_set_range(doc, head, high)
-  _ = buffer.replace(doc, payload[..used])
   buffer.checkpoint(doc)
   vim_state(app).changed = true
   if encoded[0] == 10 && length == 1 {
@@ -694,20 +688,20 @@ fn vim_insert_finish(app: *App) {
   if vim_state(app).insert_lines {
     piece = typed + 1
   }
-  reserved := arena_owner.create(piece * (count - 1) + 1)
-  defer arena_owner.release(reserved)
-  payload := mem.push_bytes(reserved, piece * (count - 1) + 1)
-  used: usize = 0
-  for copy in 1..count {
-    if vim_state(app).insert_lines {
-      payload[used] = 10
-      used += 1
+  region {
+    payload := #alloc([]u8, piece * (count - 1) + 1)
+    used: usize = 0
+    for copy in 1..count {
+      if vim_state(app).insert_lines {
+        payload[used] = 10
+        used += 1
+      }
+      if typed > 0 {
+        _ = buffer.copy_bytes(&payload[used], buffer.pointer(doc, start, start + typed), typed)
+      }
+      used += typed
     }
-    if typed > 0 {
-      _ = buffer.copy_bytes(&payload[used], buffer.pointer(doc, start, start + typed), typed)
-    }
-    used += typed
+    _ = vim_insert_at(doc, doc.cursor, payload[..used])
   }
-  _ = vim_insert_at(doc, doc.cursor, payload[..used])
 }
 

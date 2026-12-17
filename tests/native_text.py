@@ -43,7 +43,7 @@ fn main() {
  large:=ttf_open(&large_name[0],16.0)
  check(large!=nil)
  large_font:=#cast(*NativeFont,large)
- if large_font.file.backing>large_font.face.data.len+131072 {#panic("font reader retained geometric growth copies")}
+ if large_font.file_store.bytes.len!=large_font.face.data.len {#panic("font reader retained geometric growth copies")}
  replacement:=std_fs.create(large_name[..large_name.len-1]) catch { #panic("replacement create") }
  std_fs.close(&replacement)
  a_text_for_large:[1]u8=[97]
@@ -64,29 +64,26 @@ fn main() {
  text := ttf_create(renderer,font,&bytes[0],8)
  check(text!=nil)
  owned:=#cast(*NativeText,text)
- // backing counts every block; arena_room is #max(usize) for these growing arenas.
- if owned.owner.backing>1048576 || owned.payload.backing>1048576 {#panic("text arena startup budget")}
+ if owned.owner==nil || owned.store==nil {#panic("text owner region")}
  build_count:=native_build_count
- payload_before:=owned.payload
+ payload_before:=&owned.store.layout.text[0]
  check(ttf_set(text,&bytes[0],8) && ttf_set_font(text,font) && ttf_wrap(text,0))
- if native_build_count!=build_count || owned.payload!=payload_before {#panic("unchanged text reshaped")}
+ if native_build_count!=build_count || &owned.store.layout.text[0]!=payload_before {#panic("unchanged text reshaped")}
  check(tracked_texts==1)
  first_value:[]const u8="a"
  next_value:[]const u8="b"
  check(ttf_set(text,&first_value[0],1) && ttf_set(text,&next_value[0],1))
- warmed_allocations:=native_arena_count
+ warmed_payload:=&owned.store.layout.text[0]
  for iteration in 0..32 {
   check(ttf_set(text,&first_value[0],1) && ttf_set(text,&next_value[0],1))
  }
- if native_arena_count!=warmed_allocations {#panic("small text edits keep allocating owner arenas")}
+ if &owned.store.layout.text[0]!=warmed_payload {#panic("small text edits keep allocating owner arenas")}
  check(ttf_set(text,&bytes[0],8))
- measurement_allocations:=native_arena_count
  measurement_builds:=native_build_count
  for iteration in 0..16 {check(ttf_measure(font,&a_text[0],1,&a_width,nil))}
- if native_arena_count!=measurement_allocations {#panic("font measurements keep allocating scratch arenas")}
  if native_build_count!=measurement_builds {#panic("identical font measurement reshaped")}
  bytes[0]='x'
- check(byte_ops.equal(#cast(*NativeText,text).layout.text,"aé😀z"))
+ check(byte_ops.equal(#cast(*NativeText,text).store.layout.text,"aé😀z"))
  hit := Substring{}
  check(ttf_substring(text,2,&hit) && hit.offset==1 && hit.length==2)
  check(ttf_substring(text,5,&hit) && hit.offset==3 && hit.length==4)
@@ -126,9 +123,8 @@ fn main() {
  decomposed: []const u8 = "e\xcc\x81"
  check(ttf_set(text,&decomposed[0],3))
  check(ttf_substring(text,1,&hit) && hit.offset==0 && hit.length==3)
- owned_text:=#cast(*NativeText,text).layout.text
- check(ttf_set(text,&owned_text[0],3))
- check(byte_ops.equal(#cast(*NativeText,text).layout.text,decomposed))
+ check(ttf_set(text,&owned.store.layout.text[0],3))
+ check(byte_ops.equal(#cast(*NativeText,text).store.layout.text,decomposed))
  check(ttf_whitespace_visible(text,true) && !ttf_whitespace_visible(text,false))
  fallback:=ttf_open(&path[0],16.0)
  check(fallback!=nil)
@@ -149,15 +145,14 @@ fn main() {
  check(ttf_set(text,&spaced[0],3))
  check(ttf_substring(text,2,&hit) && hit.y==50 && hit.height==50)
  // A large one-off layout/measurement must not remain as reusable scratch.
- large_memory:=mem.arena_alloc(65536)
- large_bytes:=mem.push_bytes(large_memory,20000)
- for index in 0..large_bytes.len {large_bytes[index]=120}
- check(ttf_set(text,&large_bytes[0],large_bytes.len))
- check(ttf_measure(font,&large_bytes[0],large_bytes.len,&a_width,nil))
- check(real_font.measure.backing<=65536)
- check(ttf_set(text,&a_text[0],1))
- check(owned.spare==nil || owned.spare.backing<=65536)
- mem.arena_release(large_memory)
+ region {
+  large_bytes:=#alloc([]u8,20000)
+  for index in 0..large_bytes.len {large_bytes[index]=120}
+  check(ttf_set(text,&large_bytes[0],large_bytes.len))
+  check(ttf_measure(font,&large_bytes[0],large_bytes.len,&a_width,nil))
+  check(!real_font.measure_valid && real_font.measure_cache.text.len==0)
+  check(ttf_set(text,&a_text[0],1))
+ }
  ttf_destroy(text)
  check(tracked_texts==0)
  OTHER_FORMATS
@@ -237,14 +232,10 @@ with tempfile.TemporaryDirectory(prefix='dna-native-text-') as directory:
     bridge=bridge[bridge.index('native_text_callbacks:'):]
     (module/'bridge.dyn').write_text(bridge+'\ntracked_texts:usize\nfn memory_active() bool { return true }\nfn memory_record(category:u32,size:usize,lifetime:u64,release:bool) { if release { tracked_texts-=1 } else { tracked_texts+=1 } }\n')
     backend=backend.replace('fn native_build(', 'fn native_build_actual(',1)
-    backend=patched(backend, 'mem.arena_alloc(', 'native_probe_arena_create(')
-    backend+='''\nnative_arena_count:usize
-fn native_probe_arena_create(capacity:usize)*mem.Arena {native_arena_count+=1
- return mem.arena_alloc(capacity)}
-native_build_count:usize
-fn native_build(arena:*mem.Arena,font:*NativeFont,text:[]const u8,wrap:i32)text_layout.Layout!io.IoErr {
+    backend+='''\nnative_build_count:usize
+fn native_build(font:*NativeFont,text:[]const u8,wrap:i32)text_layout.Layout!io.IoErr in region {
  native_build_count+=1
- return try native_build_actual(arena,font,text,wrap)
+ return try native_build_actual(font,text,wrap)
 }
 '''
     (module/'text.dyn').write_text(backend)

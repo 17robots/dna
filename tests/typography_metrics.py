@@ -32,7 +32,7 @@ pub fn typography_probe_bottom()f32{return typography_probe_ink_bottom}
     native=stage/'text/native.dyn'
     native.write_text(native.read_text()+'''\npub fn typography_probe_uses_fallback(handle:rawptr)bool {
  text:=#cast(*NativeText,handle)
- for glyph in text.layout.glyphs {if !glyph.hidden && glyph.font!=#cast(rawptr,text.font) {return true}}
+ for glyph in text.store.layout.glyphs {if !glyph.hidden && glyph.font!=#cast(rawptr,text.font) {return true}}
  return false
 }
 ''')

@@ -22,7 +22,6 @@ FIXTURE=r'''use window_api "vendor/window/wayland"
 use "vendor/window/events"
 use "heap/ui/software"
 use io "core/io"
-use "heap/mem"
 use presenter "./presenter"
 #link("c")
 extern fn sequence_compare "memcmp"(first:*const u8,second:*const u8,length:usize)i32
@@ -49,52 +48,52 @@ fn main() {
  renderer:=presenter.Presenter{}
  presenter.open(&renderer) catch { #panic("sequence presenter") }
  defer presenter.close(&renderer)
- owner:=mem.arena_alloc(0)
- defer mem.arena_release(owner)
- max_width:=host.width
- max_height:=host.height
- check(max_width>0 && max_height>0,"sequence dimensions")
- pixels:=mem.push_bytes(owner,#cast(usize,max_width)*#cast(usize,max_height)*4)
- readback:=mem.push_bytes(owner,pixels.len)
- // A stable background and glyph-like stripes make a lost text row or whole
- // pane visible to the exact comparison. Only a small region changes per frame.
- for y in 0..max_height {
-  for x in 0..max_width {
-   at:=(#cast(usize,y)*#cast(usize,max_width)+#cast(usize,x))*4
-   value:u8=19
-   if y%16<11 && x%8<3 {value=221}
-   pixels[at]=value
-   pixels[at+1]=value
-   pixels[at+2]=value
-   pixels[at+3]=255
+ region {
+  max_width:=host.width
+  max_height:=host.height
+  check(max_width>0 && max_height>0,"sequence dimensions")
+  pixels:=#alloc([]u8,#cast(usize,max_width)*#cast(usize,max_height)*4)
+  readback:=#alloc([]u8,pixels.len)
+  // A stable background and glyph-like stripes make a lost text row or whole
+  // pane visible to the exact comparison. Only a small region changes per frame.
+  for y in 0..max_height {
+   for x in 0..max_width {
+    at:=(#cast(usize,y)*#cast(usize,max_width)+#cast(usize,x))*4
+    value:u8=19
+    if y%16<11 && x%8<3 {value=221}
+    pixels[at]=value
+    pixels[at+1]=value
+    pixels[at+2]=value
+    pixels[at+3]=255
+   }
   }
- }
- for frame in 0..FRAME_COUNT {
-  window_api.poll(&host) catch { #panic("sequence event poll") }
-  event:=events.Event{}
-  for window_api.next_event(&host,&event) {}
-  // Keep CPU memory allocated and reuse it immediately after prior swap.
-  at:=(#cast(usize,frame)%#cast(usize,max_height))*#cast(usize,max_width)*4
-  for x in 0..max_width {
-   offset:=at+#cast(usize,x)*4
-   pixels[offset]=#cast(u8,(frame*17+#cast(usize,x))%256)
-   pixels[offset+1]=#cast(u8,(frame*31+#cast(usize,x))%256)
-   pixels[offset+2]=#cast(u8,(frame*43+#cast(usize,x))%256)
-   pixels[offset+3]=255
-  }
-  // Alternating smaller uploads exercise texture reallocations and restore.
-  width:=max_width
-  height:=max_height
-  if frame%37==19 {width=max_width/2
-   height=max_height/2}
-  length:=#cast(usize,width)*#cast(usize,height)*4
-  surface:=software.Surface{pixels:pixels[..length],width:width,height:height,stride:#cast(usize,width)*4}
-  presenter.draw(&renderer,surface) catch { #panic("sequence upload") }
-  verify(&renderer,surface,readback[..length])
-  window_api.swap(&host) catch { #panic("sequence swap") }
-  if frame%53==27 {
-   presenter.close(&renderer)
-   presenter.open(&renderer) catch { #panic("sequence recreate") }
+  for frame in 0..FRAME_COUNT {
+   window_api.poll(&host) catch { #panic("sequence event poll") }
+   event:=events.Event{}
+   for window_api.next_event(&host,&event) {}
+   // Keep CPU memory allocated and reuse it immediately after prior swap.
+   at:=(#cast(usize,frame)%#cast(usize,max_height))*#cast(usize,max_width)*4
+   for x in 0..max_width {
+    offset:=at+#cast(usize,x)*4
+    pixels[offset]=#cast(u8,(frame*17+#cast(usize,x))%256)
+    pixels[offset+1]=#cast(u8,(frame*31+#cast(usize,x))%256)
+    pixels[offset+2]=#cast(u8,(frame*43+#cast(usize,x))%256)
+    pixels[offset+3]=255
+   }
+   // Alternating smaller uploads exercise texture reallocations and restore.
+   width:=max_width
+   height:=max_height
+   if frame%37==19 {width=max_width/2
+    height=max_height/2}
+   length:=#cast(usize,width)*#cast(usize,height)*4
+   surface:=software.Surface{pixels:pixels[..length],width:width,height:height,stride:#cast(usize,width)*4}
+   presenter.draw(&renderer,surface) catch { #panic("sequence upload") }
+   verify(&renderer,surface,readback[..length])
+   window_api.swap(&host) catch { #panic("sequence swap") }
+   if frame%53==27 {
+    presenter.close(&renderer)
+    presenter.open(&renderer) catch { #panic("sequence recreate") }
+   }
   }
  }
 }

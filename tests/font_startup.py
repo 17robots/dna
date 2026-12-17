@@ -18,7 +18,6 @@ pub fn open(path:*const u8,points:f32)rawptr {opens+=1
  return #cast(rawptr,2)}
 ''')
     (root/'main.dyn').write_text('''use "heap/c"
-use "heap/mem"
 use "core/slice"
 use buffer "./buffer"
 use ttf "./ttf"

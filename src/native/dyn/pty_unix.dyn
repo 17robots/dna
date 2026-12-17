@@ -2,9 +2,9 @@
 use pty_lib "std/process/pty"
 
 // A shell on a POSIX pseudo-terminal, through std/process/pty. The Terminal
-// owns an arena holding the std terminal; stop closes it, which kills the
-// shell's process group and reaps the shell.
-struct PosixPty { arena: *mem.Arena, terminal: *pty_lib.Terminal }
+// owns the std terminal value; stop closes it, which kills the shell's process
+// group and reaps the shell.
+struct PosixPty { terminal: pty_lib.Terminal }
 
 fn terminal_prefix(text: str, prefix: str) bool {
   if text.len < prefix.len { return false }
@@ -16,40 +16,42 @@ fn terminal_prefix(text: str, prefix: str) bool {
 
 fn terminal_start(t: *Terminal, cwd, shell, command: *const u8) bool {
   if cwd == nil || shell == nil || shell.* == 0 { return false }
-  arena := mem.arena_alloc(262144)
-  owner := mem.push<PosixPty>(arena)
-  owner.arena = arena
-  // The parent's environment, with the terminal's own TERM and no stale size.
-  inherited := proc_environment(arena)
-  environment := mem.push_array<str>(arena, inherited.len + 1)
-  kept: usize = 0
-  for entry in inherited {
-    if !terminal_prefix(entry, "TERM=") && !terminal_prefix(entry, "COLUMNS=") && !terminal_prefix(entry, "LINES=") {
-      environment[kept] = entry
-      kept += 1
+  owner := #cast(*PosixPty, rec_alloc(1, #sizeof(PosixPty)))
+  if owner == nil { return false }
+  region {
+    // The parent's environment, with the terminal's own TERM and no stale size.
+    inherited := proc_environment()
+    environment := #alloc([]str, inherited.len + 1)
+    kept: usize = 0
+    for entry in inherited {
+      if !terminal_prefix(entry, "TERM=") && !terminal_prefix(entry, "COLUMNS=") && !terminal_prefix(entry, "LINES=") {
+        environment[kept] = entry
+        kept += 1
+      }
     }
-  }
-  environment[kept] = "TERM=xterm-256color"
-  kept += 1
-  path := #cast(str, #slice(shell, string_length(shell)))
-  arguments := mem.push_array<str>(arena, 3)
-  arguments[0] = path
-  arguments[1] = "-i"
-  count: usize = 2
-  if command != nil && command.* != 0 {
-    arguments[1] = "-c"
-    arguments[2] = #cast(str, #slice(command, string_length(command)))
-    count = 3
-  }
-  options := pty_lib.Options{
-    environment: environment[..kept],
-    directory: #cast(str, #slice(cwd, string_length(cwd))),
-    size: pty_lib.Size{ columns: 80, rows: 24 },
-  }
-  owner.terminal = pty_lib.spawn(arena, path, arguments[..count], options) catch nil
-  if owner.terminal == nil {
-    mem.arena_release(arena)
-    return false
+    environment[kept] = "TERM=xterm-256color"
+    kept += 1
+    path := #cast(str, #slice(shell, string_length(shell)))
+    arguments: [3]str
+    arguments[0] = path
+    arguments[1] = "-i"
+    count: usize = 2
+    if command != nil && command.* != 0 {
+      arguments[1] = "-c"
+      arguments[2] = #cast(str, #slice(command, string_length(command)))
+      count = 3
+    }
+    options := pty_lib.Options{
+      environment: environment[..kept],
+      directory: #cast(str, #slice(cwd, string_length(cwd))),
+      size: pty_lib.Size{ columns: 80, rows: 24 },
+    }
+    spawned := pty_lib.spawn(path, arguments[..count], options) catch nil
+    if spawned == nil {
+      rec_free(#cast(rawptr, owner))
+      return false
+    }
+    owner.terminal = spawned.*
   }
   t.platform = #cast(rawptr, owner)
   t.fd = #cast(i32, owner.terminal.terminal)
@@ -66,7 +68,7 @@ fn terminal_owner(t: *Terminal) *PosixPty {
 // The count read, 0 once the terminal hung up, -11 when nothing is ready.
 fn terminal_read_host(t: *Terminal, bytes: *u8, length: usize) isize {
   if t.platform == nil { return 0 }
-  count := pty_lib.read(terminal_owner(t).terminal, #slice(bytes, length)) catch err {
+  count := pty_lib.read(&terminal_owner(t).terminal, #slice(bytes, length)) catch err {
     return proc_error(err)
   }
   return #cast(isize, count)
@@ -74,7 +76,7 @@ fn terminal_read_host(t: *Terminal, bytes: *u8, length: usize) isize {
 
 fn terminal_write_host(t: *Terminal, bytes: *const u8, length: usize) isize {
   if t.platform == nil { return -5 }
-  count := pty_lib.write(terminal_owner(t).terminal, #slice(bytes, length)) catch err {
+  count := pty_lib.write(&terminal_owner(t).terminal, #slice(bytes, length)) catch err {
     return proc_error(err)
   }
   return #cast(isize, count)
@@ -84,7 +86,7 @@ fn terminal_exit_native(t: *Terminal) bool {
   if t.platform == nil { return true }
   owner := terminal_owner(t)
   if !owner.terminal.running { return true }
-  exit := pty_lib.wait(owner.terminal, true) catch { return false }
+  exit := pty_lib.wait(&owner.terminal, true) catch { return false }
   if !exit.finished { return false }
   t.status = #cast(i32, exit.code)
   if exit.signal != 0 {
@@ -105,13 +107,13 @@ fn terminal_stop(t: *Terminal) {
   t.fd = -1
   t.input_fd = -1
   t.exit_fd = -1
-  pty_lib.close(owner.terminal)
-  mem.arena_release(owner.arena)
+  pty_lib.close(&owner.terminal)
+  rec_free(#cast(rawptr, owner))
 }
 
 fn terminal_resize_host(t: *Terminal, columns: u16, rows: u16) {
   if t.platform == nil { return }
-  pty_lib.resize(terminal_owner(t).terminal, pty_lib.Size{ columns: columns, rows: rows }) catch {}
+  pty_lib.resize(&terminal_owner(t).terminal, pty_lib.Size{ columns: columns, rows: rows }) catch {}
 }
 
 // Without an exit descriptor (macOS, or Linux before pidfd), a hung-up

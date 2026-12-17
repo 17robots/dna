@@ -20,7 +20,7 @@ struct InputState {
 }
 
 struct Clipboard {
-  arena: *mem.Arena,
+  mem: region,
   owned: bool,
   text: []const u8,
   count: usize,
@@ -51,13 +51,17 @@ fn selected_clipboard(app: *App) *Clipboard {
   }
   return &app.register_state.clipboard
 }
-fn clipboard_release(app: *App) {
-  if app.register_state.clipboard.owned {
-    arena_owner.release(app.register_state.clipboard.arena)
-    app.register_state.clipboard.arena = nil
+fn clipboard_slot_clear(slot: *Clipboard) {
+  slot.text = ""
+  {
+    dropped := #take(&slot.mem)
+    _ = dropped
   }
-  app.register_state.clipboard.owned = false
-  app.register_state.clipboard.count = 0
+  slot.owned = false
+  slot.count = 0
+}
+fn clipboard_release(app: *App) {
+  clipboard_slot_clear(&app.register_state.clipboard)
 }
 fn clipboard_replace(app: *App, doc: *buffer.Document, text: []const u8) bool {
   retained := selected_clipboard(app)
@@ -183,58 +187,53 @@ fn clipboard_copy(app: *App) bool {
     total += selections[index].cursor - selections[index].anchor + 1
   }
   if total == count { return true }
-  allocated := arena_owner.create(total + 1)
-  storage := mem.push_bytes(allocated, total + 1)
   offsets: [32]usize
   lengths: [32]usize
   used: usize = 0
-  for index in 0..count {
-    selected := selections[index]
-    if used > 0 && storage[used - 1] != 10 {
-      add_text(storage, &used, "\n")
+  region {
+    storage := #alloc([]u8, total + 1)
+    for index in 0..count {
+      selected := selections[index]
+      if used > 0 && storage[used - 1] != 10 {
+        add_text(storage, &used, "\n")
+      }
+      offsets[index] = used
+      lengths[index] = selected.cursor - selected.anchor
+      add_text(storage, &used, buffer.range(doc, selected.anchor, selected.cursor))
     }
-    offsets[index] = used
-    lengths[index] = selected.cursor - selected.anchor
-    add_text(storage, &used, buffer.range(doc, selected.anchor, selected.cursor))
+    storage[used] = 0
+    if app.register_state.selected == 0 && !platform.clipboard_set(&storage[0]) {
+      notice(app, "Clipboard copy failed.")
+      return false
+    }
+    slot := selected_clipboard(app)
+    clipboard_slot_clear(slot)
+    in slot.mem {
+      saved := #alloc([]u8, used + 1)
+      _ = buffer.copy_bytes(&saved[0], &storage[0], used + 1)
+      slot.text = saved[..used]
+    }
+    slot.owned = true
+    slot.linewise = false
+    slot.count = count
+    slot.starts = offsets
+    slot.lengths = lengths
   }
-  storage[used] = 0
-  if app.register_state.selected == 0 && !platform.clipboard_set(&storage[0]) {
-    notice(app, "Clipboard copy failed.")
-    arena_owner.release(allocated)
-    return false
-  }
-  slot := selected_clipboard(app)
-  if slot.owned {
-    arena_owner.release(slot.arena)
-    slot.arena = nil
-  }
-  slot.arena = allocated
-  allocated = nil
-  slot.owned = true
-  slot.text = storage[..used]
-  slot.linewise = false
-  slot.count = count
-  slot.starts = offsets
-  slot.lengths = lengths
   return true
 }
 fn clipboard_store_text(app: *App, text: []const u8) bool {
   if text.len == 0 { return false }
-  allocated := arena_owner.create(text.len + 1)
-  storage := mem.push_bytes(allocated, text.len + 1)
-  used: usize = 0
-  add_text(storage, &used, text)
-  storage[used] = 0
-  _ = platform.clipboard_set(&storage[0])
   slot := &app.register_state.clipboard
-  if slot.owned {
-    arena_owner.release(slot.arena)
-    slot.arena = nil
+  clipboard_slot_clear(slot)
+  used: usize = 0
+  in slot.mem {
+    storage := #alloc([]u8, text.len + 1)
+    add_text(storage, &used, text)
+    storage[used] = 0
+    _ = platform.clipboard_set(&storage[0])
+    slot.text = storage[..used]
   }
-  slot.arena = allocated
-  allocated = nil
   slot.owned = true
-  slot.text = storage[..used]
   slot.linewise = false
   slot.count = 1
   starts: [32]usize
@@ -718,12 +717,7 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
 
 fn registers_release(app: *App) {
   for index in 0..26 {
-    register := &app.register_state.named[index]
-    if register.owned {
-      arena_owner.release(register.arena)
-      register.arena = nil
-      register.owned = false
-    }
+    clipboard_slot_clear(&app.register_state.named[index])
   }
   clipboard_release(app)
 }

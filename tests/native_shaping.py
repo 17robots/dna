@@ -69,13 +69,13 @@ with tempfile.TemporaryDirectory(prefix='dna-shaping-') as directory:
     for index,text in enumerate(['office','سلام','שָׁלוֹם','e\u0301','कर्म']):
         rows=[list(map(int,line.split())) for line in subprocess.check_output([str(work/'oracle'),str(font),text],text=True).splitlines()]
         data=text.encode();clusters=sorted(set(row[1] for row in rows))+[len(data)]
-        lines=[f'if true {{ source:[]const u8={literal(data)}', 'handle:=ttf_create(renderer,font,&source[0],source.len)','check(handle!=nil)','text:=#cast(*NativeText,handle)',f'check(text.layout.glyphs.len=={len(rows)})']
+        lines=[f'if true {{ source:[]const u8={literal(data)}', 'handle:=ttf_create(renderer,font,&source[0],source.len)','check(handle!=nil)','text:=#cast(*NativeText,handle)',f'check(text.store.layout.glyphs.len=={len(rows)})']
         x=0
         for i,(glyph,cluster,advance,xoff,yoff) in enumerate(rows):
             end=clusters[clusters.index(cluster)+1]
             if text=='कर्म' and cluster>=3:
                 cluster,end=3,len(data)  # UAX29 conjunct grapheme, even without font coverage.
-            lines += [f'check(text.layout.glyphs[{i}].id=={glyph} && text.layout.glyphs[{i}].start=={cluster} && text.layout.glyphs[{i}].end=={end})',f'check(close_enough(text.layout.glyphs[{i}].x,{x/64:.8f}) && close_enough(text.layout.glyphs[{i}].advance,{advance/64:.8f}) && close_enough(text.layout.glyphs[{i}].x_offset,{xoff/64:.8f}) && close_enough(text.layout.glyphs[{i}].y_offset,{-yoff/64:.8f}))']
+            lines += [f'check(text.store.layout.glyphs[{i}].id=={glyph} && text.store.layout.glyphs[{i}].start=={cluster} && text.store.layout.glyphs[{i}].end=={end})',f'check(close_enough(text.store.layout.glyphs[{i}].x,{x/64:.8f}) && close_enough(text.store.layout.glyphs[{i}].advance,{advance/64:.8f}) && close_enough(text.store.layout.glyphs[{i}].x_offset,{xoff/64:.8f}) && close_enough(text.store.layout.glyphs[{i}].y_offset,{-yoff/64:.8f}))']
             x+=advance
         lines+=['check(ttf_draw(handle,0.0,0.0))','ttf_destroy(handle)','}']
         cases.append('\n'.join(lines))

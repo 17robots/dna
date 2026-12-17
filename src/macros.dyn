@@ -33,7 +33,7 @@ struct MacroState {
   // Set when a replayed command fails; the replay stops, as in Vim.
   failed: bool,
 }
-struct MacroBuffer { arena: *mem.Arena, owned: bool, bytes: []u8, length: usize }
+struct MacroBuffer { mem: region, owned: bool, bytes: []u8, length: usize }
 // mapping: typed by a "keys:" binding, whose keys are not remapped.
 struct MacroFrame { start: usize, length: usize, position: usize, repeats: usize, mapping: bool }
 
@@ -44,18 +44,21 @@ const MacroEscape: u32 = 0xf8ff
 
 fn macro_buffer_ready(storage: *MacroBuffer) {
   if !storage.owned {
-    allocated := arena_owner.create(MacroCapacity)
-    storage.arena = allocated
-    allocated = nil
+    in storage.mem {
+      storage.bytes = #alloc([]u8, MacroCapacity)
+    }
     storage.owned = true
-    storage.bytes = mem.push_bytes(storage.arena, MacroCapacity)
     storage.length = 0
   }
 }
 fn macro_buffer_release(storage: *MacroBuffer) {
   if storage.owned {
-    arena_owner.release(storage.arena)
-    storage.arena = nil
+    empty: []u8
+    storage.bytes = empty
+    {
+      dropped := #take(&storage.mem)
+      _ = dropped
+    }
     storage.owned = false
   }
   storage.length = 0
@@ -63,11 +66,11 @@ fn macro_buffer_release(storage: *MacroBuffer) {
 fn macro_active(app: *const App) bool {
   return app.macro_state.depth > 0
 }
-fn macro_register_text(app: *App, slot: usize) []const u8 {
-  if slot == 0 { return app.macro_state.default_text.bytes[..app.macro_state.default_text.length] }
+fn macro_register_text(app: *App, slot: usize) []const u8 in region {
+  if slot == 0 { return #clone(app.macro_state.default_text.bytes[..app.macro_state.default_text.length]) }
   register := &app.register_state.named[slot - 1]
   if !register.owned { return "" }
-  return register.text
+  return #clone(register.text)
 }
 // qa starts recording into a; qA (append) keeps a's text and adds to it.
 fn macro_start(app: *App, slot: usize, append: bool) {
@@ -79,13 +82,15 @@ fn macro_start(app: *App, slot: usize, append: bool) {
   macro_buffer_ready(&app.macro_state.record)
   app.macro_state.record.length = 0
   if append {
-    existing := macro_register_text(app, slot)
-    if existing.len > MacroCapacity {
-      notice(app, "Register is too long to append a macro to.")
-      return
+    region {
+      existing := macro_register_text(app, slot)
+      if existing.len > MacroCapacity {
+        notice(app, "Register is too long to append a macro to.")
+        return
+      }
+      buffer.copy(app.macro_state.record.bytes[..], existing)
+      app.macro_state.record.length = existing.len
     }
-    buffer.copy(app.macro_state.record.bytes[..], existing)
-    app.macro_state.record.length = existing.len
   }
   app.macro_state.slot = slot
   app.macro_state.append = append
@@ -97,41 +102,31 @@ fn macro_start(app: *App, slot: usize, append: bool) {
 fn macro_stop(app: *App) {
   if !app.macro_state.recording { return }
   app.macro_state.recording = false
-  text := app.macro_state.record.bytes[..app.macro_state.record.length]
+  length := app.macro_state.record.length
   slot := app.macro_state.slot
   if slot == 0 {
     macro_buffer_ready(&app.macro_state.default_text)
-    buffer.copy(app.macro_state.default_text.bytes[..], text)
-    app.macro_state.default_text.length = text.len
+    buffer.copy(app.macro_state.default_text.bytes[..], app.macro_state.record.bytes[..length])
+    app.macro_state.default_text.length = length
     return
   }
   register := &app.register_state.named[slot - 1]
-  if text.len == 0 {
-    if register.owned {
-      arena_owner.release(register.arena)
-      register.arena = nil
-      register.owned = false
-    }
-    register.text = ""
-    register.count = 0
+  if length == 0 {
+    clipboard_slot_clear(register)
     register.linewise = false
     return
   }
-  allocated := arena_owner.create(text.len + 1)
-  storage := mem.push_bytes(allocated, text.len + 1)
-  _ = buffer.copy_bytes(&storage[0], &text[0], text.len)
-  storage[text.len] = 0
-  if register.owned {
-    arena_owner.release(register.arena)
-    register.arena = nil
+  clipboard_slot_clear(register)
+  in register.mem {
+    storage := #alloc([]u8, length + 1)
+    _ = buffer.copy_bytes(&storage[0], &app.macro_state.record.bytes[0], length)
+    storage[length] = 0
+    register.text = storage[..length]
   }
-  register.arena = allocated
-  allocated = nil
   register.owned = true
-  register.text = storage[..text.len]
   register.count = 1
   register.starts[0] = 0
-  register.lengths[0] = text.len
+  register.lengths[0] = length
   register.linewise = false
 }
 // Helix keymap: Q toggles recording into the selected register.
@@ -240,14 +235,16 @@ fn macro_play(app: *App, typography: *Typography) {
     notice(app, "Macros use registers a-z.")
     return
   }
-  text := macro_register_text(app, selected)
-  if text.len == 0 {
-    // Silent, as in Vim: @a while recording a (qa...@aq) is the usual way
-    // to write a recursive macro.
-    macro_fail(app)
-    return
+  region {
+    text := macro_register_text(app, selected)
+    if text.len == 0 {
+      // Silent, as in Vim: @a while recording a (qa...@aq) is the usual way
+      // to write a recursive macro.
+      macro_fail(app)
+      return
+    }
+    macro_push(app, typography, text, count, false)
   }
-  macro_push(app, typography, text, count, false)
 }
 fn macro_push(app: *App, typography: *Typography, text: []const u8, count: usize, mapping: bool) {
   macro_buffer_ready(&app.macro_state.play)
@@ -342,40 +339,44 @@ fn macro_step(app: *App, typography: *Typography) {
     frame.repeats -= 1
     frame.position = 0
   }
-  bytes := state.play.bytes[frame.start..frame.start + frame.length]
-  at := frame.position
-  byte := bytes[at]
-  size := rx_char_size(byte)
-  if at + size > bytes.len {
-    size = bytes.len - at
-  }
-  character := #cast(u32, byte)
-  if size > 1 {
-    character = vim_decode(bytes[at..at + size])
-  }
-  at += size
-  key := character
+  key: u32 = 0
   modifiers: u16 = 0
+  character: u32 = 0
   typed := true
-  if character == MacroEscape {
-    key = macro_number(bytes, &at, ',')
-    modifiers = #cast(u16, macro_number(bytes, &at, ','))
-    character = macro_number(bytes, &at, ';')
-    typed = false
-  } else if byte == 10 || byte == 13 {
-    key = KeyReturn
-    character = 0
-  } else if byte == 27 || byte == 9 || byte == 8 || byte == 127 {
-    character = 0
-  } else if byte >= 1 && byte <= 26 {
-    key = #cast(u32, byte) + 96
-    modifiers = ModCtrl
-    character = 0
-  } else if byte >= 'A' && byte <= 'Z' {
-    key = character + 32
-    modifiers = ModShift
+  in state.play.mem {
+    bytes := state.play.bytes[frame.start..frame.start + frame.length]
+    at := frame.position
+    byte := bytes[at]
+    size := rx_char_size(byte)
+    if at + size > bytes.len {
+      size = bytes.len - at
+    }
+    character = #cast(u32, byte)
+    if size > 1 {
+      character = vim_decode(bytes[at..at + size])
+    }
+    at += size
+    key = character
+    if character == MacroEscape {
+      key = macro_number(bytes, &at, ',')
+      modifiers = #cast(u16, macro_number(bytes, &at, ','))
+      character = macro_number(bytes, &at, ';')
+      typed = false
+    } else if byte == 10 || byte == 13 {
+      key = KeyReturn
+      character = 0
+    } else if byte == 27 || byte == 9 || byte == 8 || byte == 127 {
+      character = 0
+    } else if byte >= 1 && byte <= 26 {
+      key = #cast(u32, byte) + 96
+      modifiers = ModCtrl
+      character = 0
+    } else if byte >= 'A' && byte <= 'Z' {
+      key = character + 32
+      modifiers = ModShift
+    }
+    frame.position = at
   }
-  frame.position = at
   // Text follows a typed character when text input is on before and after
   // the key, matching the native backend.
   typing := typed && character >= 32 && wants_text_input(app)

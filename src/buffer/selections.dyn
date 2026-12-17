@@ -273,52 +273,50 @@ fn replace_many(document: *Document, text: []const u8, characters: bool) bool {
     }
   }
   // Character replacement repeats text across the longest range.
-  scratch: *mem.Arena
-  if characters && text.len > 0 {
-    scratch = arena_owner.create(largest + 1)
-  }
-  defer arena_owner.release(scratch)
-  repeated: []u8
-  if scratch != nil {
-    repeated = mem.push_bytes(scratch, largest + 1)
-  }
-  filled: usize = 0
-  if characters && text.len > 0 {
-    for filled < largest {
-      copy(repeated[filled..], text)
-      filled += text.len
+  stack_buf: [4096]u8
+  region scratch(stack_buf[..]) {
+    repeated: []u8
+    if characters && text.len > 0 {
+      repeated = #alloc([]u8, largest + 1)
     }
-  }
-  // Delete all ranges first: a final-size-valid batch may otherwise overflow
-  // transiently if a high range grows before a lower range shrinks.
-  document.secondary.count = 0
-  index := merged
-  for index > 0 {
-    index -= 1
-    document.anchor = ranges[index].low
-    document.cursor = ranges[index].high
-    _ = replace(document, "")
-  }
-  removed_before: usize = 0
-  inserted_before: usize = 0
-  index = 0
-  for index < merged {
-    range := ranges[index]
-    insertion := range.low - removed_before + inserted_before
-    document.anchor = insertion
-    document.cursor = insertion
-    replacement := text
-    if characters {
-      replacement = repeated[..range.inserted]
+    filled: usize = 0
+    if characters && text.len > 0 {
+      for filled < largest {
+        copy(repeated[filled..], text)
+        filled += text.len
+      }
     }
-    _ = replace(document, replacement)
-    removed_before += range.high - range.low
-    inserted_before += range.inserted
-    index += 1
+    // Delete all ranges first: a final-size-valid batch may otherwise overflow
+    // transiently if a high range grows before a lower range shrinks.
+    document.secondary.count = 0
+    index := merged
+    for index > 0 {
+      index -= 1
+      document.anchor = ranges[index].low
+      document.cursor = ranges[index].high
+      _ = replace(document, "")
+    }
+    removed_before: usize = 0
+    inserted_before: usize = 0
+    index = 0
+    for index < merged {
+      range := ranges[index]
+      insertion := range.low - removed_before + inserted_before
+      document.anchor = insertion
+      document.cursor = insertion
+      replacement := text
+      if characters {
+        replacement = repeated[..range.inserted]
+      }
+      _ = replace(document, replacement)
+      removed_before += range.high - range.low
+      inserted_before += range.inserted
+      index += 1
+    }
   }
   deleted: usize = 0
   inserted: usize = 0
-  index = 0
+  index: usize = 0
   for index < merged {
     edited := ranges[index]
     position := edited.low - deleted + inserted + edited.inserted
@@ -601,43 +599,44 @@ pub fn rotate_contents(document: *Document, backward: bool, count: usize) bool {
     total += ranges[index].high - ranges[index].low
   }
   if total == 0 { return true }
-  owned := arena_owner.create(total)
-  defer arena_owner.release(owned)
-  storage := mem.push_bytes(owned, total)
-  original: [32][]const u8
-  fragments: [32][]const u8
-  used: usize = 0
-  for index in 0..size {
-    length := ranges[index].high - ranges[index].low
-    if length > 0 {
-      _ = copy_bytes(&storage[used], pointer(document, ranges[index].low, ranges[index].low + length), length)
+  stack_buf: [4096]u8
+  region scratch(stack_buf[..]) {
+    storage := #alloc([]u8, total)
+    original: [32][]const u8
+    fragments: [32][]const u8
+    used: usize = 0
+    for index in 0..size {
+      length := ranges[index].high - ranges[index].low
+      if length > 0 {
+        _ = copy_bytes(&storage[used], pointer(document, ranges[index].low, ranges[index].low + length), length)
+      }
+      original[index] = storage[used..used + length]
+      used += length
     }
-    original[index] = storage[used..used + length]
-    used += length
-  }
-  steps := count % size
-  for index in 0..size {
-    source := (index + size - steps) % size
-    if backward {
-      source = (index + steps) % size
+    steps := count % size
+    for index in 0..size {
+      source := (index + size - steps) % size
+      if backward {
+        source = (index + steps) % size
+      }
+      fragments[index] = original[source]
     }
-    fragments[index] = original[source]
+    checkpoint(document)
+    if !replace_fragments(document, fragments[..size]) { return false }
+    removed: usize = 0
+    added: usize = 0
+    document.secondary.count = 0
+    for index in 0..size {
+      entry := ranges[index]
+      position := entry.low - removed + added
+      selected_end := position + fragments[index].len
+      place_edit_range(document, entry, position, selected_end)
+      removed += entry.high - entry.low
+      added += fragments[index].len
+    }
+    checkpoint(document)
+    return true
   }
-  checkpoint(document)
-  if !replace_fragments(document, fragments[..size]) { return false }
-  removed: usize = 0
-  added: usize = 0
-  document.secondary.count = 0
-  for index in 0..size {
-    entry := ranges[index]
-    position := entry.low - removed + added
-    selected_end := position + fragments[index].len
-    place_edit_range(document, entry, position, selected_end)
-    removed += entry.high - entry.low
-    added += fragments[index].len
-  }
-  checkpoint(document)
-  return true
 }
 
 pub fn merge_selections(document: *Document, consecutive: bool) {

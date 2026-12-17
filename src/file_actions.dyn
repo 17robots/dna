@@ -257,12 +257,27 @@ fn save_file_ready(app: *App, path: []const u8) {
 }
 // Large documents write on a worker from a snapshot; editing continues, and
 // save_tick finishes the save when the worker is done.
+struct SaveOwner {
+  mem: region,
+}
+struct SaveThread {
+  mem: region,
+  worker: *thread.Thread,
+}
 struct SaveTask {
-  arena: *mem.Arena,
+  owner: *SaveOwner,
+  thread: *SaveThread,
   job: files.SaveJob,
   identity: u64,
   done: atomic.AtomicU32,
-  worker: *thread.Thread,
+}
+fn save_task_release(task: *SaveTask) {
+  owner := task.owner
+  if owner == nil { return }
+  {
+    dropped := #take(&owner.mem)
+    _ = dropped
+  }
 }
 fn save_task_run(task: *SaveTask) {
   files.save_write(&task.job)
@@ -275,18 +290,28 @@ fn save_background(app: *App, path: []const u8) {
     notice(app, "A save is already writing; wait for it to finish.")
     return
   }
-  arena := arena_owner.create(#sizeof(SaveTask) + 4096)
-  task := mem.push<SaveTask>(arena)
-  task.arena = arena
+  box: region
+  owner: *SaveOwner = nil
+  task: *SaveTask = nil
+  in box {
+    owner = #alloc(SaveOwner)
+    task = #alloc(SaveTask)
+    task.thread = #alloc(SaveThread)
+  }
+  owner.mem = #take(&box)
+  task.owner = owner
   task.identity = app.documents.slots[app.documents.active].identity
   if !files.save_start(&task.job, app.documents.file, app.documents.current, path) {
     save_cancel(app)
     notice(app, task.job.error)
-    arena_owner.release(arena)
+    save_task_release(task)
     return
   }
-  task.worker = thread.spawn(arena, save_task_run, task, thread.SpawnOptions{ stack_size: 65536 }) catch nil
-  if task.worker == nil {
+  holder := task.thread
+  in holder.mem {
+    holder.worker = thread.spawn(save_task_run, task, thread.SpawnOptions{ stack_size: 65536 }) catch nil
+  }
+  if holder.worker == nil {
     // No worker: write here instead.
     files.save_write(&task.job)
     atomic.store_u32(&task.done, 1, atomic.SeqCst)
@@ -304,13 +329,20 @@ fn save_tick(app: *App) bool {
 }
 fn save_join(app: *App) {
   task := app.documents.save_task
-  if task.worker != nil {
-    thread.join(task.worker) catch {
-      #panic("cannot join save worker")
+  if task.thread != nil {
+    if task.thread.worker != nil {
+      thread.join(task.thread.worker) catch {
+        #panic("cannot join save worker")
+      }
+      task.thread.worker = nil
+    }
+    {
+      dropped := #take(&task.thread.mem)
+      _ = dropped
     }
   }
   app.documents.save_task = nil
-  defer arena_owner.release(task.arena)
+  defer save_task_release(task)
   // The buffer may have closed meanwhile; the file is still committed only
   // when its document is there to check against.
   index := app.documents.slots.len

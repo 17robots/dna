@@ -10,14 +10,24 @@ use "./native_present"
 use native_backend "./backend"
 use "core/slice"
 
-struct NativeTexture { next: *NativeTexture, gpu, framebuffer: u32, storage: *mem.Arena, premultiplied: bool, owner: *mem.Arena, pixels: []u8, width, height: i32, alpha: u8 }
-struct NativeClipboard { owner: *mem.Arena, bytes: []u8, next: *NativeClipboard }
+struct NativeOwner { mem: region }
+fn native_owner_release(slot: **NativeOwner) {
+  owner := slot.*
+  if owner == nil { return }
+  slot.* = nil
+  {
+    dropped := #take(&owner.mem)
+    _ = dropped
+  }
+}
+struct NativeTexture { next: *NativeTexture, gpu, framebuffer: u32, storage: *NativeOwner, premultiplied: bool, owner: *NativeOwner, pixels: []u8, width, height: i32, alpha: u8 }
+struct NativeClipboard { owner: *NativeOwner, bytes: []u8, next: *NativeClipboard }
 struct NativeGui {
   window: window_api.Window,
   presenter: native_present.Presenter,
   gpu: native_present.Gpu,
   direct: bool,
-  pixels: *mem.Arena,
+  pixels: *NativeOwner,
   surface: software.Surface,
   target: *NativeTexture,
   textures: *NativeTexture,
@@ -32,7 +42,7 @@ struct NativeGui {
   requested_width: i32,
   requested_height: i32,
   injected: [128]Event,
-  injected_arena: *mem.Arena,
+  injected_owner: *NativeOwner,
   injected_text: []u8,
   injected_head: usize,
   injected_count: usize,
@@ -89,7 +99,7 @@ fn gui_destroy_window(_window: rawptr) {
     saved := native_gui.clipboards
     native_gui.clipboards = saved.next
     owner := saved.owner
-    mem.arena_release(owner)
+    native_owner_release(&owner)
   }
   window_api.close(&native_gui.window)
   native_gui.listening = false
@@ -141,12 +151,11 @@ fn gui_destroy_renderer(_renderer: rawptr) {
   }
   native_present.close(&native_gui.presenter)
   native_present.gpu_close(&native_gui.gpu)
-  mem.arena_release(native_gui.pixels)
-  native_gui.pixels = nil
-  if native_gui.injected_arena != nil {
-    mem.arena_release(native_gui.injected_arena)
-    native_gui.injected_arena = nil
-  }
+  native_gui.surface = software.Surface{}
+  native_owner_release(&native_gui.pixels)
+  empty_injected: []u8
+  native_gui.injected_text = empty_injected
+  native_owner_release(&native_gui.injected_owner)
   native_gui.closed = true
   native_gui.surface = software.Surface{}
   native_gui.viewport = PixelRect{}
@@ -168,12 +177,17 @@ fn native_resize() bool {
     native_gui.gpu.unpack_ready = false
     return true
   }
-  if native_gui.pixels == nil {
-    native_gui.pixels = mem.arena_alloc(65536)
-  } else {
-    mem.arena_reset(native_gui.pixels)
+  native_gui.surface = software.Surface{}
+  native_owner_release(&native_gui.pixels)
+  box: region
+  owner: *NativeOwner = nil
+  pixels: []u8
+  in box {
+    owner = #alloc(NativeOwner)
+    pixels = #alloc([]u8, #cast(usize, width) * #cast(usize, height) * 4)
   }
-  pixels := mem.push_bytes(native_gui.pixels, #cast(usize, width) * #cast(usize, height) * 4)
+  owner.mem = #take(&box)
+  native_gui.pixels = owner
   native_gui.surface = software.Surface{ pixels: pixels, width: width, height: height, stride: #cast(usize, width) * 4 }
   native_gui.viewport = PixelRect{ width: width, height: height }
   return true
@@ -306,8 +320,14 @@ fn gui_viewport(_renderer: rawptr, rect: *const PixelRect) bool {
 }
 fn gui_create_texture(_renderer: rawptr, _format: u32, _access, width, height: i32) rawptr {
   if width <= 0 || height <= 0 || width > 16384 || height > 16384 { return nil }
-  owner := mem.arena_alloc(4096)
-  t := mem.push<NativeTexture>(owner)
+  box: region
+  owner: *NativeOwner = nil
+  t: *NativeTexture = nil
+  in box {
+    owner = #alloc(NativeOwner)
+    t = #alloc(NativeTexture)
+  }
+  owner.mem = #take(&box)
   t.* = NativeTexture{ alpha: 255, owner: owner, width: width, height: height, next: native_gui.textures }
   native_gui.textures = t
   if !native_gui.direct {
@@ -342,8 +362,8 @@ fn gui_destroy_texture(texture: rawptr) {
       native_gui.target = nil
     }
     owner := t.owner
-    mem.arena_release(t.storage)
-    mem.arena_release(owner)
+    native_owner_release(&t.storage)
+    native_owner_release(&owner)
   }
 }
 fn gui_texture_alpha(texture: rawptr, alpha: u8) bool {
@@ -816,9 +836,17 @@ fn gui_wait(event: *Event) bool {
 }
 // Injected text is rare, so its 525 KB table exists only after the first use.
 fn injected_slot(index: usize) []u8 {
-  if native_gui.injected_arena == nil {
-    native_gui.injected_arena = mem.arena_alloc(128 * 4097 + 65536)
-    native_gui.injected_text = mem.push_bytes(native_gui.injected_arena, 128 * 4097)
+  if native_gui.injected_owner == nil {
+    box: region
+    owner: *NativeOwner = nil
+    text: []u8
+    in box {
+      owner = #alloc(NativeOwner)
+      text = #alloc([]u8, 128 * 4097)
+    }
+    owner.mem = #take(&box)
+    native_gui.injected_owner = owner
+    native_gui.injected_text = text
   }
   return native_gui.injected_text[index * 4097..(index + 1) * 4097]
 }
@@ -962,10 +990,17 @@ fn gui_clipboard_get() *const u8 {
         return nil
       }
       text := window_api.clipboard(&native_gui.window)
-      owner := mem.arena_alloc(4096)
-      copied := mem.push<NativeClipboard>(owner)
-      copied.* = NativeClipboard{ owner: owner, next: native_gui.clipboards }
-      copied.bytes = mem.push_bytes(copied.owner, text.len + 1)
+      box: region
+      owner: *NativeOwner = nil
+      copied: *NativeClipboard = nil
+      in box {
+        owner = #alloc(NativeOwner)
+        copied = #alloc(NativeClipboard)
+        copied.bytes = #alloc([]u8, text.len + 1)
+      }
+      owner.mem = #take(&box)
+      copied.owner = owner
+      copied.next = native_gui.clipboards
       _ = slice.copy(copied.bytes[..text.len], text)
       copied.bytes[text.len] = 0
       native_gui.clipboards = copied
@@ -987,7 +1022,7 @@ fn gui_free(pointer: rawptr) {
         previous.next = item.next
       }
       owner := item.owner
-      mem.arena_release(owner)
+      native_owner_release(&owner)
       return
     }
     previous = item
@@ -1154,8 +1189,16 @@ fn native_top_left(a, b: Vertex) bool {
 
 fn native_texture_storage(texture: *NativeTexture) {
   if texture.storage == nil {
-    texture.storage = mem.arena_alloc(65536)
-    texture.pixels = mem.push_bytes(texture.storage, #cast(usize, texture.width) * #cast(usize, texture.height) * 4)
+    box: region
+    owner: *NativeOwner = nil
+    pixels: []u8
+    in box {
+      owner = #alloc(NativeOwner)
+      pixels = #alloc([]u8, #cast(usize, texture.width) * #cast(usize, texture.height) * 4)
+    }
+    owner.mem = #take(&box)
+    texture.storage = owner
+    texture.pixels = pixels
   }
 }
 // Renderer backups use GL's bottom-up premultiplied representation; software
@@ -1210,9 +1253,9 @@ fn native_texture_gpu(texture: *NativeTexture)bool {
     }
     return false
   }
-  mem.arena_release(texture.storage)
-  texture.storage = nil
-  texture.pixels = texture.pixels[..0]
+  empty: []u8
+  texture.pixels = empty
+  native_owner_release(&texture.storage)
   texture.premultiplied = true
   return true
 }
@@ -1235,8 +1278,8 @@ fn native_texture_self_blit(renderer: rawptr, texture: *NativeTexture, source, d
     native_gui.gpu.failed = true
     return false
   }
-  mem.arena_release(texture.storage)
-  texture.storage = nil
-  texture.pixels = texture.pixels[..0]
+  empty: []u8
+  texture.pixels = empty
+  native_owner_release(&texture.storage)
   return result
 }

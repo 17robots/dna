@@ -32,7 +32,7 @@ pub fn draw(text:rawptr,x,y:f32)bool{return true}
 pub fn size(text:rawptr,w:*i32,h:*i32)bool{return false}
 pub fn substring(text:rawptr,offset:i32,out:*Substring)bool{return true}
 ''')
-main='''use "heap/mem"
+main='''use mem "./owned_arena"
 use arena_owner "./owned_arena"
 use buffer "./buffer"
 use ttf "./ttf"

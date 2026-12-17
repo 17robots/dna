@@ -2,6 +2,7 @@
 """Exercise production clipboard waiting with deterministic protocol/clock delays."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,12 +54,12 @@ pub fn clipboard(window:*Window) []const u8 {return "slow clipboard"}
 pub fn wait(window:*Window,milliseconds:i32) {}
 ''')
     (stage / 'main.dyn').write_text('''use io "core/io"
-use "heap/mem"
 use "core/slice"
 use time "./clock"
 use window_api "./window"
 use "vendor/window/events"
-struct NativeClipboard {owner:*mem.Arena,bytes:[]u8,next:*NativeClipboard}
+struct NativeOwner {mem:region}
+struct NativeClipboard {owner:*NativeOwner,bytes:[]u8,next:*NativeClipboard}
 struct NativeGui {window:window_api.Window,deferred:[128]events.Event,
  deferred_count:usize,deferred_overflow:bool,clipboards:*NativeClipboard}
 native_gui:NativeGui=NativeGui{}
@@ -68,7 +69,10 @@ fn main() {
  pointer:=gui_clipboard_get()
  if pointer==nil || window_api.polls!=200 {#panic("slow valid clipboard abandoned")}
  if native_gui.clipboards.bytes[0]!=115 || native_gui.clipboards.bytes[14]!=0 {#panic("clipboard snapshot ownership")}
- mem.arena_release(native_gui.clipboards.owner)
+ {
+  dropped:=#take(&native_gui.clipboards.owner.mem)
+  _=dropped
+ }
  native_gui.clipboards=nil
  window_api.success=false
  if gui_clipboard_get()!=nil {#panic("failed transfer published")}

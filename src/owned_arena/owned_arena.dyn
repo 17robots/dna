@@ -1,17 +1,71 @@
-// DNA's fixed-capacity owner boundary uses the SDK's stable arena handles.
-use "heap/mem"
+// DNA's fixed-capacity OS-page slab boundary.
+// Used where DNA needs explicit virtual reservations, MADV_NOHUGEPAGE (small_pages),
+// non-panicking try_create/room checks, or multiple independent slabs on one struct.
+// Transient and stdlib allocations use Dyn's built-in `region` blocks directly.
 
-pub fn try_create(capacity: usize) *mem.Arena {
-  if capacity == 0 { return mem.arena_alloc(0) }
-  if capacity > (#cast(usize, 1) << 48) { return nil }
-  // Preserve DNA's payload budget while accounting for the SDK header.
-  size := capacity + mem.ArenaHeader
-  source := mem.pages(size)
-  source.block_size = size
-  return mem.arena_from_source(source)
+pub const PageSize: usize = 4096
+pub const ArenaHeader: usize = 96
+pub const ArenaBufferOverhead: usize = 112
+pub const MiB: usize = 1048576
+
+pub struct Arena {
+  data: []u8,
+  used_bytes: usize,
+  dirty_end: usize,
+  next: *Arena,
+  tail: *Arena,
+  block_size: usize,
+  map_base: *u8,
+  map_bytes: usize,
+  growable: bool,
+  owned: bool,
 }
 
-pub fn create(capacity: usize) *mem.Arena {
+pub struct Mark {
+  block: *Arena,
+  used_bytes: usize,
+}
+
+fn align_up(value: usize, align: usize) usize {
+  if align <= 1 { return value }
+  rem := value % align
+  if rem == 0 { return value }
+  return value + (align - rem)
+}
+
+fn round_pages(bytes: usize) usize {
+  if bytes == 0 { return PageSize }
+  return align_up(bytes, PageSize)
+}
+
+fn alloc_block(payload_capacity: usize, growable: bool) *Arena {
+  if payload_capacity > (#cast(usize, 1) << 48) { return nil }
+  total := round_pages(payload_capacity + ArenaHeader)
+  base := os_alloc_pages(total)
+  if base == nil { return nil }
+  hdr := #cast(*Arena, base)
+  payload := #slice(#cast(*u8, #cast(usize, base) + ArenaHeader), total - ArenaHeader)
+  hdr.* = Arena{
+    data: payload,
+    used_bytes: 0,
+    dirty_end: 0,
+    next: nil,
+    tail: hdr,
+    block_size: total - ArenaHeader,
+    map_base: base,
+    map_bytes: total,
+    growable: growable,
+    owned: true,
+  }
+  return hdr
+}
+
+pub fn try_create(capacity: usize) *Arena {
+  if capacity == 0 { return alloc_block(65536 - ArenaHeader, true) }
+  return alloc_block(capacity, false)
+}
+
+pub fn create(capacity: usize) *Arena {
   result := try_create(capacity)
   if result == nil {
     #panic("cannot reserve owned arena memory")
@@ -19,6 +73,179 @@ pub fn create(capacity: usize) *mem.Arena {
   return result
 }
 
-pub fn release(owner: *mem.Arena) {
-  mem.arena_release(owner)
+pub fn arena_alloc(capacity: usize) *Arena {
+  want := if capacity == 0 { 65536 - ArenaHeader } else { capacity }
+  result := alloc_block(want, true)
+  if result == nil {
+    #panic("cannot reserve owned arena memory")
+  }
+  return result
+}
+
+pub fn arena_from_buffer(buffer: []u8) *Arena {
+  if buffer.len < ArenaHeader {
+    #panic("owned_arena buffer too small")
+  }
+  base := #cast(usize, &buffer[0])
+  aligned := align_up(base, #alignof(Arena))
+  offset := aligned - base
+  if offset + ArenaHeader > buffer.len {
+    #panic("owned_arena buffer too small")
+  }
+  hdr := #cast(*Arena, aligned)
+  payload_start := offset + ArenaHeader
+  payload := buffer[payload_start..]
+  hdr.* = Arena{
+    data: payload,
+    used_bytes: 0,
+    dirty_end: payload.len,
+    next: nil,
+    tail: hdr,
+    block_size: payload.len,
+    map_base: nil,
+    map_bytes: 0,
+    growable: false,
+    owned: false,
+  }
+  return hdr
+}
+
+pub fn sub_arena(parent: *Arena, capacity: usize) *Arena {
+  if capacity == 0 { return arena_alloc(0) }
+  raw := push_bytes(parent, capacity + ArenaBufferOverhead)
+  return arena_from_buffer(raw)
+}
+
+pub fn release(owner: *Arena) {
+  if owner == nil { return }
+  cur := owner
+  for cur != nil {
+    nxt := cur.next
+    if cur.owned && cur.map_base != nil {
+      os_free_pages(cur.map_base, cur.map_bytes)
+    }
+    cur = nxt
+  }
+}
+
+pub fn arena_release(owner: *Arena) {
+  release(owner)
+}
+
+pub fn arena_used(arena: *const Arena) usize {
+  if arena == nil { return 0 }
+  t := arena.tail
+  if t == nil { return arena.used_bytes }
+  return t.used_bytes
+}
+
+pub fn arena_room(arena: *const Arena) usize {
+  if arena == nil { return 0 }
+  if arena.growable { return (#cast(usize, 1) << 40) }
+  t := arena.tail
+  if t == nil { t = #cast(*Arena, arena) }
+  if t.used_bytes >= t.data.len { return 0 }
+  return t.data.len - t.used_bytes
+}
+
+pub fn arena_mark(arena: *Arena) Mark {
+  if arena == nil { return .{} }
+  return .{ block: arena.tail, used_bytes: arena.tail.used_bytes }
+}
+
+pub fn arena_rewind(arena: *Arena, m: Mark) {
+  if arena == nil || m.block == nil { return }
+  cur := m.block.next
+  m.block.next = nil
+  for cur != nil {
+    nxt := cur.next
+    if cur.owned && cur.map_base != nil {
+      os_free_pages(cur.map_base, cur.map_bytes)
+    }
+    cur = nxt
+  }
+  m.block.used_bytes = m.used_bytes
+  arena.tail = m.block
+}
+
+pub fn arena_reset(arena: *Arena) {
+  if arena == nil { return }
+  cur := arena.next
+  arena.next = nil
+  for cur != nil {
+    nxt := cur.next
+    if cur.owned && cur.map_base != nil {
+      os_free_pages(cur.map_base, cur.map_bytes)
+    }
+    cur = nxt
+  }
+  arena.used_bytes = 0
+  arena.tail = arena
+}
+
+fn push_aligned_raw(arena: *Arena, size: usize, align: usize) *u8 {
+  if arena == nil { #panic("owned_arena: nil arena") }
+  if size == 0 { return &arena.data[0] }
+  t := arena.tail
+  base := #cast(usize, &t.data[0])
+  aligned := align_up(base + t.used_bytes, align)
+  offset := aligned - base
+  if offset <= t.data.len && size <= t.data.len - offset {
+    end := offset + size
+    t.used_bytes = end
+    if offset < t.dirty_end {
+      zero_end := if end < t.dirty_end { end } else { t.dirty_end }
+      for i in offset..zero_end {
+        t.data[i] = 0
+      }
+    }
+    if end > t.dirty_end {
+      t.dirty_end = end
+    }
+    return #cast(*u8, aligned)
+  }
+  if !arena.growable {
+    #panic("owned_arena: fixed capacity exhausted")
+  }
+  want := arena.block_size * 2
+  if want < size + align { want = size + align }
+  if want > 4 * MiB && size + align <= 4 * MiB { want = 4 * MiB }
+  blk := alloc_block(want, true)
+  if blk == nil { #panic("owned_arena: out of memory") }
+  t.next = blk
+  arena.tail = blk
+  arena.block_size = blk.block_size
+  bbase := #cast(usize, &blk.data[0])
+  baligned := align_up(bbase, align)
+  boffset := baligned - bbase
+  blk.used_bytes = boffset + size
+  blk.dirty_end = blk.used_bytes
+  return #cast(*u8, baligned)
+}
+
+pub fn push_bytes(arena: *Arena, count: usize) []u8 {
+  if count == 0 { return [] }
+  p := push_aligned_raw(arena, count, 1)
+  return #slice(p, count)
+}
+
+pub fn push<T>(arena: *Arena) *T {
+  p := #cast(*T, push_aligned_raw(arena, #sizeof(T), #alignof(T)))
+  p.* = T{}
+  return p
+}
+
+pub fn push_array<T>(arena: *Arena, count: usize) []T {
+  if count == 0 { return [] }
+  bytes := count * #sizeof(T)
+  p := #cast(*T, push_aligned_raw(arena, bytes, #alignof(T)))
+  return #slice(p, count)
+}
+
+pub fn equal(a: []const u8, b: []const u8) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if a[i] != b[i] { return false }
+  }
+  return true
 }

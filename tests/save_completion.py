@@ -28,9 +28,11 @@ source = (ROOT / "src/file_actions.dyn").read_text()
 fixture = '''use io "core/io"
 use buffer "./buffer"
 use files "./files"
-use arena_owner "./owner"
 use thread "./thread"
-struct SaveTask {arena:rawptr,worker:rawptr,identity:u64,job:files.SaveJob}
+struct SaveThread {mem:region,worker:rawptr}
+struct SaveTask {owner:rawptr,thread:*SaveThread,identity:u64,job:files.SaveJob}
+task_released:usize=0
+fn save_task_release(task:*SaveTask) {task_released+=1}
 struct Slot {identity:u64,document:*buffer.Document,file:files.State,syntax_checked:bool,syntax_revision:u64,git_outside:bool,filetype_length:usize,inferred_filetype:bool}
 struct SaveSequence {active:bool,waiting:bool}
 struct Documents {slots:[]*Slot,count:usize,active:usize,save_task:*SaveTask,saving:SaveSequence,quit_after_save:bool,closing_one:bool}
@@ -69,9 +71,9 @@ fn run_case(changed:bool,moved:bool,missing:bool,close:bool) {
  app.documents.closing_one=close
  files.finished=0
  files.aborted=0
- arena_owner.released=0
+ task_released=0
  save_join(&app)
- check(app.documents.save_task==nil && arena_owner.released==1)
+ check(app.documents.save_task==nil && task_released==1)
  if missing {
    check(files.finished==0 && files.aborted==1 && app.canceled==1 && app.closed==0)
  } else {
@@ -110,9 +112,6 @@ pub fn name(state:*State) []const u8 {return "example.txt"}
 pub fn save_finish(job:*SaveJob,state:*State,document:*buffer.Document) []const u8 {finished+=1
  return ""}
 pub fn save_abort(job:*SaveJob) {aborted+=1}
-''',
-    "owner": '''pub released:usize=0
-pub fn release(arena:rawptr) {released+=1}
 ''',
     "thread": '''use io "core/io"
 pub fn join(worker:rawptr) !io.IoErr {}

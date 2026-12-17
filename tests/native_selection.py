@@ -99,11 +99,11 @@ fn main(){
   handle:=ttf_create(renderer,font,&source[0],2)
   check(handle!=nil)
   text:=#cast(*NativeText,handle)
-  check(text.layout.glyphs.len==2)
-  text.layout.glyphs[0].x= -2147483647.0
-  text.layout.glyphs[0].advance=2147483647.0
-  text.layout.glyphs[1].x=0.0
-  text.layout.glyphs[1].advance=2147483647.0
+  check(text.store.layout.glyphs.len==2)
+  text.store.layout.glyphs[0].x= -2147483647.0
+  text.store.layout.glyphs[0].advance=2147483647.0
+  text.store.layout.glyphs[1].x=0.0
+  text.store.layout.glyphs[1].advance=2147483647.0
   recorded:=Captured{}
   check(!ttf_selection(handle,0,2,capture,&recorded) && recorded.count==0)
   ttf_destroy(handle)
@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory(prefix='dna-selection-') as directory:
     shutil.rmtree(stage/'platform/native_present')
     shutil.rmtree(stage/'platform/backend')
     with (stage/'platform/tui.dyn').open('a') as stream:stream.write('\npub fn selection_probe_active(){state.active=true}\n')
-    (stage/'main.dyn').write_text('use "heap/mem"\n'+TUI)
+    (stage/'main.dyn').write_text('use mem "./owned_arena"\n'+TUI)
     native=ROOT/'build/deps/install/lib'
     if not (native/'libdna_native.so').exists():raise SystemExit('Run just deps before TUI selection adapter oracle')
     run_fixture(stage,dict(os.environ,DYN_LIBRARY_PATH=str(native),LD_LIBRARY_PATH=str(native)))
