@@ -254,222 +254,218 @@ fn session_restore(app: *App, argument: []const u8) bool {
   }
   if info.size > (#cast(usize, -1) - 4096) { return false }
   session_limit := #cast(usize, info.size)
-  allocated := arena_owner.try_create(session_limit + 4096)
-  if allocated == nil {
-    notice(app, "Could not allocate session input. Workspace unchanged.")
-    return false
-  }
-  defer arena_owner.release(allocated)
-  state := workspace.State{}
-  defer workspace.release(&state)
-  read := fs.read_all(allocated, #cast(str, path), session_limit) catch {
-    notice(app, "Invalid, truncated, or unsupported session. Workspace unchanged.")
-    return false
-  }
-  if !workspace.decode(read, &state) {
-    notice(app, "Invalid, truncated, or unsupported session. Workspace unchanged.")
-    return false
-  }
-  count := workspace.buffer_count(&state)
-  if count > #cast(usize, -1) / #sizeof(RestoredDocument) || count > #cast(u64, -1) - app.documents.next_identity {
-    return false
-  }
-  metadata := arena_owner.try_create(count * #sizeof(RestoredDocument) + #alignof(RestoredDocument))
-  if metadata == nil {
-    notice(app, "Could not allocate restored buffer metadata. Workspace unchanged.")
-    return false
-  }
-  defer arena_owner.release(metadata)
-  if mem.arena_room(metadata) < count * #sizeof(RestoredDocument) + #alignof(RestoredDocument) {
-    notice(app, "Could not initialize restored metadata. Workspace unchanged.")
-    return false
-  }
-  restored := mem.push_array<RestoredDocument>(metadata, count)
-  committed := false
-  defer {
-    if !committed {
-      cleanup_restored(restored[..])
-    }
-  }
-  for index in 0..count {
-    saved := workspace.buffer_at(&state, index)
-    if saved.used {
-      memory := arena_owner.try_create(#sizeof(buffer.Document) + 64)
-      if memory == nil {
-        notice(app, "Could not allocate a restored buffer. Workspace unchanged.")
-        return false
-      }
-      host.small_pages(memory.data)
-      restored[index].arena = memory
-      memory = nil
-      restored[index].document = buffer.try_allocate(restored[index].arena)
-      if restored[index].document == nil {
-        notice(app, "Could not initialize a restored buffer. Workspace unchanged.")
-        return false
-      }
-      doc := restored[index].document
-      if saved.reload {
-        // Read (or map) the file straight into storage the document adopts.
-        disk := files.read_document(saved.path)
-        loaded := disk.valid && buffer.load_storage(doc, &disk.storage, disk.data.len)
-        stamp := disk.stamp
-        restored[index].stamp = stamp
-        files.release_text(&disk)
-        if !loaded {
-          notice(app, "A large file in the session can no longer be read. Workspace unchanged.")
-          return false
-        }
-        if saved.patched {
-          // Edits apply only to the exact file they were made against.
-          same := files.known(stamp) && stamp.inode == saved.stamp[0] && stamp.size == saved.stamp[1] && #bitcast(u64, stamp.modified_seconds) == saved.stamp[2] && stamp.modified_nanoseconds == saved.stamp[3]
-          if same && saved.pieces.len > 0 {
-            if !recovery_apply_pieces(doc, saved) {
-              notice(app, "Cannot apply recovered edits. Workspace and recovery record unchanged.")
-              return false
-            }
-          } else if same && saved.patch_high <= doc.length {
-            doc.anchor = saved.patch_low
-            doc.cursor = saved.patch_high
-            if !buffer.replace(doc, saved.patch) {
-              notice(app, "Cannot apply recovered edits. Workspace and recovery record unchanged.")
-              return false
-            }
-            buffer.checkpoint(doc)
-          } else {
-            notice(app, "A large file changed on disk since its unsaved edits were recorded. Workspace and recovery record unchanged.")
-            return false
-          }
-        }
-      } else {
-        _ = buffer.load(doc, saved.saved)
-      }
-      if !saved.reload && !buffer.equal(saved.text, saved.saved) {
-        doc.anchor = 0
-        doc.cursor = doc.length
-        _ = buffer.replace(doc, saved.text)
-        buffer.checkpoint(doc)
-      }
-      doc.secondary = saved.secondary
-      for selected in 0..doc.secondary.count {
-        selection := &doc.secondary.ranges[selected]
-        selection.cursor = buffer.boundary(doc, selection.cursor)
-        selection.anchor = buffer.boundary(doc, selection.anchor)
-      }
-      doc.cursor = buffer.boundary(doc, saved.cursor)
-      doc.anchor = buffer.boundary(doc, saved.anchor)
-    }
-  }
-  // Growing the directory never moves existing Slot records. Restore failure
-  // keeps any new empty metadata unpublished and reusable by a later attempt.
-  previous_length := app.documents.slots.len
-  for app.documents.slots.len < count {
-    if documents_append_slot(app) == nil {
-      app.documents.slots = app.documents.index_storage[..previous_length]
-      notice(app, "Could not grow restored buffer storage. Workspace unchanged.")
+  region {
+    state := workspace.State{}
+    defer workspace.release(&state)
+    read := fs.read_all(#cast(str, path), session_limit) catch {
+      notice(app, "Invalid, truncated, or unsupported session. Workspace unchanged.")
       return false
     }
-  }
-  if !host.change_directory(state.project) {
-    app.documents.slots = app.documents.index_storage[..previous_length]
-    notice(app, "Session project directory is unavailable. Workspace unchanged.")
-    return false
-  }
-  // All parsing/allocation completed before releasing the current buffers.
-  syntax_release(app)
-  app.view.pane_ready = false
-  app.documents.current = nil
-  app.documents.file = nil
-  app.documents.count = 0
-  for index in 0..app.documents.slots.len {
-    current := app.documents.slots[index]
-    if current.document != nil {
-      files.discard_recovery(&current.file)
-      document_release(app, current)
+    if !workspace.decode(read, &state) {
+      notice(app, "Invalid, truncated, or unsupported session. Workspace unchanged.")
+      return false
     }
-    document_lifecycle_changed(app, index)
-    current.document = nil
-    current.arena = nil
-    if index < count {
-      current.document = restored[index].document
-      current.arena = restored[index].arena
-      restored[index].arena = nil
+    count := workspace.buffer_count(&state)
+    if count > #cast(usize, -1) / #sizeof(RestoredDocument) || count > #cast(u64, -1) - app.documents.next_identity {
+      return false
     }
-    current.file.length = 0
-    current.file.recovery_owned = false
-    current.file.path[0] = 0
-    current.file.stamp = fs.Metadata{}
-    current.scroll_x = 0.0
-    current.scroll_y = 0.0
-    current.insert = false
-    current.extend = false
-    current.syntax_checked = false
-    current.syntax_revision = 0
-    current.filetype_length = 0
-    current.inferred_filetype = false
-    if current.document != nil {
-      current.arena_born = 0
-      if app.render_trace.enabled {
-        current.arena_born = render_clock()
+    metadata := arena_owner.try_create(count * #sizeof(RestoredDocument) + #alignof(RestoredDocument))
+    if metadata == nil {
+      notice(app, "Could not allocate restored buffer metadata. Workspace unchanged.")
+      return false
+    }
+    defer arena_owner.release(metadata)
+    if mem.arena_room(metadata) < count * #sizeof(RestoredDocument) + #alignof(RestoredDocument) {
+      notice(app, "Could not initialize restored metadata. Workspace unchanged.")
+      return false
+    }
+    restored := mem.push_array<RestoredDocument>(metadata, count)
+    committed := false
+    defer {
+      if !committed {
+        cleanup_restored(restored[..])
       }
-      allocation_record(app, "document", #sizeof(buffer.Document) + 64, current.arena_born, false)
-      current.colors_arena = nil
-      current.colors = current.colors[..0]
-      current.file.stamp = restored[index].stamp
-      current.disk_changed = false
-      current.diagnostics.count = 0
-      app.documents.next_identity += 1
-      current.identity = app.documents.next_identity
-      record := workspace.buffer_at(&state, index)
-      if record.path.len > 0 {
-        _ = files.set_name(&current.file, record.path)
-      }
-      current.filetype_length = copy_text(current.filetype[..], record.filetype)
-      document_observe(app, current)
-      app.documents.count += 1
     }
-  }
-  app.workspace.project_length = copy_text(app.workspace.project[..], state.project)
-  app.directory_state.length = copy_text(app.directory_state.path[..], state.project)
-  app.workspace.previous_project_length = 0
-  if app.picker_state.index != nil {
-    app.picker_state.index.root_length = 0
-  }
-  for index in 0..15 {
-    source := &state.panes[index]
-    pane := &app.view.panes[index]
-    pane.* = Pane{}
-    if source.used {
-      pane.used = true
-      pane.branch = source.branch
-      pane.vertical = source.vertical
-      pane.parent = source.parent
-      pane.first = source.first
-      pane.second = source.second
-      pane.slot = source.slot
-      pane.split_fraction = #cast(f32, source.percent) / 100.0
-      pane.scroll_x = #cast(f32, source.scroll_x)
-      pane.scroll_y = #cast(f32, source.scroll_y)
-      if !pane.branch {
-        pane.secondary_count = source.secondary.count
-        for extra in 0..source.secondary.count {
-          offset := 32 + index * 64 + extra * 2
-          extra_doc := app.documents.slots[pane.slot].document
-          extra_doc.marks[offset] = buffer.boundary(extra_doc, source.secondary.ranges[extra].cursor)
-          extra_doc.marks[offset + 1] = buffer.boundary(extra_doc, source.secondary.ranges[extra].anchor)
+    for index in 0..count {
+      saved := workspace.buffer_at(&state, index)
+      if saved.used {
+        memory := arena_owner.try_create(#sizeof(buffer.Document) + 64)
+        if memory == nil {
+          notice(app, "Could not allocate a restored buffer. Workspace unchanged.")
+          return false
         }
-        target := app.documents.slots[pane.slot].document
-        target.marks[index * 2] = buffer.boundary(target, source.cursor)
-        target.marks[index * 2 + 1] = buffer.boundary(target, source.anchor)
+        host.small_pages(memory.data)
+        restored[index].arena = memory
+        memory = nil
+        restored[index].document = buffer.try_allocate(restored[index].arena)
+        if restored[index].document == nil {
+          notice(app, "Could not initialize a restored buffer. Workspace unchanged.")
+          return false
+        }
+        doc := restored[index].document
+        if saved.reload {
+          // Read (or map) the file straight into storage the document adopts.
+          disk := files.read_document(saved.path)
+          loaded := disk.valid && buffer.load_storage(doc, &disk.storage, disk.data.len)
+          stamp := disk.stamp
+          restored[index].stamp = stamp
+          files.release_text(&disk)
+          if !loaded {
+            notice(app, "A large file in the session can no longer be read. Workspace unchanged.")
+            return false
+          }
+          if saved.patched {
+            // Edits apply only to the exact file they were made against.
+            same := files.known(stamp) && stamp.inode == saved.stamp[0] && stamp.size == saved.stamp[1] && #bitcast(u64, stamp.modified_seconds) == saved.stamp[2] && stamp.modified_nanoseconds == saved.stamp[3]
+            if same && saved.pieces.len > 0 {
+              if !recovery_apply_pieces(doc, saved) {
+                notice(app, "Cannot apply recovered edits. Workspace and recovery record unchanged.")
+                return false
+              }
+            } else if same && saved.patch_high <= doc.length {
+              doc.anchor = saved.patch_low
+              doc.cursor = saved.patch_high
+              if !buffer.replace(doc, saved.patch) {
+                notice(app, "Cannot apply recovered edits. Workspace and recovery record unchanged.")
+                return false
+              }
+              buffer.checkpoint(doc)
+            } else {
+              notice(app, "A large file changed on disk since its unsaved edits were recorded. Workspace and recovery record unchanged.")
+              return false
+            }
+          }
+        } else {
+          _ = buffer.load(doc, saved.saved)
+        }
+        if !saved.reload && !buffer.equal(saved.text, saved.saved) {
+          doc.anchor = 0
+          doc.cursor = doc.length
+          _ = buffer.replace(doc, saved.text)
+          buffer.checkpoint(doc)
+        }
+        doc.secondary = saved.secondary
+        for selected in 0..doc.secondary.count {
+          selection := &doc.secondary.ranges[selected]
+          selection.cursor = buffer.boundary(doc, selection.cursor)
+          selection.anchor = buffer.boundary(doc, selection.anchor)
+        }
+        doc.cursor = buffer.boundary(doc, saved.cursor)
+        doc.anchor = buffer.boundary(doc, saved.anchor)
       }
     }
+    // Growing the directory never moves existing Slot records. Restore failure
+    // keeps any new empty metadata unpublished and reusable by a later attempt.
+    previous_length := app.documents.slots.len
+    for app.documents.slots.len < count {
+      if documents_append_slot(app) == nil {
+        app.documents.slots = app.documents.index_storage[..previous_length]
+        notice(app, "Could not grow restored buffer storage. Workspace unchanged.")
+        return false
+      }
+    }
+    if !host.change_directory(state.project) {
+      app.documents.slots = app.documents.index_storage[..previous_length]
+      notice(app, "Session project directory is unavailable. Workspace unchanged.")
+      return false
+    }
+    // All parsing/allocation completed before releasing the current buffers.
+    syntax_release(app)
+    app.view.pane_ready = false
+    app.documents.current = nil
+    app.documents.file = nil
+    app.documents.count = 0
+    for index in 0..app.documents.slots.len {
+      current := app.documents.slots[index]
+      if current.document != nil {
+        files.discard_recovery(&current.file)
+        document_release(app, current)
+      }
+      document_lifecycle_changed(app, index)
+      current.document = nil
+      current.arena = nil
+      if index < count {
+        current.document = restored[index].document
+        current.arena = restored[index].arena
+        restored[index].arena = nil
+      }
+      current.file.length = 0
+      current.file.recovery_owned = false
+      current.file.path[0] = 0
+      current.file.stamp = fs.Metadata{}
+      current.scroll_x = 0.0
+      current.scroll_y = 0.0
+      current.insert = false
+      current.extend = false
+      current.syntax_checked = false
+      current.syntax_revision = 0
+      current.filetype_length = 0
+      current.inferred_filetype = false
+      if current.document != nil {
+        current.arena_born = 0
+        if app.render_trace.enabled {
+          current.arena_born = render_clock()
+        }
+        allocation_record(app, "document", #sizeof(buffer.Document) + 64, current.arena_born, false)
+        current.colors_arena = nil
+        current.colors = current.colors[..0]
+        current.file.stamp = restored[index].stamp
+        current.disk_changed = false
+        current.diagnostics.count = 0
+        app.documents.next_identity += 1
+        current.identity = app.documents.next_identity
+        record := workspace.buffer_at(&state, index)
+        if record.path.len > 0 {
+          _ = files.set_name(&current.file, record.path)
+        }
+        current.filetype_length = copy_text(current.filetype[..], record.filetype)
+        document_observe(app, current)
+        app.documents.count += 1
+      }
+    }
+    app.workspace.project_length = copy_text(app.workspace.project[..], state.project)
+    app.directory_state.length = copy_text(app.directory_state.path[..], state.project)
+    app.workspace.previous_project_length = 0
+    if app.picker_state.index != nil {
+      app.picker_state.index.root_length = 0
+    }
+    for index in 0..15 {
+      source := &state.panes[index]
+      pane := &app.view.panes[index]
+      pane.* = Pane{}
+      if source.used {
+        pane.used = true
+        pane.branch = source.branch
+        pane.vertical = source.vertical
+        pane.parent = source.parent
+        pane.first = source.first
+        pane.second = source.second
+        pane.slot = source.slot
+        pane.split_fraction = #cast(f32, source.percent) / 100.0
+        pane.scroll_x = #cast(f32, source.scroll_x)
+        pane.scroll_y = #cast(f32, source.scroll_y)
+        if !pane.branch {
+          pane.secondary_count = source.secondary.count
+          for extra in 0..source.secondary.count {
+            offset := 32 + index * 64 + extra * 2
+            extra_doc := app.documents.slots[pane.slot].document
+            extra_doc.marks[offset] = buffer.boundary(extra_doc, source.secondary.ranges[extra].cursor)
+            extra_doc.marks[offset + 1] = buffer.boundary(extra_doc, source.secondary.ranges[extra].anchor)
+          }
+          target := app.documents.slots[pane.slot].document
+          target.marks[index * 2] = buffer.boundary(target, source.cursor)
+          target.marks[index * 2 + 1] = buffer.boundary(target, source.anchor)
+        }
+      }
+    }
+    app.view.pane_ready = true
+    app.view.focused = state.focused
+    pane_load(app, app.view.focused)
+    app.view.revision += 1
+    app.picker_state.preview.ready = false
+    app.prompt_state.panel = .None
+    committed = true
   }
-  app.view.pane_ready = true
-  app.view.focused = state.focused
-  pane_load(app, app.view.focused)
-  app.view.revision += 1
-  app.picker_state.preview.ready = false
-  app.prompt_state.panel = .None
-  committed = true
   return true
 }
 fn cleanup_restored(documents: []RestoredDocument) {

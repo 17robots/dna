@@ -1,30 +1,40 @@
 use "std/thread"
-use "heap/mem"
 use "core/io"
 
 // SDK threads on macOS and Windows provide the native TLS required by libc
-// and the linked parser/font libraries. Each adapter owns its arena until join;
+// and the linked parser/font libraries. Each adapter owns its region until join;
 // a failed join retains that owner for the common retirement/retry path.
 struct DesktopThread {
-  arena: *mem.Arena,
+  mem: region,
   worker: *thread.Thread,
   entry: fn(rawptr) rawptr,
-  state, result: rawptr,
+  state: rawptr,
+  result: usize,
 }
 fn desktop_thread_run(owner: *DesktopThread) {
-  owner.result = owner.entry(owner.state)
+  owner.result = #cast(usize, owner.entry(owner.state))
 }
 fn desktop_thread_create(output: *usize, attributes: rawptr, entry: fn(rawptr) rawptr, state: rawptr) i32 {
-  arena := mem.arena_alloc(8192)
-  owner := mem.push<DesktopThread>(arena)
-  owner.arena = arena
+  _ = attributes
+  owner := #cast(*DesktopThread, rec_malloc(#sizeof(DesktopThread)))
+  if owner == nil { return 1 }
+  bytes := #slice(#cast(*u8, owner), #sizeof(DesktopThread))
+  for i in 0..bytes.len {
+    bytes[i] = 0
+  }
   owner.entry = entry
   owner.state = state
-  started := thread.spawn(arena, desktop_thread_run, owner, thread.SpawnOptions{ stack_size: 1048576 }) catch {
-    mem.arena_release(arena)
+  in owner.mem {
+    owner.worker = thread.spawn(desktop_thread_run, owner, thread.SpawnOptions{ stack_size: 1048576 }) catch nil
+  }
+  if owner.worker == nil {
+    {
+      dead := #take(&owner.mem)
+      _ = &dead
+    }
+    rec_free(#cast(rawptr, owner))
     return 1
   }
-  owner.worker = started
   output.* = #cast(usize, owner)
   return 0
 }
@@ -34,8 +44,12 @@ fn desktop_thread_join(handle: usize, result: rawptr) i32 {
     return 1
   }
   if result != nil {
-    #cast(*rawptr, result).* = owner.result
+    #cast(*rawptr, result).* = #cast(rawptr, owner.result)
   }
-  mem.arena_release(owner.arena)
+  {
+    dead := #take(&owner.mem)
+    _ = &dead
+  }
+  rec_free(#cast(rawptr, owner))
   return 0
 }

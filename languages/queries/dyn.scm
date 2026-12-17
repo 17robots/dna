@@ -21,7 +21,7 @@
 (fn name: (identifier) @function)
 (extern_fn name: (identifier) @function)
 (export_fn name: (identifier) @function)
-[ "#alignof" "#asm" "#assert" "#bitcast" "#cast" "#ceil" "#floor" "#fma" "#init" "#load" "#max" "#min" "#offsetof" "#panic" "#reverse" "#round" "#sizeof" "#slice" "#sqrt" "#take" "#trunc" "#typeof" "#volatile_load" "#volatile_store" "#wrapping" ] @function.builtin
+[ "#adopt" "#alignof" "#alloc" "#asm" "#assert" "#bitcast" "#cast" "#ceil" "#clear" "#clone" "#delete" "#floor" "#fma" "#init" "#load" "#max" "#min" "#offsetof" "#panic" "#pop" "#push" "#reserve" "#reverse" "#round" "#sizeof" "#slice" "#sqrt" "#take" "#trunc" "#typeof" "#upsert" "#variants" "#volatile_load" "#volatile_store" "#wrapping" ] @function.builtin
 (call (primary (identifier) @function))
 (call (primary (field_access (identifier) @function)))
 (call (primary (generic_instantiation (identifier) @function)))
@@ -29,6 +29,10 @@
 
 ; keyword
 [ "align" "const" "defer" "distinct" "enum" "errdefer" "export" "extern" "fn" "nocopy" "packed" "pub" "struct" "thread_local" "type" "union" "use" ] @keyword
+(region_stmt "region" @keyword)
+(region_clause "region" @keyword)
+(region_config "region" @keyword)
+(fn_type "region" @keyword)
 
 [ "case" "catch" "else" "if" ] @keyword.control.conditional
 [ "#link" "#target" ] @keyword.directive
@@ -43,6 +47,7 @@
 
 (primitive) @type.builtin
 (vector_type) @type.builtin
+(map_type "map" @type.builtin)
 (type_parameter (identifier) @type)
 
 ; operator
@@ -87,10 +92,13 @@
 (catch_ binding: (identifier) @variable)
 (for_condition (identifier) @variable)
 (for_condition index: (identifier) @variable)
+(region_stmt name: (identifier) @variable)
+(region_clause name: (identifier) @variable)
 "_" @variable.builtin
 (field_access (identifier) @variable.other.member)
 (struct_literal_member (identifier) @variable.other.member)
 (struct_member (identifier) @variable.other.member)
+(region_option name: (identifier) @variable.other.member)
 (fn_param (identifier) @variable.parameter)
 (fn_type_parameter name: (identifier) @variable.parameter)
 (variadic_param (identifier) @variable.parameter)

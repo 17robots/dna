@@ -30,10 +30,9 @@ with tempfile.TemporaryDirectory(prefix='dna-host-environment-') as directory:
     (host / 'windows.dyn').write_text(adapter)
     process = stage / 'process'
     process.mkdir()
-    (process / 'process.dyn').write_text('''use "heap/mem"
-use "core/io"
+    (process / 'process.dyn').write_text('''use "core/io"
 extern fn invoked "probe_invoked"() i32
-pub fn environment(arena: *mem.Arena, name: str) str!io.IoErr {
+pub fn environment(name: str) str!io.IoErr in region {
   _ = name
   mode := invoked()
   if mode == 0 { #panic("rejected name reached allocating wrapper") }
@@ -42,14 +41,13 @@ pub fn environment(arena: *mem.Arena, name: str) str!io.IoErr {
   if mode == 4 {
     return ""
   }
-  value := mem.push_bytes(arena, 3)
+  value := #alloc([]u8, 3)
   value[0] = 97
   value[1] = 98
   value[2] = 99
   return #cast(str, value)
 }
-pub fn arguments(arena: *mem.Arena) []str!io.IoErr {
-  _ = arena
+pub fn arguments() []str!io.IoErr in region {
   empty: []str
   return empty
 }

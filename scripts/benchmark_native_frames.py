@@ -18,7 +18,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PROBE = r'''fn startup_probe(app:*App, typography:*Typography, renderer:rawptr, window:rawptr, input_storage:[]u8) {
+PROBE = r'''use "std/console"
+fn startup_probe(app:*App, typography:*Typography, renderer:rawptr, window:rawptr, input_storage:[]u8) {
  sample:[64000]u8
  used:usize=0
  for row in 0..400 {
@@ -52,7 +53,7 @@ PROBE = r'''fn startup_probe(app:*App, typography:*Typography, renderer:rawptr, 
     add_text(output[..],&at," ")
     add_number(output[..],&at,#cast(usize,cpu_elapsed))
     add_text(output[..],&at,"\n")
-    io.write(io.stdout(),output[..at]) catch {}
+    io.write(console.stdout(),output[..at]) catch {}
    }
   }
  }
@@ -124,7 +125,7 @@ fn frame_probe_components(begin,paint,composite:u64) {
  add_text(output[..],&at," ")
  add_number(output[..],&at,#cast(usize,composite/1000))
  add_text(output[..],&at,"\n")
- io.write(io.stdout(),output[..at]) catch {}
+ io.write(console.stdout(),output[..at]) catch {}
 }
 ''')
         with (work/'build.log').open('w') as log:

@@ -36,21 +36,21 @@ pub fn test_pointer(target,path:*const u8) i32 {
   return 1
 }
 pub fn test_read(path:*const u8,output:*u8,capacity:usize) isize {
-  arena:=installer_windows_mem.arena_alloc(16384)
-  defer installer_windows_mem.arena_release(arena)
-  read:=installer_read_link(arena,#cast(str, #slice(path, installer_windows_c.string_length(path,4096)))) catch err {
-    case err {
-      .NotFound => { return -2 }
-      .Capacity => { return -28 }
-      .InvalidInput => { return -22 }
-      .System(code) => { return code }
-      _ => { return -5 }
+  region {
+    read:=installer_read_link(#cast(str, #slice(path, installer_windows_c.string_length(path,4096)))) catch err {
+      case err {
+        .NotFound => { return -2 }
+        .Capacity => { return -28 }
+        .InvalidInput => { return -22 }
+        .System(code) => { return code }
+        _ => { return -5 }
+      }
     }
+    if read.len>=capacity { return -28 }
+    for index in 0..read.len { #slice(output, capacity)[index]=read[index] }
+    #slice(output, capacity)[read.len]=0
+    return #cast(isize,read.len)
   }
-  if read.len>=capacity { return -28 }
-  for index in 0..read.len { #slice(output, capacity)[index]=read[index] }
-  #slice(output, capacity)[read.len]=0
-  return #cast(isize,read.len)
 }
 pub fn test_resolve(path:*const u8,output:*u8,capacity:usize) usize {
   return (installer_package_path(#cast(str, #slice(path, installer_windows_c.string_length(path,4096))),#slice(output, capacity))).len

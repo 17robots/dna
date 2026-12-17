@@ -13,13 +13,13 @@ fn proc_ticks() u64 {
 
 // The live environment, as std/process takes it: entries borrowed from
 // environ, so they stay valid only until the next setenv on this thread.
-fn proc_environment(arena: *mem.Arena) []str {
+fn proc_environment() []str in region {
   environment := proc_environ()
   count: usize = 0
   for environment != nil && #slice(environment, count + 1)[count] != nil {
     count += 1
   }
-  entries := mem.push_array<str>(arena, count + 1)
+  entries := #alloc([]str, count + 1)
   kept: usize = 0
   for index in 0..count {
     entry := #slice(environment, count)[index]
@@ -55,56 +55,56 @@ fn proc_open(command: *const u8, directory: *const u8, shell: bool) OwnedProcess
   if command == nil || command.* == 0 || directory == nil || directory.* != 47 || (!shell && command.* != 47) {
     return empty
   }
-  arena := mem.arena_alloc(262144)
-  defer mem.arena_release(arena)
-  // Child ends block, as programs expect of their standard streams.
-  input := process_lib.open_pipe(process_lib.PipeOptions{ nonblocking_output: true }) catch { return empty }
-  output := process_lib.open_pipe(process_lib.PipeOptions{ nonblocking_input: true }) catch {
+  region {
+    // Child ends block, as programs expect of their standard streams.
+    input := process_lib.open_pipe(process_lib.PipeOptions{ nonblocking_output: true }) catch { return empty }
+    output := process_lib.open_pipe(process_lib.PipeOptions{ nonblocking_input: true }) catch {
+      process_lib.close_pipe(input.input)
+      process_lib.close_pipe(input.output)
+      return empty
+    }
+    errors := process_lib.open_pipe(process_lib.PipeOptions{ nonblocking_input: true }) catch {
+      process_lib.close_pipe(input.input)
+      process_lib.close_pipe(input.output)
+      process_lib.close_pipe(output.input)
+      process_lib.close_pipe(output.output)
+      return empty
+    }
+    text := #cast(str, #slice(command, string_length(command)))
+    path: str = text
+    arguments: [3]str
+    arguments[0] = text
+    count: usize = 1
+    if shell {
+      path = "/bin/sh"
+      arguments[0] = path
+      arguments[1] = "-c"
+      arguments[2] = text
+      count = 3
+    }
+    options := process_lib.Options{
+      input: process_lib.redirect(input.input),
+      output: process_lib.redirect(output.output),
+      error: process_lib.redirect(errors.output),
+      environment: proc_environment(),
+      directory: #cast(str, #slice(directory, string_length(directory))),
+      group: true,
+    }
+    spawned := process_lib.spawn(path, arguments[..count], options) catch nil
     process_lib.close_pipe(input.input)
-    process_lib.close_pipe(input.output)
-    return empty
-  }
-  errors := process_lib.open_pipe(process_lib.PipeOptions{ nonblocking_input: true }) catch {
-    process_lib.close_pipe(input.input)
-    process_lib.close_pipe(input.output)
-    process_lib.close_pipe(output.input)
     process_lib.close_pipe(output.output)
-    return empty
+    process_lib.close_pipe(errors.output)
+    child := OwnedProcess{ pid: 0, input: proc_lift(input.output), output: proc_lift(output.input), error: proc_lift(errors.input) }
+    if spawned != nil {
+      child.child = spawned.*
+      child.pid = #cast(i32, spawned.handle)
+    }
+    if child.pid <= 0 || child.input < 0 || child.output < 0 || child.error < 0 {
+      proc_close(&child)
+      return empty
+    }
+    return child
   }
-  text := #cast(str, #slice(command, string_length(command)))
-  path: str = text
-  arguments := mem.push_array<str>(arena, 3)
-  arguments[0] = text
-  count: usize = 1
-  if shell {
-    path = "/bin/sh"
-    arguments[0] = path
-    arguments[1] = "-c"
-    arguments[2] = text
-    count = 3
-  }
-  options := process_lib.Options{
-    input: process_lib.redirect(input.input),
-    output: process_lib.redirect(output.output),
-    error: process_lib.redirect(errors.output),
-    environment: proc_environment(arena),
-    directory: #cast(str, #slice(directory, string_length(directory))),
-    group: true,
-  }
-  spawned := process_lib.spawn(arena, path, arguments[..count], options) catch nil
-  process_lib.close_pipe(input.input)
-  process_lib.close_pipe(output.output)
-  process_lib.close_pipe(errors.output)
-  child := OwnedProcess{ pid: 0, input: proc_lift(input.output), output: proc_lift(output.input), error: proc_lift(errors.input) }
-  if spawned != nil {
-    child.child = spawned.*
-    child.pid = #cast(i32, spawned.handle)
-  }
-  if child.pid <= 0 || child.input < 0 || child.output < 0 || child.error < 0 {
-    proc_close(&child)
-    return empty
-  }
-  return child
 }
 
 fn proc_close(child: *OwnedProcess) {

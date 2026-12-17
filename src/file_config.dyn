@@ -129,103 +129,105 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
     config.ready = false
     return
   }
-  global_layer := settings.Layer{}
-  global_text: str = ""
-  if app.configuration.global_source_ready {
-    global_text = #cast(str, app.configuration.global_source[..app.configuration.global_source_length])
-  } else if app.configuration.path_length > 0 {
-    gpath := app.configuration.path[..app.configuration.path_length]
-    gmeta := files.metadata(gpath) catch fs.Metadata{}
-    if gmeta.mode != 0 {
-      read := fs.read_text_bounded(app.scratch, #cast(str, gpath), 16384) catch ""
-      prepared_global := config_prepare_source(app, #cast(str, gpath), read)
-      if prepared_global.ok {
-        global_text = prepared_global.text
+  region {
+    global_layer := settings.Layer{}
+    global_text: str = ""
+    if app.configuration.global_source_ready {
+      global_text = #cast(str, app.configuration.global_source[..app.configuration.global_source_length])
+    } else if app.configuration.path_length > 0 {
+      gpath := app.configuration.path[..app.configuration.path_length]
+      gmeta := files.metadata(gpath) catch fs.Metadata{}
+      if gmeta.mode != 0 {
+        read := fs.read_text_bounded(#cast(str, gpath), 16384) catch ""
+        prepared_global := config_prepare_source(app, #cast(str, gpath), read)
+        if prepared_global.ok {
+          global_text = prepared_global.text
+        }
       }
     }
-  }
-  if !settings.parse_layer(global_text, global, &global_layer) {
-    settings.defaults(global)
-    global_layer = settings.Layer{}
-  }
-  if app.configuration.path_length == 0 {
-    global.* = app.config
-  }
-  config.indent_width = global.indent_width
-  config.indent_explicit = settings.explicit(global, "indent_width")
-  config.insert_tabs = global.insert_tabs
-  config.trim_trailing_whitespace = global.trim_trailing_whitespace
-  config.final_newline = global.final_newline
-  config.format_on_save = global.format_on_save
-  language := settings.language(global, #cast(str, filetype))
-  if language != nil {
-    config.language = language.*
-    config.has_language = true
-    if (language.seen & 1) != 0 {
-      config.indent_width = language.indent_width
-      config.indent_explicit = true
+    if !settings.parse_layer(global_text, global, &global_layer) {
+      settings.defaults(global)
+      global_layer = settings.Layer{}
     }
-    if (language.seen & 2) != 0 {
-      config.insert_tabs = language.insert_tabs
+    if app.configuration.path_length == 0 {
+      global.* = app.config
     }
-    if (language.seen & 4) != 0 || language.format_on_save {
-      config.format_on_save = language.format_on_save
+    config.indent_width = global.indent_width
+    config.indent_explicit = settings.explicit(global, "indent_width")
+    config.insert_tabs = global.insert_tabs
+    config.trim_trailing_whitespace = global.trim_trailing_whitespace
+    config.final_newline = global.final_newline
+    config.format_on_save = global.format_on_save
+    language := settings.language(global, #cast(str, filetype))
+    if language != nil {
+      config.language = language.*
+      config.has_language = true
+      if (language.seen & 1) != 0 {
+        config.indent_width = language.indent_width
+        config.indent_explicit = true
+      }
+      if (language.seen & 2) != 0 {
+        config.insert_tabs = language.insert_tabs
+      }
+      if (language.seen & 4) != 0 || language.format_on_save {
+        config.format_on_save = language.format_on_save
+      }
     }
-  }
 
-  file_config_editorconfig(app, config, absolute, &global_layer)
+    file_config_editorconfig(app, config, absolute, &global_layer)
 
-  // The dna.dcf or dna.toml nearest the file, which need not be the project's.
-  directory := file_config_directory(absolute)
-  project: [4096]u8
-  project_path := file_config_find_project_upward(directory, project[..])
-  if project_path.len > 0 && !buffer.equal(project_path, app.configuration.path[..app.configuration.path_length]) {
-    read := fs.read_text_bounded(app.scratch, #cast(str, project_path), 16384) catch ""
-    if read.len > 0 {
+    // The dna.dcf or dna.toml nearest the file, which need not be the project's.
+    directory := file_config_directory(absolute)
+    project: [4096]u8
+    project_path := file_config_find_project_upward(directory, project[..])
+    if project_path.len > 0 && !buffer.equal(project_path, app.configuration.path[..app.configuration.path_length]) {
+      read := fs.read_text_bounded(#cast(str, project_path), 16384) catch ""
+      if read.len > 0 {
+        layered := scratch_settings(app)
+        if layered == nil { return }
+        settings.defaults(layered)
+        layer := settings.Layer{ project: true, trusted: trust_check(app, project_path, read) }
+        layer.locks = global_layer.locks
+        layer.lock_count = global_layer.lock_count
+        prepared_proj := config_prepare_source(app, #cast(str, project_path), read)
+        if prepared_proj.ok && settings.parse_layer(prepared_proj.text, layered, &layer) {
+          file_config_layer(config, layered, filetype, .Project)
+          config.project_length = copy_text(config.project[..], project_path)
+        }
+      }
+    }
+
+    // [project."PATH"] sections of the global file.
+    if global_text.len > 0 {
+      home_storage: [4096]u8
+      home_text := host.environment("HOME", home_storage[..]) catch home_storage[..0]
+      output := mem.push_bytes(app.scratch, global_text.len)
+      // Every section is copied into FileConfig before the next is parsed.
+      // Reuse one Settings value regardless of the number of matching sections.
       layered := scratch_settings(app)
-      if layered == nil { return }
-      settings.defaults(layered)
-      layer := settings.Layer{ project: true, trusted: trust_check(app, project_path, read) }
-      layer.locks = global_layer.locks
-      layer.lock_count = global_layer.lock_count
-      prepared_proj := config_prepare_source(app, #cast(str, project_path), read)
-      if prepared_proj.ok && settings.parse_layer(prepared_proj.text, layered, &layer) {
-        file_config_layer(config, layered, filetype, .Project)
-        config.project_length = copy_text(config.project[..], project_path)
+      at: usize = 0
+      for settings.project_section_next(global_text, #cast(str, absolute), #cast(str, home_text), &at, output) {
+        settings.defaults(layered)
+        layer := settings.Layer{ project: true, trusted: true, session: true }
+        layer.locks = global_layer.locks
+        layer.lock_count = global_layer.lock_count
+        if settings.parse_layer(#cast(str, output), layered, &layer) {
+          file_config_layer(config, layered, filetype, .Section)
+        }
       }
     }
-  }
 
-  // [project."PATH"] sections of the global file.
-  if global_text.len > 0 {
-    home_storage: [4096]u8
-    home_text := host.environment("HOME", home_storage[..]) catch home_storage[..0]
-    output := mem.push_bytes(app.scratch, global_text.len)
-    // Every section is copied into FileConfig before the next is parsed.
-    // Reuse one Settings value regardless of the number of matching sections.
-    layered := scratch_settings(app)
-    at: usize = 0
-    for settings.project_section_next(global_text, #cast(str, absolute), #cast(str, home_text), &at, output) {
+    // :set values for this session.
+    if app.configuration.overrides_length > 0 || app.configuration.module_overrides_length > 0 {
+      text := mem.push_bytes(app.scratch, 8192)
+      layered := scratch_settings(app)
       settings.defaults(layered)
       layer := settings.Layer{ project: true, trusted: true, session: true }
       layer.locks = global_layer.locks
       layer.lock_count = global_layer.lock_count
-      if settings.parse_layer(#cast(str, output), layered, &layer) {
-        file_config_layer(config, layered, filetype, .Section)
+      if settings.parse_layer(overrides_text(app, text), layered, &layer) {
+        file_config_layer(config, layered, filetype, .Session)
       }
-    }
-  }
-
-  // :set values for this session.
-  if app.configuration.overrides_length > 0 || app.configuration.module_overrides_length > 0 {
-    text := mem.push_bytes(app.scratch, 8192)
-    layered := scratch_settings(app)
-    settings.defaults(layered)
-    layer := settings.Layer{ project: true, trusted: true, session: true }
-    layer.locks = global_layer.locks
-    layer.lock_count = global_layer.lock_count
-    if settings.parse_layer(overrides_text(app, text), layered, &layer) {
-      file_config_layer(config, layered, filetype, .Session)
     }
   }
   config.ready = true
@@ -287,63 +289,65 @@ fn file_config_layer(config: *FileConfig, layered: *const settings.Settings, fil
 }
 // .editorconfig files from the file's directory up to the first root = true.
 fn file_config_editorconfig(app: *App, config: *FileConfig, absolute: []const u8, global: *const settings.Layer) {
-  texts: [32]str
-  lengths: [32]usize
-  count: usize = 0
-  directory := file_config_directory(absolute)
-  length := directory.len
-  for count < 32 {
-    candidate: [4096]u8
-    used := copy_text(candidate[..4000], absolute[..length])
-    add_text(candidate[..], &used, "/.editorconfig")
-    info := files.metadata(candidate[..used]) catch fs.Metadata{}
-    if (info.mode & 61440) == 32768 {
-      read := fs.read_text_bounded(app.scratch, #cast(str, candidate[..used]), 65536) catch ""
-      if read.len > 0 {
-        texts[count] = read
-        lengths[count] = length
-        count += 1
-        if settings.editorconfig_root(read) { break }
+  region {
+    texts: [32]str
+    lengths: [32]usize
+    count: usize = 0
+    directory := file_config_directory(absolute)
+    length := directory.len
+    for count < 32 {
+      candidate: [4096]u8
+      used := copy_text(candidate[..4000], absolute[..length])
+      add_text(candidate[..], &used, "/.editorconfig")
+      info := files.metadata(candidate[..used]) catch fs.Metadata{}
+      if (info.mode & 61440) == 32768 {
+        read := fs.read_text_bounded(#cast(str, candidate[..used]), 65536) catch ""
+        if read.len > 0 {
+          texts[count] = read
+          lengths[count] = length
+          count += 1
+          if settings.editorconfig_root(read) { break }
+        }
+      }
+      if length == 0 { break }
+      // Up one directory; "/" itself is length 0.
+      length -= 1
+      for length > 0 && absolute[length] != '/' {
+        length -= 1
       }
     }
-    if length == 0 { break }
-    // Up one directory; "/" itself is length 0.
-    length -= 1
-    for length > 0 && absolute[length] != '/' {
-      length -= 1
+    result := settings.EditorConfig{}
+    index := count
+    for index > 0 {
+      index -= 1
+      start := lengths[index] + 1
+      if start <= absolute.len {
+        settings.editorconfig_apply(texts[index], #cast(str, absolute[start..]), &result)
+      }
     }
-  }
-  result := settings.EditorConfig{}
-  index := count
-  for index > 0 {
-    index -= 1
-    start := lengths[index] + 1
-    if start <= absolute.len {
-      settings.editorconfig_apply(texts[index], #cast(str, absolute[start..]), &result)
+    config.editorconfig_count = count
+    if !result.matched { return }
+    if result.indent_style != 0 && !file_config_locked(global, "insert_tabs") {
+      config.insert_tabs = result.indent_style == settings.EditorTab
+      config.sources[1] = .EditorConfig
     }
-  }
-  config.editorconfig_count = count
-  if !result.matched { return }
-  if result.indent_style != 0 && !file_config_locked(global, "insert_tabs") {
-    config.insert_tabs = result.indent_style == settings.EditorTab
-    config.sources[1] = .EditorConfig
-  }
-  width: usize = result.indent_size
-  if result.indent_size == settings.EditorSizeTab || (result.indent_size == 0 && result.indent_style == settings.EditorTab) {
-    width = result.tab_width
-  }
-  if width >= 1 && width <= 16 && !file_config_locked(global, "indent_width") {
-    config.indent_width = width
-    config.indent_explicit = true
-    config.sources[0] = .EditorConfig
-  }
-  if result.trim_trailing_whitespace != 0 && !file_config_locked(global, "trim_trailing_whitespace") {
-    config.trim_trailing_whitespace = result.trim_trailing_whitespace == 2
-    config.sources[2] = .EditorConfig
-  }
-  if result.insert_final_newline != 0 && !file_config_locked(global, "final_newline") {
-    config.final_newline = result.insert_final_newline == 2
-    config.sources[3] = .EditorConfig
+    width: usize = result.indent_size
+    if result.indent_size == settings.EditorSizeTab || (result.indent_size == 0 && result.indent_style == settings.EditorTab) {
+      width = result.tab_width
+    }
+    if width >= 1 && width <= 16 && !file_config_locked(global, "indent_width") {
+      config.indent_width = width
+      config.indent_explicit = true
+      config.sources[0] = .EditorConfig
+    }
+    if result.trim_trailing_whitespace != 0 && !file_config_locked(global, "trim_trailing_whitespace") {
+      config.trim_trailing_whitespace = result.trim_trailing_whitespace == 2
+      config.sources[2] = .EditorConfig
+    }
+    if result.insert_final_newline != 0 && !file_config_locked(global, "final_newline") {
+      config.final_newline = result.insert_final_newline == 2
+      config.sources[3] = .EditorConfig
+    }
   }
 }
 // "/a/b/c.txt" -> "/a/b"; "/a/b/" -> "/a/b"; "/c.txt" -> "".

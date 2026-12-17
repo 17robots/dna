@@ -27,18 +27,18 @@ fn installer_close_fd(fd: i32) {
 }
 fn installer_symbolic_link(target, path: str) !io.IoErr {
   installer_mac_prepare()
-  arena := mem.arena_alloc(16384)
-  defer mem.arena_release(arena)
-  old := try c.cstr_from_str(arena, target)
-  name := try c.cstr_from_str(arena, path)
-  if installer_symlink(old, name) != 0 {
-    fail io.darwin_err(0 - #cast(isize, installer_errno_get().*))
+  region {
+    old := try c.cstr_from_str(target)
+    name := try c.cstr_from_str(path)
+    if installer_symlink(old, name) != 0 {
+      fail io.darwin_err(0 - #cast(isize, installer_errno_get().*))
+    }
   }
 }
-fn installer_read_link(arena: *mem.Arena, path: str) str!io.IoErr {
+fn installer_read_link(path: str) str!io.IoErr in region {
   installer_mac_prepare()
-  name := try c.cstr_from_str(arena, path)
-  output := mem.push_array<u8>(arena, 4096)
+  name := try c.cstr_from_str(path)
+  output := #alloc([]u8, 4096)
   count := installer_readlink(name, &output[0], output.len)
   if count < 0 { fail io.darwin_err(0 - #cast(isize, installer_errno_get().*)) }
   if count >= 4096 { fail .Capacity }
@@ -48,67 +48,67 @@ fn installer_read_link(arena: *mem.Arena, path: str) str!io.IoErr {
 // Parent directory buffers keep each child's name alive until it is removed.
 fn installer_remove_tree(path: str) !io.IoErr {
   installer_mac_prepare()
-  arena := mem.arena_alloc(32768)
-  defer mem.arena_release(arena)
-  frames := mem.push_array<InstallerRemoval>(arena, 128)
-  root := try c.cstr_from_str(arena, path)
-  parent: i32 = -2
-  name := root
-  depth: usize = 0
-  defer {
-    for index in 0..depth {
-      if frames[index].directory != nil {
-        _ = installer_closedir(frames[index].directory)
+  region {
+    frames := #alloc([]InstallerRemoval, 128)
+    root := try c.cstr_from_str(path)
+    parent: i32 = -2
+    name := root
+    depth: usize = 0
+    defer {
+      for index in 0..depth {
+        if frames[index].directory != nil {
+          _ = installer_closedir(frames[index].directory)
+        }
       }
     }
-  }
-  for true {
-    // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, with Darwin's variadic ABI.
-    descriptor := installer_openat(parent, name, 17826048, 0)
-    if descriptor < 0 {
-      error := installer_errno_get().*
-      if error != 20 && error != 62 { fail io.darwin_err(0 - #cast(isize, error)) }
-      if installer_unlinkat(parent, name, 0) != 0 {
-        fail io.darwin_err(0 - #cast(isize, installer_errno_get().*))
-      }
-    } else {
-      if depth == 128 {
-        installer_close_fd(descriptor)
-        fail .Capacity
-      }
-      directory := installer_fdopendir(descriptor)
-      if directory == nil {
+    for true {
+      // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, with Darwin's variadic ABI.
+      descriptor := installer_openat(parent, name, 17826048, 0)
+      if descriptor < 0 {
         error := installer_errno_get().*
-        installer_close_fd(descriptor)
-        fail io.darwin_err(0 - #cast(isize, error))
-      }
-      frames[depth] = InstallerRemoval{ directory: directory, parent: parent, name: name }
-      depth += 1
-    }
-    descend := false
-    for depth > 0 {
-      frame := &frames[depth - 1]
-      installer_errno_get().* = 0
-      entry := installer_readdir(frame.directory)
-      if entry == nil {
-        error := installer_errno_get().*
-        if error != 0 { fail io.darwin_err(0 - #cast(isize, error)) }
-        _ = installer_closedir(frame.directory)
-        frame.directory = nil
-        depth -= 1
-        if installer_unlinkat(frame.parent, frame.name, 128) != 0 {
+        if error != 20 && error != 62 { fail io.darwin_err(0 - #cast(isize, error)) }
+        if installer_unlinkat(parent, name, 0) != 0 {
           fail io.darwin_err(0 - #cast(isize, installer_errno_get().*))
         }
-        continue
+      } else {
+        if depth == 128 {
+          installer_close_fd(descriptor)
+          fail .Capacity
+        }
+        directory := installer_fdopendir(descriptor)
+        if directory == nil {
+          error := installer_errno_get().*
+          installer_close_fd(descriptor)
+          fail io.darwin_err(0 - #cast(isize, error))
+        }
+        frames[depth] = InstallerRemoval{ directory: directory, parent: parent, name: name }
+        depth += 1
       }
-      if (entry.name[0] == 46 && entry.name[1] == 0) || (entry.name[0] == 46 && entry.name[1] == 46 && entry.name[2] == 0) {
-        continue
+      descend := false
+      for depth > 0 {
+        frame := &frames[depth - 1]
+        installer_errno_get().* = 0
+        entry := installer_readdir(frame.directory)
+        if entry == nil {
+          error := installer_errno_get().*
+          if error != 0 { fail io.darwin_err(0 - #cast(isize, error)) }
+          _ = installer_closedir(frame.directory)
+          frame.directory = nil
+          depth -= 1
+          if installer_unlinkat(frame.parent, frame.name, 128) != 0 {
+            fail io.darwin_err(0 - #cast(isize, installer_errno_get().*))
+          }
+          continue
+        }
+        if (entry.name[0] == 46 && entry.name[1] == 0) || (entry.name[0] == 46 && entry.name[1] == 46 && entry.name[2] == 0) {
+          continue
+        }
+        parent = installer_dirfd(frame.directory)
+        name = #cast(cstr, &entry.name[0])
+        descend = true
+        break
       }
-      parent = installer_dirfd(frame.directory)
-      name = #cast(cstr, &entry.name[0])
-      descend = true
-      break
+      if !descend { return }
     }
-    if !descend { return }
   }
 }

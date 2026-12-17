@@ -1,9 +1,7 @@
 use "core/io"
 use "../cstring"
-use arena_owner "../owned_arena"
 use fs "std/fs"
 use dna_fs "../filesystem"
-use "heap/mem"
 use "heap/c"
 use paths "heap/path"
 use "../buffer"
@@ -101,9 +99,9 @@ pub fn create_named(state: *State, document: *buffer.Document, path: []const u8)
 pub fn metadata(path: []const u8) fs.Metadata!io.IoErr {
   return try fs.link_metadata(#cast(str, path))
 }
-// A whole file read into its own reserved mapping, outside the bounded frame
-// scratch. Release with release_text once copied; FileText owns its arena.
-pub nocopy struct FileText { arena: *mem.Arena, storage: buffer.TextStorage, data: []const u8, stamp: fs.Metadata, valid: bool, too_large: bool }
+// A whole file read into its own region or text storage, outside the bounded
+// frame scratch. Release with release_text once copied; FileText owns its region.
+pub nocopy struct FileText { mem: region, storage: buffer.TextStorage, data: []const u8, stamp: fs.Metadata, valid: bool, too_large: bool }
 
 // Text that is copied whole elsewhere (formatters, language servers, project
 // edits) is bounded by buffer.Capacity.
@@ -313,18 +311,53 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
       }
     }
   }
-  // Documents read straight into text storage the buffer adopts; bounded
-  // reads use an owned arena.
-  result := FileText{}
-  storage: []u8 = result.storage.bytes
-  if limit > buffer.Capacity {
-    result.storage = buffer.storage_create(room + 1)
-    if result.storage.block == nil { return FileText{} }
-    storage = result.storage.bytes
-  } else {
-    result.arena = arena_owner.create(room + 1)
-    storage = mem.push_bytes(result.arena, room + 1)
+  // Bounded reads live in FileText.mem; document reads go straight into text
+  // storage that the buffer adopts.
+  if limit <= buffer.Capacity {
+    result := FileText{}
+    opened := fs.open(#cast(str, path)) catch { return FileText{} }
+    total: usize = 0
+    failed := false
+    before := file_stamp(&opened)
+    in result.mem {
+      storage := #alloc([]u8, room + 1)
+      for {
+        free := storage.len - total
+        if free == 0 {
+          // One byte past the limit proves the file is too large.
+          result.too_large = true
+          break
+        }
+        if free > 1048576 {
+          free = 1048576
+        }
+        part := fs.read(&opened, storage[total..total + free]) catch {
+          failed = true
+          break
+        }
+        if part == 0 { break }
+        total += part
+      }
+      if !failed && !result.too_large && total <= room {
+        result.data = storage[..total]
+      }
+    }
+    after := file_stamp(&opened)
+    if known(before) && known(after) && fs.unchanged(before, after) && after.size == total {
+      result.stamp = after
+    }
+    fs.close(&opened)
+    if failed || result.too_large || total > room {
+      too_large := result.too_large || total > room
+      release_text(&result)
+      return FileText{ too_large: too_large }
+    }
+    result.valid = true
+    return #take(&result)
   }
+  result := FileText{}
+  result.storage = buffer.storage_create(room + 1)
+  if result.storage.block == nil { return FileText{} }
   opened := fs.open(#cast(str, path)) catch {
     release_text(&result)
     return FileText{}
@@ -333,9 +366,9 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
   failed := false
   before := file_stamp(&opened)
   for {
-    free := storage.len - total
+    free := result.storage.bytes.len - total
     if free == 0 {
-      if limit > buffer.Capacity && room < limit {
+      if room < limit {
         next_room := room * 2
         if next_room < room + 65536 {
           next_room = room + 65536
@@ -349,13 +382,12 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
           break
         }
         if total > 0 {
-          buffer.copy(grown.bytes[..total], storage[..total])
+          buffer.copy(grown.bytes[..total], result.storage.bytes[..total])
         }
         buffer.storage_release(&result.storage)
         result.storage = #take(&grown)
-        storage = result.storage.bytes
         room = next_room
-        free = storage.len - total
+        free = result.storage.bytes.len - total
       } else {
         // One byte past the limit proves the file is too large.
         result.too_large = true
@@ -365,7 +397,7 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
     if free > 1048576 {
       free = 1048576
     }
-    part := fs.read(&opened, storage[total..total + free]) catch {
+    part := fs.read(&opened, result.storage.bytes[total..total + free]) catch {
       failed = true
       break
     }
@@ -379,7 +411,7 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
   if !failed && !result.too_large && result.storage.block != nil && total >= OriginMinimum && steady {
     buffer.storage_set_origin(&result.storage, opened.descriptor, stamp_values(after), close_origin)
     result.stamp = after
-    result.data = storage[..total]
+    result.data = result.storage.bytes[..total]
     result.valid = true
     return #take(&result)
   }
@@ -392,37 +424,33 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
     release_text(&result)
     return FileText{ too_large: too_large }
   }
-  result.data = storage[..total]
+  result.data = result.storage.bytes[..total]
   result.valid = true
   return #take(&result)
 }
-// The start of a file for previews: up to maximum bytes from arena, cut back
+// The start of a file for previews: up to output.len bytes, cut back
 // to the last complete line when the file continues past them.
-pub fn read_prefix(arena: *mem.Arena, path: []const u8, maximum: usize) []const u8 {
+pub fn read_prefix(output: []u8, path: []const u8) []const u8 {
   opened := fs.open(#cast(str, path)) catch { return "" }
   defer fs.close(&opened)
-  if maximum > mem.arena_room(arena) {
-    maximum = mem.arena_room(arena)
-  }
-  storage := mem.push_bytes(arena, maximum)
   total: usize = 0
-  for total < maximum {
-    part := fs.read(&opened, storage[total..]) catch { return "" }
-    if part == 0 { return storage[..total] }
+  for total < output.len {
+    part := fs.read(&opened, output[total..]) catch { return "" }
+    if part == 0 { return output[..total] }
     total += part
   }
-  for total > 0 && storage[total - 1] != 10 {
+  for total > 0 && output[total - 1] != 10 {
     total -= 1
   }
-  return storage[..total]
+  return output[..total]
 }
 pub fn release_text(text: *FileText) {
-  if text.arena != nil {
-    arena_owner.release(text.arena)
+  text.data = ""
+  {
+    dropped := #take(&text.mem)
+    _ = dropped
   }
   buffer.storage_release(&text.storage)
-  text.arena = nil
-  text.data = text.data[..0]
   text.valid = false
 }
 pub fn open(state: *State, document: *buffer.Document, path: []const u8) []const u8 {
@@ -637,13 +665,11 @@ pub fn save(state: *State, document: *buffer.Document, path: []const u8) []const
   save_write(&job)
   return save_finish(&job, state, document)
 }
-pub fn recover(state: *State, document: *buffer.Document, scratch: *mem.Arena) []const u8 {
+pub fn recover(state: *State, document: *buffer.Document) []const u8 {
   if state.length == 0 { return "Open a file before restoring its recovery snapshot." }
   if buffer.dirty(document) { return "Save or discard current edits before restoring recovery." }
   storage: [4096]u8
   path := suffix(name(state), ".dna-recovery", storage[..])
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
   info := metadata(path) catch {
     return "Recovery snapshot must be a regular file."
   }

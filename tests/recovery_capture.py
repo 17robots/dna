@@ -26,7 +26,7 @@ def block(source, marker):
 
 
 source = (ROOT / "src/persistence.dyn").read_text()
-fixture = '''use "heap/mem"
+fixture = '''use mem "./owned_arena"
 use arena_owner "./owned_arena"
 use buffer "./buffer"
 use workspace "./workspace"

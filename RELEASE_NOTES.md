@@ -1,3 +1,37 @@
+# DNA 0.1.0-preview.41
+
+Experimental preview built with the published Dyn **0.1.0-preview.77** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.41`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 40
+
+- **Dyn preview 77 & native regions migration:** Pinned Dyn `0.1.0-preview.77`
+  (verified platform checksums in `mise.toml`) and migrated the entire codebase
+  off legacy `heap/mem` / `heap/container` onto native `region`, `in region`,
+  struct-owned `region` fields, and built-in `[..]T` / `map[K]V` containers.
+  - Cut custom `owned_arena` sites in half (`16 → 8`), dropped the custom
+    64-entry `NativeText` freelist in favor of Dyn's built-in 512 B per-shard
+    pool, and lifted the 2 MiB `:sort` cap by moving `:sort` onto a lexical
+    `region`.
+- **2–5.5× faster TUI/headless startup & 71–86% lower RAM:**
+  - Dyn `vendor/window/x11` now lazy-loads `libGL.so.1` on demand so TUI and
+    headless runs skip OpenGL/GPU driver initialization (`8.67 ms → 1.57 ms`
+    small-file startup, `49.5 MiB → 7.1 MiB` RSS, `9.6 MiB → 1.29 MiB` Private
+    Dirty, `70–79%` fewer minor page faults).
+  - Packed TUI `grid`/`shown` row stride (`grid_stride = state.columns`) for
+    contiguous cache layout and ~4× fewer faulted pages on narrow terminals.
+  - Switched text shaping, space width measurement, and selection emission in
+    `src/text/native.dyn` to stack-backed `region scratch(buf[..])` buffers for
+    zero heap/region allocations on common paths.
+
+## Verification
+
+- `just fmt-check`, `just check-targets` (all 12 targets), `python3 tests/site.py`,
+  `python3 tests/native_abi.py`, Windows cross-object tests (`frontend_windows.py`),
+  and `just smoke`: pass with Dyn `0.1.0-preview.77`.
+
 # DNA 0.1.0-preview.40
 
 Experimental preview built with the published Dyn **0.1.0-preview.76** compiler,

@@ -164,22 +164,22 @@ fn lsp_escape_job(job: *LspEscapeJob) {
 // Run every job, all but the first on new threads (or here when one cannot
 // start).
 fn lsp_escape_run(jobs: []LspEscapeJob) {
-  arena := mem.arena_alloc(4096)
-  defer mem.arena_release(arena)
-  threads: [16]*thread.Thread
-  started: [16]bool
-  for index in 1..jobs.len {
-    threads[index] = thread.spawn(arena, lsp_escape_job, &jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
-    started[index] = threads[index] != nil
-  }
-  lsp_escape_job(&jobs[0])
-  for index in 1..jobs.len {
-    if started[index] {
-      thread.join(threads[index]) catch {
-        #panic("cannot join language-server encoder")
+  region {
+    threads: [16]*thread.Thread
+    started: [16]bool
+    for index in 1..jobs.len {
+      threads[index] = thread.spawn(lsp_escape_job, &jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
+      started[index] = threads[index] != nil
+    }
+    lsp_escape_job(&jobs[0])
+    for index in 1..jobs.len {
+      if started[index] {
+        thread.join(threads[index]) catch {
+          #panic("cannot join language-server encoder")
+        }
+      } else {
+        lsp_escape_job(&jobs[index])
       }
-    } else {
-      lsp_escape_job(&jobs[index])
     }
   }
 }
@@ -270,11 +270,15 @@ struct LspShadow {
 // A large document body escaped in the background, straight into a parked
 // transport reservation. Two phases, as in lsp_json_document: measure, then
 // write. lsp_encode_tick advances it; nothing else touches out meanwhile.
+struct LspEncodeThreads {
+  mem: region,
+  threads: [16]*thread.Thread,
+}
 struct LspEncode {
   arena: *mem.Arena,
+  pool: *LspEncodeThreads,
   snapshot: buffer.TextSnapshot,
   jobs: [16]LspEscapeJob,
-  threads: [16]*thread.Thread,
   started: [16]bool,
   workers: usize,
   phase: u8,
@@ -286,28 +290,41 @@ struct LspEncode {
 }
 fn lsp_encode_launch(encode: *LspEncode) {
   atomic.store_u32(&encode.done, 0, atomic.SeqCst)
-  for index in 0..encode.workers {
-    encode.threads[index] = thread.spawn(encode.arena, lsp_escape_job, &encode.jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
-    encode.started[index] = encode.threads[index] != nil
-    if !encode.started[index] {
-      lsp_escape_job(&encode.jobs[index])
+  pool := encode.pool
+  in pool.mem {
+    for index in 0..encode.workers {
+      pool.threads[index] = thread.spawn(lsp_escape_job, &encode.jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
+      encode.started[index] = pool.threads[index] != nil
+      if !encode.started[index] {
+        lsp_escape_job(&encode.jobs[index])
+      }
     }
   }
 }
 fn lsp_encode_join(encode: *LspEncode) {
   for index in 0..encode.workers {
     if encode.started[index] {
-      thread.join(encode.threads[index]) catch {
+      thread.join(encode.pool.threads[index]) catch {
         #panic("cannot join language-server encoder")
       }
+      encode.pool.threads[index] = nil
       encode.started[index] = false
     }
+  }
+  if encode.pool != nil {
+    #clear(&encode.pool.mem)
   }
 }
 fn lsp_encode_free(server: *LanguageServer) {
   encode := server.encode
   if encode == nil { return }
   lsp_encode_join(encode)
+  if encode.pool != nil {
+    {
+      dropped := #take(&encode.pool.mem)
+      _ = dropped
+    }
+  }
   buffer.snapshot_release(&encode.snapshot)
   server.encode = nil
   arena_owner.release(encode.arena)
@@ -316,9 +333,10 @@ fn lsp_encode_free(server: *LanguageServer) {
 fn lsp_encode_start(server: *LanguageServer, message: []u8, used: usize, doc: *const buffer.Document, low: usize, high: usize, opening: bool) bool {
   workers := buffer.parallel_workers()
   if workers < 2 || message.len < used + 32 { return false }
-  arena := arena_owner.create(#sizeof(LspEncode) + workers * LspEscapeStack + 65536)
+  arena := arena_owner.create(#sizeof(LspEncode) + #sizeof(LspEncodeThreads) + workers * LspEscapeStack + 65536)
   encode := mem.push<LspEncode>(arena)
   encode.arena = arena
+  encode.pool = &mem.push_array<LspEncodeThreads>(arena, 1)[0]
   encode.snapshot = buffer.snapshot_take(doc)
   encode.workers = workers
   encode.phase = 1

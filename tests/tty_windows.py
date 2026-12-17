@@ -18,7 +18,6 @@ use parse "core/parse"
 use sync "std/sync"
 use "std/thread"
 use "core/sync/atomic"
-use "heap/mem"
 use "std/console"
 extern fn string_length "strlen"(text:*const u8) usize
 extern fn rec_alloc "calloc"(count:usize,size:usize) rawptr
@@ -90,22 +89,25 @@ fn main() {
   win_tty_prepare()
   tty_register_handlers()
   // A child mode validates real argument parsing, quoting and per-child env.
-  argument_arena:=mem.arena_alloc(65536)
-  given:=process_lib.arguments(argument_arena) catch { #panic("native argv") }
-  if given.len>1 && given[1].len>0 && given[1][0]==45 {
-    expected:[5][]const u8=["--child","", "space value", "quote\"slash\\", "日本語"]
-    if given.len!=6 { #panic("handoff argv count") }
-    for argument, index in expected {
-      expect_bytes(given[index+1],argument)
+  is_child:=false
+  region {
+    given:=process_lib.arguments() catch { #panic("native argv") }
+    if given.len>1 && given[1].len>0 && given[1][0]==45 {
+      is_child=true
+      expected:[5][]const u8=["--child","", "space value", "quote\"slash\\", "日本語"]
+      if given.len!=6 { #panic("handoff argv count") }
+      for argument, index in expected {
+        expect_bytes(given[index+1],argument)
+      }
+      value:[128]u8
+      result:=win_io_host.environment("DNA_HANDOFF",value[..]) catch { #panic("handoff environment") }
+      expect_bytes(result,"session café 日本語")
+      file:[]const u8="handoff-ok.txt\0"
+      fd:=rec_open(&file[0],524481,384)
+      if fd<0 || rec_close(fd)!=0 { #panic("handoff child acknowledgement") }
     }
-    value:[128]u8
-    result:=win_io_host.environment("DNA_HANDOFF",value[..]) catch { #panic("handoff environment") }
-    expect_bytes(result,"session café 日本語")
-    file:[]const u8="handoff-ok.txt\0"
-    fd:=rec_open(&file[0],524481,384)
-    if fd<0 || rec_close(fd)!=0 { #panic("handoff child acknowledgement") }
-    return
   }
+  if is_child { return }
   kernel:=win_io_loader.open("kernel32.dll",0) catch { #panic("kernel32") }
   allocate:=#cast(fn()i32,win_io_symbol(kernel,"AllocConsole"))
   release:=#cast(fn()i32,win_io_symbol(kernel,"FreeConsole"))
@@ -190,23 +192,23 @@ fn main() {
   _=write_input(input,&record,1,&written)
   if tty_read_host(&bytes[0],64,100)!=-2 || atomic.exchange_u32(&tty_resize_pending,0, atomic.SeqCst)!=1 { #panic("resize-only read") }
   _=flush_input(input)
-  owner:=mem.arena_alloc(8192)
-  worker_context:u8=0
-  worker:=thread.spawn(owner,read_worker,&worker_context,thread.SpawnOptions{ stack_size: 1048576 }) catch { #panic("pending reader thread") }
-  for atomic.load_u32(&read_started, atomic.SeqCst)==0 { sleep(1) }
-  deadline:=win_tty_api.ticks()+1000
-  for {
-    win_io_sync.lock(&win_tty_lock)
-    pending:=win_tty_readers!=0
-    win_io_sync.unlock(&win_tty_lock)
-    if pending { break }
-    if win_tty_api.ticks()>=deadline { #panic("reader must enter pending wait") }
-    sleep(1)
+  region {
+    worker_context:u8=0
+    worker:=thread.spawn(read_worker,&worker_context,thread.SpawnOptions{ stack_size: 1048576 }) catch { #panic("pending reader thread") }
+    for atomic.load_u32(&read_started, atomic.SeqCst)==0 { sleep(1) }
+    deadline:=win_tty_api.ticks()+1000
+    for {
+      win_io_sync.lock(&win_tty_lock)
+      pending:=win_tty_readers!=0
+      win_io_sync.unlock(&win_tty_lock)
+      if pending { break }
+      if win_tty_api.ticks()>=deadline { #panic("reader must enter pending wait") }
+      sleep(1)
+    }
+    tty_leave_host()
+    thread.join(worker) catch { #panic("leave must release pending reader") }
+    if read_result!=-1 && read_result!=-2 { #panic("leave must release pending reader") }
   }
-  tty_leave_host()
-  thread.join(worker) catch { #panic("leave must release pending reader") }
-  if read_result!=-1 && read_result!=-2 { #panic("leave must release pending reader") }
-  mem.arena_release(owner)
   if win_tty_api.mode(input,&mode)==0 || mode!=before_input || win_tty_api.input_page()!=before_input_page || win_tty_api.output_page()!=before_output_page { #panic("input mode and page restoration") }
   if win_tty_api.mode(output,&mode)==0 || mode!=before_output { #panic("output mode restoration") }
   before:u32=0

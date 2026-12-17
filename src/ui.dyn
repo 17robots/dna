@@ -69,11 +69,15 @@ struct StatusFileMotion {
   width, sampled: f32,
   ready, active: bool,
 }
+struct UiSharedRegion {
+  mem: region,
+  state: *box_ui.State,
+}
 struct UiState {
   // The shared cache owns keyed boxes, frame text and geometry. Indexed
   // records retain application colors, values and custom animation only.
   cache_arena: *mem.Arena,
-  shared: *box_ui.State,
+  shared_owner: *UiSharedRegion,
   frame_arena: *mem.Arena,
   free_slots: []usize,
   free_count: usize,
@@ -143,7 +147,14 @@ fn ui_hash_number(seed: u64, number: usize) u64 {
 }
 // Shared boxes and frame text are owned independently of application records.
 fn ui_release(ui: *UiState) {
-  ui.shared = nil
+  if ui.shared_owner != nil {
+    ui.shared_owner.state = nil
+    {
+      dropped := #take(&ui.shared_owner.mem)
+      _ = dropped
+    }
+    ui.shared_owner = nil
+  }
   mem.arena_release(ui.frame_arena)
   ui.frame_arena = nil
   mem.arena_release(ui.cache_arena)
@@ -184,16 +195,20 @@ fn ui_begin(ui: *UiState, typography: *const Typography) {
   if ui.frame_arena == nil {
     ui.frame_arena = mem.arena_alloc(65536)
   }
-  if ui.shared == nil {
-    ui.shared = box_ui.push_state(ui.cache_arena, ui_shared_measure, ui, ui.line)
+  if ui.shared_owner == nil {
+    ui.shared_owner = mem.push<UiSharedRegion>(ui.cache_arena)
+    owner := ui.shared_owner
+    in owner.mem {
+      owner.state = box_ui.push_state(ui_shared_measure, ui, ui.line)
+    }
   }
   mem.arena_reset(ui.frame_arena)
-  box_ui.begin(ui.shared, ui.frame_arena, box_ui.Input{}, UiCanvasExtent, UiCanvasExtent, 0.0)
+  box_ui.begin(ui.shared_owner.state, box_ui.Input{}, UiCanvasExtent, UiCanvasExtent, 0.0)
   // DNA clips each panel independently and renders into the actual viewport.
-  ui.shared.root.flags = 0
-  ui.shared.root.visible = [0.0, 0.0, UiCanvasExtent, UiCanvasExtent]
-  ui.shared.scale = ui.scale
-  ui.shared.line_height = ui.line
+  ui.shared_owner.state.root.flags = 0
+  ui.shared_owner.state.root.visible = [0.0, 0.0, UiCanvasExtent, UiCanvasExtent]
+  ui.shared_owner.state.scale = ui.scale
+  ui.shared_owner.state.line_height = ui.line
   ui.free_count = 0
   if ui.high_water == 0 {
     ui.high_water = 1
@@ -219,11 +234,11 @@ fn ui_parent(ui: *const UiState) usize {
 fn ui_make(ui: *UiState, key: u64, flags: u32) usize {
   parent_index := ui_parent(ui)
   if parent_index != 0 {
-    box_ui.push_parent(ui.shared, ui.boxes[parent_index].shared)
+    box_ui.push_parent(ui.shared_owner.state, ui.boxes[parent_index].shared)
   }
-  shared := box_ui.build_key(ui.shared, 0, key, "")
+  shared := box_ui.build_key(ui.shared_owner.state, 0, key, "")
   if parent_index != 0 {
-    box_ui.pop_parent(ui.shared)
+    box_ui.pop_parent(ui.shared_owner.state)
   }
   found := shared.user_data
   if found == 0 {
@@ -273,8 +288,8 @@ fn ui_make(ui: *UiState, key: u64, flags: u32) usize {
 }
 // Pool index of a box built in the last frame, or 0.
 fn ui_make_lookup(ui: *const UiState, key: u64) usize {
-  if ui.shared == nil { return 0 }
-  found := box_ui.find(ui.shared, key)
+  if ui.shared_owner == nil || ui.shared_owner.state == nil { return 0 }
+  found := box_ui.find(ui.shared_owner.state, key)
   if found == nil { return 0 }
   return found.user_data
 }
@@ -351,8 +366,8 @@ fn ui_hovered(ui: *const UiState, index: usize) bool {
 }
 // The shared tree owns clipping and build-order hit precedence across panels.
 fn ui_hit(ui: *const UiState, x: f32, y: f32) usize {
-  if ui.shared == nil { return 0 }
-  key := box_ui.hit(ui.shared, x, y)
+  if ui.shared_owner == nil || ui.shared_owner.state == nil { return 0 }
+  key := box_ui.hit(ui.shared_owner.state, x, y)
   if key == 0 { return 0 }
   return ui_make_lookup(ui, key)
 }

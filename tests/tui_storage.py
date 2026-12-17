@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory(prefix='dna-tui-storage-') as directory:
     for module in ('host','cstring','owned_arena'):
         shutil.copytree(ROOT/'src'/module,stage/module)
     tui=stage/'tui.dyn'
-    tui.write_text(patched(tui.read_text(), 'use "../host"', 'use "./host"'))
+    tui.write_text(patched(patched(tui.read_text(), 'use "../host"', 'use "./host"'), 'use mem "../owned_arena"', 'use mem "./owned_arena"'))
     (stage/'main.dyn').write_text(CHECK)
     output=work/'check'
     env=dict(os.environ,DYN_LIBRARY_PATH=str(ROOT/'build/deps/install/lib'),LD_LIBRARY_PATH=str(ROOT/'build/deps/install/lib'))

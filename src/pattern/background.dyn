@@ -32,8 +32,13 @@ fn task_release(pointer: rawptr, data: rawptr) {
   _ = data
 }
 
+struct TaskThread {
+  mem: region,
+  worker: *thread.Thread,
+}
 pub struct SearchTask {
   arena: *mem.Arena,
+  thread: *TaskThread,
   snapshot: buffer.TextSnapshot,
   pattern: Pattern,
   general: rawptr,
@@ -55,7 +60,6 @@ pub struct SearchTask {
   status: SearchStatus,
   cancel, done: atomic.AtomicU32,
   result: Match,
-  worker: *thread.Thread,
   started: bool,
 }
 // Start searching document from offset like search_step: forward finds the
@@ -91,9 +95,10 @@ pub fn task_output(task: *const SearchTask) *const buffer.Selections {
 fn task_create(text: []const u8, document: *const buffer.Document) *SearchTask {
   if text.len == 0 { return nil }
   if pattern_plain_literal(text) {
-    arena := arena_owner.create(#sizeof(SearchTask) + LiteralTaskStack + 4096)
+    arena := arena_owner.create(#sizeof(SearchTask) + #sizeof(TaskThread) + LiteralTaskStack + 4096)
     task := &mem.push_array<SearchTask>(arena, 1)[0]
     task.arena = arena
+    task.thread = &mem.push_array<TaskThread>(arena, 1)[0]
     _ = slice.copy(task.pattern.literal[..text.len], text)
     task.pattern.literal_len = text.len
     task.pattern.valid = true
@@ -101,9 +106,10 @@ fn task_create(text: []const u8, document: *const buffer.Document) *SearchTask {
     task.subject_high = task.snapshot.length
     return task
   }
-  arena := arena_owner.create(#sizeof(SearchTask) + TaskHeap + SearchWindowLimit + 4096)
+  arena := arena_owner.create(#sizeof(SearchTask) + #sizeof(TaskThread) + TaskHeap + SearchWindowLimit + 4096)
   task := &mem.push_array<SearchTask>(arena, 1)[0]
   task.arena = arena
+  task.thread = &mem.push_array<TaskThread>(arena, 1)[0]
   heap := mem.push_bytes(arena, TaskHeap)
   task.heap = TaskHeapState{ bytes: &heap[0], capacity: TaskHeap }
   task.window = mem.push_bytes(arena, SearchWindowLimit)
@@ -133,7 +139,11 @@ fn task_launch(task: *SearchTask) *SearchTask {
   if task.pattern.literal_len > 0 && task.pattern.code == nil {
     stack_size = LiteralTaskStack
   }
-  task.worker = thread.spawn(task.arena, task_run, task, thread.SpawnOptions{ stack_size: stack_size }) catch {
+  holder := task.thread
+  in holder.mem {
+    holder.worker = thread.spawn(task_run, task, thread.SpawnOptions{ stack_size: stack_size }) catch nil
+  }
+  if holder.worker == nil {
     task_free(task)
     return nil
   }
@@ -142,7 +152,7 @@ fn task_launch(task: *SearchTask) *SearchTask {
 }
 pub fn task_wait(task: *SearchTask) {
   if task == nil || !task.started { return }
-  thread.join(task.worker) catch {
+  thread.join(task.thread.worker) catch {
     #panic("cannot join search worker")
   }
   task.started = false
@@ -164,10 +174,17 @@ pub fn task_finish(task: *SearchTask) {
 }
 fn task_free(task: *SearchTask) {
   if task.started {
-    thread.join(task.worker) catch {
+    thread.join(task.thread.worker) catch {
       #panic("cannot join search worker")
     }
     task.started = false
+  }
+  if task.thread != nil {
+    task.thread.worker = nil
+    {
+      dropped := #take(&task.thread.mem)
+      _ = dropped
+    }
   }
   buffer.snapshot_release(&task.snapshot)
   // Match data and contexts live in the task heap; only the code is malloc'd.

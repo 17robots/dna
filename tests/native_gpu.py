@@ -20,7 +20,7 @@ ROOT=Path(__file__).resolve().parents[1]
 BACKEND=os.environ.get('DNA_NATIVE_BACKEND','wayland')
 DYN=os.environ['DYN']
 SOURCE=r'''
-use "heap/mem"
+use mem "./owned_arena"
 use "core/slice"
 use "heap/c"
 #link("c")
@@ -322,7 +322,7 @@ with tempfile.TemporaryDirectory(prefix='dna-native-gpu-') as directory:
             if types[end]=='}':depth-=1
             end+=1
         declarations.append(types[match.start():end])
-    (stage/'types.dyn').write_text('use "heap/mem"\n#link("dna_native")\n'+'\n'.join(re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M))+'\n'+'\n'.join(declarations))
+    (stage/'types.dyn').write_text('use mem "./owned_arena"\n#link("dna_native")\n'+'\n'.join(re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M))+'\n'+'\n'.join(declarations))
     gui=patched((ROOT/'src/platform/gui.dyn').read_text(), 'native_gui.direct = !native_software_requested()', 'native_gui.direct=!native_probe_software')
     gui=install_gpu_probe(gui)
     gui+='\nnative_probe_software:bool\n'

@@ -24,7 +24,7 @@ def bytes_literal(value):
 source = (ROOT / 'src/language_server.dyn').read_text()
 helpers = source[source.index('// Preflight the complete encoding'):source.index('extern fn rpc_open')]
 fixture = '''use "heap/encoding/json"
-use "heap/mem"
+use mem "./owned_arena"
 use "core/io"
 use "std/thread"
 use "std/sync"
@@ -52,15 +52,15 @@ fn check_string(input: []const u8, expected: []const u8) {
   unchanged(output[expected.len..])
 }
 fn check_value(input: []const u8, expected: []const u8) {
-  arena := mem.arena_alloc(4096)
-  defer mem.arena_release(arena)
-  root := json.parse_borrowed_bytes(arena, input) catch { #panic("invalid test input") }
-  output: [1024]u8
-  for index in 0..output.len { output[index] = 165 }
-  if lsp_json_encode(output[..expected.len - 1], root).len != 0 { #panic("short nested output accepted") }
-  unchanged(output[..])
-  if !same(lsp_json_encode(output[..expected.len], root), expected) { #panic("nested exact-fit encoding") }
-  unchanged(output[expected.len..])
+  region {
+    root := json.parse_borrowed_bytes(input) catch { #panic("invalid test input") }
+    output: [1024]u8
+    for index in 0..output.len { output[index] = 165 }
+    if lsp_json_encode(output[..expected.len - 1], root).len != 0 { #panic("short nested output accepted") }
+    unchanged(output[..])
+    if !same(lsp_json_encode(output[..expected.len], root), expected) { #panic("nested exact-fit encoding") }
+    unchanged(output[expected.len..])
+  }
 }
 fn aliased(input: []const u8) {
   output: [128]u8

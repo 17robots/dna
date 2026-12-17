@@ -281,52 +281,50 @@ fn vim_ex_global(app: *App, typography: *Typography, doc: *buffer.Document, rang
   job.last_row = range.last
   job.skip_empty = VimRxNone
   rows_count := range.last - range.first + 1
-  reserved := arena_owner.create((rows_count + 64) * #sizeof(bool))
-  defer arena_owner.release(reserved)
-  matched := mem.push_array<bool>(reserved, rows_count)
-  for index in 0..rows_count {
-    matched[index] = false
-  }
-  for {
-    found := vim_sub_find(app, doc, &job)
-    if found.error {
-      pattern.close(&job.compiled)
-      return vim_ex_fail(app, "Pattern exceeded its work limit.")
+  marked := VimMarked{}
+  defer vim_marked_close(&marked)
+  region {
+    matched := #alloc([]bool, rows_count)
+    for {
+      found := vim_sub_find(app, doc, &job)
+      if found.error {
+        pattern.close(&job.compiled)
+        return vim_ex_fail(app, "Pattern exceeded its work limit.")
+      }
+      if !found.found { break }
+      row := buffer.row_at(doc, found.start)
+      matched[row - range.first] = true
+      if row + 1 >= doc.line_count { break }
+      job.at = buffer.row_start(doc, row + 1)
     }
-    if !found.found { break }
-    row := buffer.row_at(doc, found.start)
-    matched[row - range.first] = true
-    if row + 1 >= doc.line_count { break }
-    job.at = buffer.row_start(doc, row + 1)
-  }
-  pattern.close(&job.compiled)
-  total: usize = 0
-  for index in 0..rows_count {
-    if matched[index] != invert {
-      total += 1
+    pattern.close(&job.compiled)
+    total: usize = 0
+    for index in 0..rows_count {
+      if matched[index] != invert {
+        total += 1
+      }
     }
-  }
-  app.prompt_state.panel = .None
-  if total == 0 {
-    message: [1200]u8
-    used := copy_text(message[..], "Pattern not found: ")
-    if invert {
-      used = copy_text(message[..], "Pattern found in every line: ")
+    app.prompt_state.panel = .None
+    if total == 0 {
+      message: [1200]u8
+      used := copy_text(message[..], "Pattern not found: ")
+      if invert {
+        used = copy_text(message[..], "Pattern found in every line: ")
+      }
+      add_text(message[..], &used, saved[..saved_length])
+      notice(app, message[..used])
+      return true
     }
-    add_text(message[..], &used, saved[..saved_length])
-    notice(app, message[..used])
-    return true
+    marked = vim_marked_open(total)
+    for index in 0..rows_count {
+      if matched[index] != invert {
+        vim_marked_add(&marked, doc, range.first + index)
+      }
+    }
   }
   // The command text may live in the prompt, which commands can reuse.
   command_copy: [4096]u8
   command_length := copy_text(command_copy[..], command)
-  marked := vim_marked_open(total)
-  defer vim_marked_close(&marked)
-  for index in 0..rows_count {
-    if matched[index] != invert {
-      vim_marked_add(&marked, doc, range.first + index)
-    }
-  }
   buffer.checkpoint(doc)
   state.batch = true
   state.printed_length = 0
@@ -652,30 +650,30 @@ fn vim_ex_move(app: *App, typography: *Typography, doc: *buffer.Document, range:
   added := vim_lines_begin(app, doc)
   low := buffer.row_start(doc, range.first)
   high := vim_row_after(doc, range.last)
-  reserved := arena_owner.create(high - low + 1)
-  defer arena_owner.release(reserved)
-  block := mem.push_bytes(reserved, high - low + 1)
-  buffer.copy_range(doc, low, high, block[..high - low])
-  insert_at: usize = 0
-  if below > 0 {
-    insert_at = vim_row_after(doc, below - 1)
-  }
   last_row := below + lines - 1
-  if copy {
-    vim_set_range(doc, insert_at, insert_at)
-    _ = buffer.replace(doc, block[..high - low])
-  } else if below > range.last {
-    // Insert below first so the source positions stay valid.
-    vim_set_range(doc, insert_at, insert_at)
-    _ = buffer.replace(doc, block[..high - low])
-    vim_set_range(doc, low, high)
-    _ = buffer.replace(doc, "")
-    last_row = below - 1
-  } else {
-    vim_set_range(doc, low, high)
-    _ = buffer.replace(doc, "")
-    vim_set_range(doc, insert_at, insert_at)
-    _ = buffer.replace(doc, block[..high - low])
+  region {
+    block := #alloc([]u8, high - low + 1)
+    buffer.copy_range(doc, low, high, block[..high - low])
+    insert_at: usize = 0
+    if below > 0 {
+      insert_at = vim_row_after(doc, below - 1)
+    }
+    if copy {
+      vim_set_range(doc, insert_at, insert_at)
+      _ = buffer.replace(doc, block[..high - low])
+    } else if below > range.last {
+      // Insert below first so the source positions stay valid.
+      vim_set_range(doc, insert_at, insert_at)
+      _ = buffer.replace(doc, block[..high - low])
+      vim_set_range(doc, low, high)
+      _ = buffer.replace(doc, "")
+      last_row = below - 1
+    } else {
+      vim_set_range(doc, low, high)
+      _ = buffer.replace(doc, "")
+      vim_set_range(doc, insert_at, insert_at)
+      _ = buffer.replace(doc, block[..high - low])
+    }
   }
   vim_lines_end(app, doc, added)
   if last_row > vim_last_row(doc) {
@@ -818,7 +816,7 @@ fn vim_ex_registers(app: *App, text: []const u8, start: usize) bool {
 // range add in a Fenwick tree, so a long :g stays O(n log n).
 
 struct VimMarked {
-  reserved: *mem.Arena,
+  mem: region,
   starts: []usize,
   lengths: []usize,
   live: []bool,
@@ -826,22 +824,27 @@ struct VimMarked {
   count: usize,
 }
 fn vim_marked_open(capacity: usize) VimMarked {
-  bytes := (capacity + 1) * (#sizeof(usize) * 2 + #sizeof(bool) + #sizeof(i64)) + 256
-  reserved := arena_owner.create(bytes)
-  marked := VimMarked{ reserved: reserved }
-  marked.starts = mem.push_array<usize>(reserved, capacity + 1)
-  marked.lengths = mem.push_array<usize>(reserved, capacity + 1)
-  marked.live = mem.push_array<bool>(reserved, capacity + 1)
-  marked.tree = mem.push_array<i64>(reserved, capacity + 2)
-  for index in 0..capacity + 2 {
-    marked.tree[index] = 0
+  marked := VimMarked{}
+  in marked.mem {
+    marked.starts = #alloc([]usize, capacity + 1)
+    marked.lengths = #alloc([]usize, capacity + 1)
+    marked.live = #alloc([]bool, capacity + 1)
+    marked.tree = #alloc([]i64, capacity + 2)
   }
-  reserved = nil
-  return marked
+  return #take(&marked)
 }
 fn vim_marked_close(marked: *VimMarked) {
-  arena_owner.release(marked.reserved)
-  marked.reserved = nil
+  empty_u: []usize
+  empty_b: []bool
+  empty_i: []i64
+  marked.starts = empty_u
+  marked.lengths = empty_u
+  marked.live = empty_b
+  marked.tree = empty_i
+  {
+    dropped := #take(&marked.mem)
+    _ = dropped
+  }
 }
 fn vim_marked_add(marked: *VimMarked, doc: *buffer.Document, row: usize) {
   start := buffer.row_start(doc, row)

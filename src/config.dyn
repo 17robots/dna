@@ -127,32 +127,34 @@ fn startup_font_preference(app: *App, font_path: []u8, points: *f32, line_height
   if (meta.mode & 61440) != 32768 { return env_configured }
   mark := mem.arena_mark(app.scratch)
   defer mem.arena_rewind(app.scratch, mark)
-  read := fs.read_text_bounded(app.scratch, #cast(str, path), 16384) catch { return env_configured }
-  prepared := config_prepare_source(app, #cast(str, path), read)
-  if !prepared.ok { return env_configured }
-  parsed := scratch_settings(app)
-  settings.defaults(parsed)
-  layer := settings.Layer{}
-  if !settings.parse_layer(prepared.text, parsed, &layer) { return env_configured }
-  points.* = parsed.font_size
-  line_height.* = parsed.line_height
-  if env_configured { return true }
-  if parsed.font.len > 0 {
-    expanded: [4096]u8
-    resolved := expand_home(parsed.font, expanded[..])
-    if resolved.len > 0 && resolved.len < font_path.len {
-      _ = copy_text(font_path, resolved)
-      return true
+  region {
+    read := fs.read_text_bounded(#cast(str, path), 16384) catch { return env_configured }
+    prepared := config_prepare_source(app, #cast(str, path), read)
+    if !prepared.ok { return env_configured }
+    parsed := scratch_settings(app)
+    settings.defaults(parsed)
+    layer := settings.Layer{}
+    if !settings.parse_layer(prepared.text, parsed, &layer) { return env_configured }
+    points.* = parsed.font_size
+    line_height.* = parsed.line_height
+    if env_configured { return true }
+    if parsed.font.len > 0 {
+      expanded: [4096]u8
+      resolved := expand_home(parsed.font, expanded[..])
+      if resolved.len > 0 && resolved.len < font_path.len {
+        _ = copy_text(font_path, resolved)
+        return true
+      }
     }
-  }
-  if parsed.font_family.len > 0 {
-    family: [257]u8
-    _ = copy_str(family[..], parsed.font_family)
-    if match_system_font(#cast(cstr, &family[0]), &font_path[0], font_path.len) != 0 {
-      resolved_len := c.string_length(&font_path[0], font_path.len)
-      app.fonts.cached_family_length = copy_str(app.fonts.cached_family[..], parsed.font_family)
-      app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], font_path[..resolved_len])
-      return true
+    if parsed.font_family.len > 0 {
+      family: [257]u8
+      _ = copy_str(family[..], parsed.font_family)
+      if match_system_font(#cast(cstr, &family[0]), &font_path[0], font_path.len) != 0 {
+        resolved_len := c.string_length(&font_path[0], font_path.len)
+        app.fonts.cached_family_length = copy_str(app.fonts.cached_family[..], parsed.font_family)
+        app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], font_path[..resolved_len])
+        return true
+      }
     }
   }
   return false
@@ -168,65 +170,67 @@ fn config_prepare_source(app: *App, path: str, raw: str) PreparedConfig {
 fn config_check(app: *App) {
   mark := mem.arena_mark(app.scratch)
   defer mem.arena_rewind(app.scratch, mark)
-  parsed := settings.Settings{}
-  settings.defaults(&parsed)
-  global_layer := settings.Layer{}
-  if app.configuration.path_length > 0 {
-    path := app.configuration.path[..app.configuration.path_length]
-    meta := files.metadata(path) catch fs.Metadata{}
-    if meta.mode != 0 {
-      read := fs.read_text_bounded(app.scratch, #cast(str, path), 16384) catch {
-        notice(app, "Config check failed: cannot read global config (max 16 KiB).")
+  region {
+    parsed := settings.Settings{}
+    settings.defaults(&parsed)
+    global_layer := settings.Layer{}
+    if app.configuration.path_length > 0 {
+      path := app.configuration.path[..app.configuration.path_length]
+      meta := files.metadata(path) catch fs.Metadata{}
+      if meta.mode != 0 {
+        read := fs.read_text_bounded(#cast(str, path), 16384) catch {
+          notice(app, "Config check failed: cannot read global config (max 16 KiB).")
+          return
+        }
+        prepared := config_prepare_source(app, #cast(str, path), read)
+        if !prepared.ok {
+          msg: [256]u8
+          used: usize = 0
+          add_text(msg[..], &used, "Invalid global config at line ")
+          add_number(msg[..], &used, prepared.error_line)
+          add_text(msg[..], &used, ".")
+          notice(app, msg[..used])
+          return
+        }
+        if !settings.parse_layer(prepared.text, &parsed, &global_layer) {
+          msg: [256]u8
+          used: usize = 0
+          add_text(msg[..], &used, "Invalid global config at line ")
+          add_number(msg[..], &used, parsed.error_line)
+          add_text(msg[..], &used, ".")
+          notice(app, msg[..used])
+          return
+        }
+      }
+    }
+    if app.project_config.path_length > 0 {
+      ppath := app.project_config.path[..app.project_config.path_length]
+      pread := fs.read_text_bounded(#cast(str, ppath), 16384) catch {
+        notice(app, "Config check failed: cannot read project config (max 16 KiB).")
         return
       }
-      prepared := config_prepare_source(app, #cast(str, path), read)
-      if !prepared.ok {
+      pprepared := config_prepare_source(app, #cast(str, ppath), pread)
+      if !pprepared.ok {
         msg: [256]u8
         used: usize = 0
-        add_text(msg[..], &used, "Invalid global config at line ")
-        add_number(msg[..], &used, prepared.error_line)
+        add_text(msg[..], &used, "Invalid project config at line ")
+        add_number(msg[..], &used, pprepared.error_line)
         add_text(msg[..], &used, ".")
         notice(app, msg[..used])
         return
       }
-      if !settings.parse_layer(prepared.text, &parsed, &global_layer) {
+      player := settings.Layer{ project: true, trusted: true }
+      player.locks = global_layer.locks
+      player.lock_count = global_layer.lock_count
+      if !settings.parse_layer(pprepared.text, &parsed, &player) {
         msg: [256]u8
         used: usize = 0
-        add_text(msg[..], &used, "Invalid global config at line ")
+        add_text(msg[..], &used, "Invalid project config at line ")
         add_number(msg[..], &used, parsed.error_line)
         add_text(msg[..], &used, ".")
         notice(app, msg[..used])
         return
       }
-    }
-  }
-  if app.project_config.path_length > 0 {
-    ppath := app.project_config.path[..app.project_config.path_length]
-    pread := fs.read_text_bounded(app.scratch, #cast(str, ppath), 16384) catch {
-      notice(app, "Config check failed: cannot read project config (max 16 KiB).")
-      return
-    }
-    pprepared := config_prepare_source(app, #cast(str, ppath), pread)
-    if !pprepared.ok {
-      msg: [256]u8
-      used: usize = 0
-      add_text(msg[..], &used, "Invalid project config at line ")
-      add_number(msg[..], &used, pprepared.error_line)
-      add_text(msg[..], &used, ".")
-      notice(app, msg[..used])
-      return
-    }
-    player := settings.Layer{ project: true, trusted: true }
-    player.locks = global_layer.locks
-    player.lock_count = global_layer.lock_count
-    if !settings.parse_layer(pprepared.text, &parsed, &player) {
-      msg: [256]u8
-      used: usize = 0
-      add_text(msg[..], &used, "Invalid project config at line ")
-      add_number(msg[..], &used, parsed.error_line)
-      add_text(msg[..], &used, ".")
-      notice(app, msg[..used])
-      return
     }
   }
   notice(app, "Configuration OK.")
@@ -260,239 +264,241 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
   path := app.configuration.path[..app.configuration.path_length]
   mark := mem.arena_mark(app.scratch)
   defer mem.arena_rewind(app.scratch, mark)
-  // Without a global file the defaults stand in, and a dna.toml still applies.
-  read: str = ""
-  meta := files.metadata(path) catch fs.Metadata{}
-  if meta.mode != 0 {
-    read = fs.read_text_bounded(app.scratch, #cast(str, path), 16384) catch {
-      notice(app, "Cannot read config (maximum 16 KiB).")
+  region {
+    // Without a global file the defaults stand in, and a dna.toml still applies.
+    read: str = ""
+    meta := files.metadata(path) catch fs.Metadata{}
+    if meta.mode != 0 {
+      read = fs.read_text_bounded(#cast(str, path), 16384) catch {
+        notice(app, "Cannot read config (maximum 16 KiB).")
+        return
+      }
+    } else if startup {
+      project_config_find(app)
+      if app.project_config.path_length == 0 {
+        app.configuration.stamp_ready = true
+        return
+      }
+    }
+    prepared := config_prepare_source(app, #cast(str, path), read)
+    if !prepared.ok {
+      message: [256]u8
+      used: usize = 0
+      add_text(message[..], &used, "Invalid config at line ")
+      add_number(message[..], &used, prepared.error_line)
+      add_text(message[..], &used, ". Settings unchanged; check config.example.dcf.")
+      notice(app, message[..used])
       return
     }
-  } else if startup {
-    project_config_find(app)
-    if app.project_config.path_length == 0 {
-      app.configuration.stamp_ready = true
-      return
-    }
-  }
-  prepared := config_prepare_source(app, #cast(str, path), read)
-  if !prepared.ok {
-    message: [256]u8
-    used: usize = 0
-    add_text(message[..], &used, "Invalid config at line ")
-    add_number(message[..], &used, prepared.error_line)
-    add_text(message[..], &used, ". Settings unchanged; check config.example.dcf.")
-    notice(app, message[..used])
-    return
-  }
-  source := prepared.text
-  parsed := settings.Settings{}
-  settings.defaults(&parsed)
-  global_layer := settings.Layer{}
-  if !settings.parse_layer(source, &parsed, &global_layer) {
-    message: [256]u8
-    used: usize = 0
-    add_text(message[..], &used, "Invalid config at line ")
-    add_number(message[..], &used, parsed.error_line)
-    add_text(message[..], &used, ". Settings unchanged; check config.example.dcf.")
-    notice(app, message[..used])
-    return
-  }
-  project_config_find(app)
-  if !project_config_apply(app, &parsed, &global_layer) {
-    // An invalid dna.dcf/dna.toml leaves the global settings alone.
+    source := prepared.text
+    parsed := settings.Settings{}
     settings.defaults(&parsed)
-    retry_layer := settings.Layer{}
-    _ = settings.parse_layer(source, &parsed, &retry_layer)
-  }
-  if app.project_config.path_length > 0 {
-    app.project_config.stamp_ready = file_stamp(&app.project_config.path[0], &app.project_config.stamp[0]) != 0
-  }
-  project_sections_apply(app, &parsed, &global_layer, source)
-  // :set values for this session apply last; locks still hold.
-  if app.configuration.overrides_length > 0 || app.configuration.module_overrides_length > 0 || app.configuration.place_overrides_length > 0 {
-    overrides := mem.push_bytes(app.scratch, 8192)
-    session_layer := settings.Layer{ project: true, trusted: true, session: true }
-    session_layer.locks = global_layer.locks
-    session_layer.lock_count = global_layer.lock_count
-    if !settings.parse_layer(overrides_text(app, overrides), &parsed, &session_layer) {
-      // A value that no longer applies (say, after a config change) is dropped.
-      app.configuration.overrides_length = 0
-      app.configuration.module_overrides_length = 0
-      app.configuration.place_overrides_length = 0
-      notice(app, ":set values for this session no longer apply and were cleared.")
-      config_reload(app, typography, startup)
+    global_layer := settings.Layer{}
+    if !settings.parse_layer(source, &parsed, &global_layer) {
+      message: [256]u8
+      used: usize = 0
+      add_text(message[..], &used, "Invalid config at line ")
+      add_number(message[..], &used, parsed.error_line)
+      add_text(message[..], &used, ". Settings unchanged; check config.example.dcf.")
+      notice(app, message[..used])
       return
     }
-  }
-  colors := settings.Palette{ light: parsed.light_theme }
-  if parsed.theme_path.len > 0 && !theme_prepare(app, parsed.theme_path, &colors) { return }
-  chosen_theme: str = "charcoal"
-  if parsed.light_theme {
-    chosen_theme = "light"
-  }
-  if parsed.theme_path.len > 0 {
-    chosen_theme = parsed.theme_path
-  }
-  parsed.theme_path = ""
-  replacement: rawptr = nil
-  resolved_font: [4096]u8
-  resolved_font_length: usize = 0
-  resolved_fallback: [4096]u8
-  resolved_fallback_length: usize = 0
-  if !platform.tui_active() {
-    if parsed.font_length > 0 {
-      font_storage: [4096]u8
-      font_path := expand_home(parsed.font[..parsed.font_length], font_storage[..])
-      if font_path.len == 0 {
-        notice(app, "Invalid font path; settings unchanged.")
-        return
-      }
-      resolved_font_length = copy_text(resolved_font[..], font_path)
-      replacement = config_open_font(app, typography, &font_storage[0], parsed.font_size * typography.scale, startup)
-      if replacement == nil {
-        notice(app, "Cannot load configured font; settings unchanged.")
+    project_config_find(app)
+    if !project_config_apply(app, &parsed, &global_layer) {
+      // An invalid dna.dcf/dna.toml leaves the global settings alone.
+      settings.defaults(&parsed)
+      retry_layer := settings.Layer{}
+      _ = settings.parse_layer(source, &parsed, &retry_layer)
+    }
+    if app.project_config.path_length > 0 {
+      app.project_config.stamp_ready = file_stamp(&app.project_config.path[0], &app.project_config.stamp[0]) != 0
+    }
+    project_sections_apply(app, &parsed, &global_layer, source)
+    // :set values for this session apply last; locks still hold.
+    if app.configuration.overrides_length > 0 || app.configuration.module_overrides_length > 0 || app.configuration.place_overrides_length > 0 {
+      overrides := mem.push_bytes(app.scratch, 8192)
+      session_layer := settings.Layer{ project: true, trusted: true, session: true }
+      session_layer.locks = global_layer.locks
+      session_layer.lock_count = global_layer.lock_count
+      if !settings.parse_layer(overrides_text(app, overrides), &parsed, &session_layer) {
+        // A value that no longer applies (say, after a config change) is dropped.
+        app.configuration.overrides_length = 0
+        app.configuration.module_overrides_length = 0
+        app.configuration.place_overrides_length = 0
+        notice(app, ":set values for this session no longer apply and were cleared.")
+        config_reload(app, typography, startup)
         return
       }
     }
-    if parsed.font_length == 0 && parsed.font_family.len > 0 {
-      resolved_family: [4096]u8
-      if app.fonts.cached_family_length == parsed.font_family.len && app.fonts.cached_family_path_length > 0 && #cast(str, app.fonts.cached_family[..app.fonts.cached_family_length]) == parsed.font_family {
-        resolved_font_length = copy_text(resolved_family[..], app.fonts.cached_family_path[..app.fonts.cached_family_path_length])
-        resolved_family[resolved_font_length] = 0
-        resolved_font_length = copy_text(resolved_font[..], resolved_family[..resolved_font_length])
-      } else {
-        family: [257]u8
-        _ = copy_str(family[..], parsed.font_family)
-        if match_system_font(#cast(cstr, &family[0]), &resolved_family[0], 4096) == 0 {
-          notice(app, "Cannot resolve configured font family. Settings unchanged.")
+    colors := settings.Palette{ light: parsed.light_theme }
+    if parsed.theme_path.len > 0 && !theme_prepare(app, parsed.theme_path, &colors) { return }
+    chosen_theme: str = "charcoal"
+    if parsed.light_theme {
+      chosen_theme = "light"
+    }
+    if parsed.theme_path.len > 0 {
+      chosen_theme = parsed.theme_path
+    }
+    parsed.theme_path = ""
+    replacement: rawptr = nil
+    resolved_font: [4096]u8
+    resolved_font_length: usize = 0
+    resolved_fallback: [4096]u8
+    resolved_fallback_length: usize = 0
+    if !platform.tui_active() {
+      if parsed.font_length > 0 {
+        font_storage: [4096]u8
+        font_path := expand_home(parsed.font[..parsed.font_length], font_storage[..])
+        if font_path.len == 0 {
+          notice(app, "Invalid font path; settings unchanged.")
           return
         }
-        resolved_font_length = copy_text(resolved_font[..], resolved_family[..c.string_length(&resolved_family[0], 4096)])
-        app.fonts.cached_family_length = copy_str(app.fonts.cached_family[..], parsed.font_family)
-        app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], resolved_font[..resolved_font_length])
-      }
-      replacement = config_open_font(app, typography, &resolved_family[0], parsed.font_size * typography.scale, startup)
-      if replacement == nil {
-        notice(app, "Cannot open configured font family. Settings unchanged.")
-        return
-      }
-    }
-    fallback: rawptr = nil
-    if parsed.fallback.len > 0 {
-      fallback_storage: [4096]u8
-      fallback_path := expand_home(parsed.fallback, fallback_storage[..])
-      resolved_fallback_length = copy_text(resolved_fallback[..], fallback_path)
-      if fallback_path.len > 0 {
-        fallback = ttf.open(&fallback_storage[0], parsed.font_size * typography.scale)
-      }
-      if fallback == nil {
-        if replacement != nil && replacement != typography.original_font {
-          ttf.close(replacement)
+        resolved_font_length = copy_text(resolved_font[..], font_path)
+        replacement = config_open_font(app, typography, &font_storage[0], parsed.font_size * typography.scale, startup)
+        if replacement == nil {
+          notice(app, "Cannot load configured font; settings unchanged.")
+          return
         }
-        notice(app, "Cannot load fallback font; settings unchanged.")
-        return
+      }
+      if parsed.font_length == 0 && parsed.font_family.len > 0 {
+        resolved_family: [4096]u8
+        if app.fonts.cached_family_length == parsed.font_family.len && app.fonts.cached_family_path_length > 0 && #cast(str, app.fonts.cached_family[..app.fonts.cached_family_length]) == parsed.font_family {
+          resolved_font_length = copy_text(resolved_family[..], app.fonts.cached_family_path[..app.fonts.cached_family_path_length])
+          resolved_family[resolved_font_length] = 0
+          resolved_font_length = copy_text(resolved_font[..], resolved_family[..resolved_font_length])
+        } else {
+          family: [257]u8
+          _ = copy_str(family[..], parsed.font_family)
+          if match_system_font(#cast(cstr, &family[0]), &resolved_family[0], 4096) == 0 {
+            notice(app, "Cannot resolve configured font family. Settings unchanged.")
+            return
+          }
+          resolved_font_length = copy_text(resolved_font[..], resolved_family[..c.string_length(&resolved_family[0], 4096)])
+          app.fonts.cached_family_length = copy_str(app.fonts.cached_family[..], parsed.font_family)
+          app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], resolved_font[..resolved_font_length])
+        }
+        replacement = config_open_font(app, typography, &resolved_family[0], parsed.font_size * typography.scale, startup)
+        if replacement == nil {
+          notice(app, "Cannot open configured font family. Settings unchanged.")
+          return
+        }
+      }
+      fallback: rawptr = nil
+      if parsed.fallback.len > 0 {
+        fallback_storage: [4096]u8
+        fallback_path := expand_home(parsed.fallback, fallback_storage[..])
+        resolved_fallback_length = copy_text(resolved_fallback[..], fallback_path)
+        if fallback_path.len > 0 {
+          fallback = ttf.open(&fallback_storage[0], parsed.font_size * typography.scale)
+        }
+        if fallback == nil {
+          if replacement != nil && replacement != typography.original_font {
+            ttf.close(replacement)
+          }
+          notice(app, "Cannot load fallback font; settings unchanged.")
+          return
+        }
+      }
+      if replacement == nil && typography.configured_font != nil {
+        replacement = typography.original_font
+      }
+      if replacement != nil {
+        terminal_fonts_changed(app)
+        pane_text_font(typography, replacement)
+        if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) {
+          #panic("font replacement failed")
+        }
+        release_config_font(typography)
+        typography.configured_font = replacement
+        typography.font = replacement
+        if replacement == typography.original_font {
+          typography.configured_font = nil
+          app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], app.fonts.original_font_path[..app.fonts.original_font_length])
+        } else {
+          app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], resolved_font[..resolved_font_length])
+        }
+      }
+      if typography.fallback_font != nil {
+        ttf.remove_fallback(typography.font, typography.fallback_font)
+        ttf.close(typography.fallback_font)
+        typography.fallback_font = nil
+      }
+      if fallback != nil {
+        if !ttf.add_fallback(typography.font, fallback) {
+          ttf.close(fallback)
+          notice(app, "Cannot attach fallback font.")
+          return
+        }
+        typography.fallback_font = fallback
+      }
+      app.fonts.active_fallback_length = copy_text(app.fonts.active_fallback_path[..], resolved_fallback[..resolved_fallback_length])
+    }
+    theme_apply(app, typography, &colors)
+    app.theme_state.name_length = copy_str(app.theme_state.name[..], chosen_theme)
+    fallback_length := copy_str(app.configuration.fallback[..], parsed.fallback)
+    parsed.fallback = #cast(str, app.configuration.fallback[..fallback_length])
+    _ = copy_str(app.configuration.theme[..], chosen_theme)
+    _ = copy_str(app.configuration.font_path[..], parsed.font)
+    _ = copy_str(app.configuration.shell_path[..], parsed.shell)
+    family_length := copy_str(app.configuration.font_family[..], parsed.font_family)
+    parsed.font_family = #cast(str, app.configuration.font_family[..family_length])
+    app.lsp.auto_started = 0
+    app.lsp.default_started = 0
+    for configured_slot in 0..app.documents.slots.len {
+      reset_slot := app.documents.slots[configured_slot]
+      filetype_dirty_slot(app, configured_slot)
+      if reset_slot.inferred_filetype {
+        reset_slot.filetype_length = 0
+        reset_slot.inferred_filetype = false
+        syntax_reset(reset_slot)
       }
     }
-    if replacement == nil && typography.configured_font != nil {
-      replacement = typography.original_font
+    // Terminal rows are whole cells: no fractional document padding.
+    if platform.tui_active() {
+      parsed.document_padding = 0.0
     }
-    if replacement != nil {
-      terminal_fonts_changed(app)
-      pane_text_font(typography, replacement)
-      if !ttf.set_font(typography.primary_document, replacement) || !ttf.set_font(typography.palette, replacement) || !ttf.set_font(typography.chrome, replacement) || !ttf.set_font(typography.directory_text, replacement) || !ttf.set_font(typography.primary_caret, replacement) || !ttf.set_font(typography.preview_text, replacement) {
-        #panic("font replacement failed")
-      }
-      release_config_font(typography)
-      typography.configured_font = replacement
-      typography.font = replacement
-      if replacement == typography.original_font {
-        typography.configured_font = nil
-        app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], app.fonts.original_font_path[..app.fonts.original_font_length])
-      } else {
-        app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], resolved_font[..resolved_font_length])
-      }
+    // Copy settings, then rebind borrowed strings to App-owned storage.
+    configuration_storage_ensure(app)
+    app.configuration.global_source_length = copy_str(app.configuration.global_source, source)
+    app.configuration.global_source_ready = true
+    app.config = parsed
+    modules_validate(app)
+    app.config.font = #cast(str, app.configuration.font_path[..parsed.font_length])
+    app.config.shell = #cast(str, app.configuration.shell_path[..parsed.shell_length])
+    if app.explorer.document != nil {
+      explorer_context_reset(app)
     }
-    if typography.fallback_font != nil {
-      ttf.remove_fallback(typography.font, typography.fallback_font)
-      ttf.close(typography.fallback_font)
-      typography.fallback_font = nil
+    for binding_index in 0..app.config.binding_count {
+      bound := &app.config.bindings[binding_index]
+      start := binding_index * 128
+      length := copy_str(app.configuration.binding_commands[start..start + 128], bound.command)
+      bound.command = #cast(str, app.configuration.binding_commands[start..start + length])
     }
-    if fallback != nil {
-      if !ttf.add_fallback(typography.font, fallback) {
-        ttf.close(fallback)
-        notice(app, "Cannot attach fallback font.")
-        return
-      }
-      typography.fallback_font = fallback
-    }
-    app.fonts.active_fallback_length = copy_text(app.fonts.active_fallback_path[..], resolved_fallback[..resolved_fallback_length])
+    _ = copy_str(app.configuration.task_commands[..1024], parsed.build_command)
+    app.config.build_command = #cast(str, app.configuration.task_commands[..parsed.build_command.len])
+    _ = copy_str(app.configuration.task_commands[1024..2048], parsed.test_command)
+    app.config.test_command = #cast(str, app.configuration.task_commands[1024..1024 + parsed.test_command.len])
+    _ = copy_str(app.configuration.task_commands[2048..3072], parsed.run_command)
+    app.config.run_command = #cast(str, app.configuration.task_commands[2048..2048 + parsed.run_command.len])
+    _ = tint(typography.primary_document, theme().text)
+    _ = tint(typography.directory_text, theme().text)
+    _ = tint(typography.palette, theme().text)
+    typography.points = parsed.font_size
+    typography.line_height = parsed.line_height
+    app.view.reduced_motion = parsed.reduced_motion || platform.tui_active()
+    app.view.line_numbers = parsed.line_numbers
+    app.view.relative_numbers = parsed.relative_numbers
+    app.view.status_line = parsed.status_line
+    app.view.highlight_line = parsed.highlight_line
+    app.view.popup_width = parsed.popup_width
+    app.view.popup_height = parsed.popup_height
+    resize_font(typography)
+    app.view.revision += 1
+    app.prompt_state.panel = .None
+    // A missing global file is a known state (zero stamps) until it appears.
+    meta_after := files.metadata(path) catch fs.Metadata{}
+    app.configuration.stamp_ready = file_stamp(&app.configuration.path[0], &app.configuration.stamp[0]) != 0 || meta_after.mode == 0
   }
-  theme_apply(app, typography, &colors)
-  app.theme_state.name_length = copy_str(app.theme_state.name[..], chosen_theme)
-  fallback_length := copy_str(app.configuration.fallback[..], parsed.fallback)
-  parsed.fallback = #cast(str, app.configuration.fallback[..fallback_length])
-  _ = copy_str(app.configuration.theme[..], chosen_theme)
-  _ = copy_str(app.configuration.font_path[..], parsed.font)
-  _ = copy_str(app.configuration.shell_path[..], parsed.shell)
-  family_length := copy_str(app.configuration.font_family[..], parsed.font_family)
-  parsed.font_family = #cast(str, app.configuration.font_family[..family_length])
-  app.lsp.auto_started = 0
-  app.lsp.default_started = 0
-  for configured_slot in 0..app.documents.slots.len {
-    reset_slot := app.documents.slots[configured_slot]
-    filetype_dirty_slot(app, configured_slot)
-    if reset_slot.inferred_filetype {
-      reset_slot.filetype_length = 0
-      reset_slot.inferred_filetype = false
-      syntax_reset(reset_slot)
-    }
-  }
-  // Terminal rows are whole cells: no fractional document padding.
-  if platform.tui_active() {
-    parsed.document_padding = 0.0
-  }
-  // Copy settings, then rebind borrowed strings to App-owned storage.
-  configuration_storage_ensure(app)
-  app.configuration.global_source_length = copy_str(app.configuration.global_source, source)
-  app.configuration.global_source_ready = true
-  app.config = parsed
-  modules_validate(app)
-  app.config.font = #cast(str, app.configuration.font_path[..parsed.font_length])
-  app.config.shell = #cast(str, app.configuration.shell_path[..parsed.shell_length])
-  if app.explorer.document != nil {
-    explorer_context_reset(app)
-  }
-  for binding_index in 0..app.config.binding_count {
-    bound := &app.config.bindings[binding_index]
-    start := binding_index * 128
-    length := copy_str(app.configuration.binding_commands[start..start + 128], bound.command)
-    bound.command = #cast(str, app.configuration.binding_commands[start..start + length])
-  }
-  _ = copy_str(app.configuration.task_commands[..1024], parsed.build_command)
-  app.config.build_command = #cast(str, app.configuration.task_commands[..parsed.build_command.len])
-  _ = copy_str(app.configuration.task_commands[1024..2048], parsed.test_command)
-  app.config.test_command = #cast(str, app.configuration.task_commands[1024..1024 + parsed.test_command.len])
-  _ = copy_str(app.configuration.task_commands[2048..3072], parsed.run_command)
-  app.config.run_command = #cast(str, app.configuration.task_commands[2048..2048 + parsed.run_command.len])
-  _ = tint(typography.primary_document, theme().text)
-  _ = tint(typography.directory_text, theme().text)
-  _ = tint(typography.palette, theme().text)
-  typography.points = parsed.font_size
-  typography.line_height = parsed.line_height
-  app.view.reduced_motion = parsed.reduced_motion || platform.tui_active()
-  app.view.line_numbers = parsed.line_numbers
-  app.view.relative_numbers = parsed.relative_numbers
-  app.view.status_line = parsed.status_line
-  app.view.highlight_line = parsed.highlight_line
-  app.view.popup_width = parsed.popup_width
-  app.view.popup_height = parsed.popup_height
-  resize_font(typography)
-  app.view.revision += 1
-  app.prompt_state.panel = .None
-  // A missing global file is a known state (zero stamps) until it appears.
-  meta_after := files.metadata(path) catch fs.Metadata{}
-  app.configuration.stamp_ready = file_stamp(&app.configuration.path[0], &app.configuration.stamp[0]) != 0 || meta_after.mode == 0
 }
 fn font_refresh(app: *App) {
   app.completion.count = 0
