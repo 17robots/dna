@@ -3,7 +3,7 @@ struct PickerState {
   generation, refresh_due: u64,
   pending, watching, watch_fallback: bool,
   index: *PickerIndex,
-  arena: *mem.Arena,
+  slab: RegionSlab,
   rows: usize,
   received_count: usize,
   epoch: u64,
@@ -690,44 +690,46 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
   ui_panel_begin(ui, typography)
   opening := app.view.animation.panel != .Open && app.view.animation.panel != .Buffers
   _ = ui_frame(ui, "picker", rect, padding, padding, scale)
-  head := mem.push_bytes(ui.frame_arena, 8192)
-  used: usize = 0
-  if buffers {
-    add_text(head, &used, "buffers > ")
-  } else {
-    case app.resource_state.kind {
-      .Themes => { add_text(head, &used, "themes > ") }
-      .Layouts => { add_text(head, &used, "layouts > ") }
-      .Languages => {
-        if app.language_manager.searching {
-          add_text(head, &used, "languages / filter > ")
-        } else {
-          if app.language_manager.visual {
-            add_text(head, &used, "languages VISUAL (")
+  region {
+    head := #alloc([]u8, 8192)
+    used: usize = 0
+    if buffers {
+      add_text(head, &used, "buffers > ")
+    } else {
+      case app.resource_state.kind {
+        .Themes => { add_text(head, &used, "themes > ") }
+        .Layouts => { add_text(head, &used, "layouts > ") }
+        .Languages => {
+          if app.language_manager.searching {
+            add_text(head, &used, "languages / filter > ")
           } else {
-            add_text(head, &used, "languages (")
+            if app.language_manager.visual {
+              add_text(head, &used, "languages VISUAL (")
+            } else {
+              add_text(head, &used, "languages (")
+            }
+            add_number(head, &used, language_manager_marked(app))
+            add_text(head, &used, " marked) > ")
           }
-          add_number(head, &used, language_manager_marked(app))
-          add_text(head, &used, " marked) > ")
         }
-      }
-      .TaskOutput => { add_text(head, &used, "task diagnostics > ") }
-      .Recovery => { add_text(head, &used, "recovery snapshots > ") }
-      .VcsStatus => {
-        if app.resource_state.vcs_kind == .Jj {
-          add_text(head, &used, "jj changed > ")
-        } else {
-          add_text(head, &used, "git changed > ")
+        .TaskOutput => { add_text(head, &used, "task diagnostics > ") }
+        .Recovery => { add_text(head, &used, "recovery snapshots > ") }
+        .VcsStatus => {
+          if app.resource_state.vcs_kind == .Jj {
+            add_text(head, &used, "jj changed > ")
+          } else {
+            add_text(head, &used, "git changed > ")
+          }
         }
+        .Diagnostics => { add_text(head, &used, "diagnostics > ") }
+        .Jumps => { add_text(head, &used, "jumps > ") }
+        .None, .Settings => {}
       }
-      .Diagnostics => { add_text(head, &used, "diagnostics > ") }
-      .Jumps => { add_text(head, &used, "jumps > ") }
-      .None, .Settings => {}
     }
+    prompt_render_text(&app.prompt_state, head, &used)
+    header := ui_label(ui, "header", head[..used], 0)
+    ui_size(ui, header, UiAxisX, .Percent, 1.0, 0.0)
   }
-  prompt_render_text(&app.prompt_state, head, &used)
-  header := ui_label(ui, "header", head[..used], 0)
-  ui_size(ui, header, UiAxisX, .Percent, 1.0, 0.0)
   spacer := ui_make(ui, ui_key(ui, "above divider"), 0)
   ui_size(ui, spacer, UiAxisY, .Pixels, line * 0.5 / scale, 1.0)
   divider := ui_make(ui, ui_key(ui, "divider"), UiBackground)
@@ -754,56 +756,58 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
   ui_push(ui, list)
   preview_box: usize = 0
   ui_spacer(ui, "above", #cast(f32, window.first) * line)
-  label := mem.push_bytes(ui.frame_arena, 8192)
-  for row in window.first..window.last {
-    length: usize = 0
-    key: u64 = 0
-    if buffers {
-      slot := app.documents.slots[buffer_match(app, row)]
-      name := files.name(&slot.file)
-      key = ui_hash_number(ui.boxes[list].key, slot.identity & 1099511627775)
-      if buffer_match(app, row) == app.documents.active {
-        add_text(label[..], &length, "* ")
-      }
-      if buffer.dirty_cached(slot.document) {
-        add_text(label[..], &length, "+ ")
-      }
-      if slot.terminal.handle != nil {
-        add_text(label[..], &length, "Terminal")
-      } else if name.len == 0 {
-        add_text(label[..], &length, "Untitled")
-      } else {
-        leaf := path_leaf_start(name)
-        add_text(label[..], &length, name[leaf..])
-        add_text(label[..], &length, "  ")
-        add_text(label[..], &length, name[..leaf])
-      }
-    } else {
-      entry := &app.completion.entries[row]
-      if app.resource_state.kind == .Languages {
-        if row == selected {
-          add_text(label[..], &length, "> ")
+  region {
+    label := #alloc([]u8, 8192)
+    for row in window.first..window.last {
+      length: usize = 0
+      key: u64 = 0
+      if buffers {
+        slot := app.documents.slots[buffer_match(app, row)]
+        name := files.name(&slot.file)
+        key = ui_hash_number(ui.boxes[list].key, slot.identity & 1099511627775)
+        if buffer_match(app, row) == app.documents.active {
+          add_text(label[..], &length, "* ")
+        }
+        if buffer.dirty_cached(slot.document) {
+          add_text(label[..], &length, "+ ")
+        }
+        if slot.terminal.handle != nil {
+          add_text(label[..], &length, "Terminal")
+        } else if name.len == 0 {
+          add_text(label[..], &length, "Untitled")
         } else {
+          leaf := path_leaf_start(name)
+          add_text(label[..], &length, name[leaf..])
           add_text(label[..], &length, "  ")
+          add_text(label[..], &length, name[..leaf])
+        }
+      } else {
+        entry := &app.completion.entries[row]
+        if app.resource_state.kind == .Languages {
+          if row == selected {
+            add_text(label[..], &length, "> ")
+          } else {
+            add_text(label[..], &length, "  ")
+          }
+        }
+        add_text(label[..], &length, entry.name[..entry.length])
+        key = ui_hash(ui.boxes[list].key, entry.name[..entry.length])
+      }
+      item := ui_make(ui, key, UiClickable | UiHover | UiText)
+      ui_text_set(ui, item, label[..length])
+      ui.boxes[item].value = row
+      ui.boxes[item].padding[0] = typography.cell
+      ui_size(ui, item, UiAxisX, .Percent, 1.0, 1.0)
+      ui_size(ui, item, UiAxisY, .Pixels, line / scale, 1.0)
+      highlighted := row == selected
+      if !buffers && app.resource_state.kind == .Languages {
+        language := app.language_manager.rows[row]
+        if language < app.language_manager.entry_count && app.language_manager.entries[language].marked {
+          highlighted = true
         }
       }
-      add_text(label[..], &length, entry.name[..entry.length])
-      key = ui_hash(ui.boxes[list].key, entry.name[..entry.length])
+      ui_animate(app, ui, item, highlighted)
     }
-    item := ui_make(ui, key, UiClickable | UiHover | UiText)
-    ui_text_set(ui, item, label[..length])
-    ui.boxes[item].value = row
-    ui.boxes[item].padding[0] = typography.cell
-    ui_size(ui, item, UiAxisX, .Percent, 1.0, 1.0)
-    ui_size(ui, item, UiAxisY, .Pixels, line / scale, 1.0)
-    highlighted := row == selected
-    if !buffers && app.resource_state.kind == .Languages {
-      language := app.language_manager.rows[row]
-      if language < app.language_manager.entry_count && app.language_manager.entries[language].marked {
-        highlighted = true
-      }
-    }
-    ui_animate(app, ui, item, highlighted)
   }
   ui_spacer(ui, "below", #cast(f32, (count - window.last)) * line)
   if count == 0 {
@@ -911,12 +915,14 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
     }
     colors: []const u8 = ""
     if !buffers && app.resource_state.kind == .Languages {
-      details := mem.push_bytes(ui.frame_arena, 8192)
-      columns := #cast(usize, (area.width / typography.cell))
-      if columns > 1 {
-        columns -= 1
+      region {
+        details := #alloc([]u8, 8192)
+        columns := #cast(usize, (area.width / typography.cell))
+        if columns > 1 {
+          columns -= 1
+        }
+        preview_show(app, typography, details[..language_manager_details(app, details, columns)])
       }
-      preview_show(app, typography, details[..language_manager_details(app, details, columns)])
     } else if !buffers && app.resource_state.kind == .VcsStatus && selected < count && app.completion.entries[selected].length > 0 && app.completion.entries[selected].name[0] == 'D' {
       preview_show(app, typography, "File deleted in working tree.")
     } else if target_line_active {
@@ -954,17 +960,10 @@ fn draw_picker(renderer: rawptr, app: *App, typography: *Typography, width: i32,
 fn picker_release(app: *App) {
   picker_index_close(app)
   if app.picker_state.index != nil {
-    if app.picker_state.index.offsets_arena != nil {
-      arena_owner.release(app.picker_state.index.offsets_arena)
-      app.picker_state.index.offsets_arena = nil
-    }
-    if app.picker_state.index.names_arena != nil {
-      arena_owner.release(app.picker_state.index.names_arena)
-      app.picker_state.index.names_arena = nil
-    }
-    arena_owner.release(app.picker_state.arena)
-    app.picker_state.arena = nil
+    slab_release(&app.picker_state.index.offsets_slab)
+    slab_release(&app.picker_state.index.names_slab)
     app.picker_state.index = nil
+    slab_release(&app.picker_state.slab)
   }
 }
 // Click selects a row; double-click opens it; clicking outside cancels.

@@ -275,7 +275,7 @@ struct LspEncodeThreads {
   threads: [16]*thread.Thread,
 }
 struct LspEncode {
-  arena: *mem.Arena,
+  slab: RegionSlab,
   pool: *LspEncodeThreads,
   snapshot: buffer.TextSnapshot,
   jobs: [16]LspEscapeJob,
@@ -327,16 +327,19 @@ fn lsp_encode_free(server: *LanguageServer) {
   }
   buffer.snapshot_release(&encode.snapshot)
   server.encode = nil
-  arena_owner.release(encode.arena)
+  slab_release(&encode.slab)
 }
 // Start escaping doc low..high after message[..used]; false when it cannot.
 fn lsp_encode_start(server: *LanguageServer, message: []u8, used: usize, doc: *const buffer.Document, low: usize, high: usize, opening: bool) bool {
   workers := buffer.parallel_workers()
   if workers < 2 || message.len < used + 32 { return false }
-  arena := arena_owner.create(#sizeof(LspEncode) + #sizeof(LspEncodeThreads) + workers * LspEscapeStack + 65536)
-  encode := mem.push<LspEncode>(arena)
-  encode.arena = arena
-  encode.pool = &mem.push_array<LspEncodeThreads>(arena, 1)[0]
+  box: region
+  encode: *LspEncode = nil
+  in box {
+    encode = #alloc(LspEncode)
+    encode.pool = #alloc(LspEncodeThreads)
+  }
+  encode.slab.mem = #take(&box)
   encode.snapshot = buffer.snapshot_take(doc)
   encode.workers = workers
   encode.phase = 1
@@ -405,7 +408,7 @@ struct LanguageServer {
   completion_triggers: [128]u32,
   completion_trigger_count: usize,
   documents: []LspDocument,
-  documents_arena: *mem.Arena,
+  documents_slab: RegionSlab,
   allocation_retry_due: u64,
   dirty_first, dirty_last, attached_first, attached_last: *Slot,
   attach_scan: bool,
@@ -435,7 +438,7 @@ enum LspRequest { None, Completion, Hover, Definition, References, Rename, CodeA
 struct LspResults {
   tracked_capacity: usize,
   tracked_born: u64,
-  arena: *mem.Arena,
+  slab: RegionSlab,
   resolved: bool,
   owned: bool,
   insert: bool,
@@ -446,7 +449,7 @@ struct LspResults {
   decoded_valid: bool,
   // Symbol results (DocumentSymbol / WorkspaceSymbol): lazily allocated only
   // when a symbol list is fetched, saving ~36 KiB inline from App.
-  symbols_arena: *mem.Arena,
+  symbols_slab: RegionSlab,
   symbols: []LspSymbolEntry,
   symbol_count: usize,
   // Completion keeps the whole response so typing can refilter locally.
@@ -475,13 +478,13 @@ struct LspEditPlan {
   snippet: lsp.Snippet,
   snippet_start, snippet_slot: usize,
   reply: [512]u8,
-  files_arena: *mem.Arena,
+  files_slab: RegionSlab,
   files: []LspEditFile,
   reply_length: usize,
   server: usize,
   count: usize,
   command: *const json.Value,
-  arena: *mem.Arena,
+  slab: RegionSlab,
   owned: bool,
 }
 struct LspState {
@@ -554,7 +557,7 @@ struct Diagnostic {
 struct Diagnostics {
   items: []Diagnostic,
   raw: [][]const u8,
-  raw_arena: *mem.Arena,
+  raw_slab: RegionSlab,
   count: usize,
   revision: u64,
   line_count: usize,
@@ -563,13 +566,10 @@ struct Diagnostics {
   edit_first_row, edit_last_row: usize,
 }
 fn diagnostics_release(diagnostics: *Diagnostics) {
-  if diagnostics.raw_arena != nil {
-    arena_owner.release(diagnostics.raw_arena)
-    diagnostics.raw_arena = nil
-  }
   diagnostics.items = diagnostics.items[..0]
   diagnostics.raw = diagnostics.raw[..0]
   diagnostics.count = 0
+  slab_release(&diagnostics.raw_slab)
 }
 
 fn lsp_note(app: *App, text: []const u8) {
@@ -726,13 +726,9 @@ fn lsp_detach_slot(app: *App, index: usize, slot: *Slot) {
   slot.lsp_attached_previous[index] = nil
 }
 fn lsp_results_release(app: *App) {
-  if app.lsp.results.symbols_arena != nil {
-    arena_owner.release(app.lsp.results.symbols_arena)
-    app.lsp.results.symbols_arena = nil
-  }
+  slab_release(&app.lsp.results.symbols_slab)
   if app.lsp.results.owned {
-    arena_owner.release(app.lsp.results.arena)
-    app.lsp.results.arena = nil
+    slab_release(&app.lsp.results.slab)
     if app.lsp.results.tracked_capacity != 0 {
       allocation_record(app, "lsp_results", app.lsp.results.tracked_capacity, app.lsp.results.tracked_born, true)
     }
@@ -741,13 +737,9 @@ fn lsp_results_release(app: *App) {
 }
 fn lsp_edits_release(app: *App) {
   lsp_edit_reply(app, false)
-  if app.lsp.edits.files_arena != nil {
-    arena_owner.release(app.lsp.edits.files_arena)
-    app.lsp.edits.files_arena = nil
-  }
+  slab_release(&app.lsp.edits.files_slab)
   if app.lsp.edits.owned {
-    arena_owner.release(app.lsp.edits.arena)
-    app.lsp.edits.arena = nil
+    slab_release(&app.lsp.edits.slab)
   }
   #init(&app.lsp.edits)
 }
@@ -779,21 +771,16 @@ fn lsp_documents_ensure(server: *LanguageServer, count: usize) bool {
   if capacity > (#cast(usize, -1) - #alignof(LspDocument)) / #sizeof(LspDocument) {
     capacity = count
   }
-  arena := arena_owner.try_create(capacity * #sizeof(LspDocument) + #alignof(LspDocument))
-  if arena == nil || mem.arena_room(arena) < capacity * #sizeof(LspDocument) + #alignof(LspDocument) {
-    if arena != nil {
-      arena_owner.release(arena)
-    }
-    return false
+  box: region
+  records: []LspDocument
+  in box {
+    records = #try_alloc([]LspDocument, capacity) catch { return false }
   }
-  records := mem.push_array<LspDocument>(arena, capacity)
   for index in 0..server.documents.len {
     records[index] = #take(&server.documents[index])
   }
-  previous := server.documents_arena
   server.documents = records
-  server.documents_arena = arena
-  arena_owner.release(previous)
+  server.documents_slab.mem = #take(&box)
   return true
 }
 fn lsp_shadow_release(app: *App, index: usize, slot: usize) {
@@ -836,10 +823,9 @@ fn lsp_stop(app: *App, index: usize) {
   lsp_worksets_clear(app, index)
   lsp_shadows_release(app, index)
   server := &app.lsp.servers[index]
-  arena_owner.release(server.documents_arena)
-  server.documents_arena = nil
   server.allocation_retry_due = 0
   server.documents = server.documents[..0]
+  slab_release(&server.documents_slab)
   lsp_encode_free(server)
   if server.process != nil {
     rpc_close(server.process)
@@ -916,17 +902,17 @@ fn lsp_start(app: *App, language: []const u8, command: []const u8) {
     return
   }
   server.deadline = platform.ticks() + #cast(u64, app.config.lsp_timeout_ms)
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  uri := mem.push_bytes(app.scratch, 12288)
-  encoded := mem.push_bytes(app.scratch, 32768)
-  message := mem.push_bytes(app.scratch, 65536)
-  used: usize = 0
-  lsp_header(message, &used, "initialize", 1)
-  add_text(message, &used, "{\"processId\":null,\"rootUri\":")
-  add_text(message, &used, lsp_json_string(encoded, lsp.uri(server.root[..server.root_length], uri)))
-  add_text(message, &used, ",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"textDocument\":{\"synchronization\":{\"dynamicRegistration\":false},\"completion\":{\"contextSupport\":true,\"completionItem\":{\"snippetSupport\":true}},\"publishDiagnostics\":{\"versionSupport\":true},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"inlayHint\":{},\"semanticTokens\":{\"requests\":{\"full\":true},\"tokenTypes\":[\"comment\",\"string\",\"keyword\",\"function\",\"method\",\"type\",\"class\",\"struct\",\"enum\",\"interface\",\"namespace\",\"typeParameter\",\"number\",\"enumMember\",\"macro\",\"regexp\",\"variable\",\"parameter\",\"property\",\"operator\",\"decorator\"],\"tokenModifiers\":[],\"formats\":[\"relative\"]},\"codeAction\":{\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\",\"command\"]},\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\",\"refactor\",\"source\"]}}}},\"workspace\":{\"applyEdit\":true,\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[]}}},\"clientInfo\":{\"name\":\"DNA\",\"version\":\"preview\"}}}")
-  _ = lsp_send(app, index, message[..used])
+  region {
+    uri := #alloc([]u8, 12288)
+    encoded := #alloc([]u8, 32768)
+    message := #alloc([]u8, 65536)
+    used: usize = 0
+    lsp_header(message, &used, "initialize", 1)
+    add_text(message, &used, "{\"processId\":null,\"rootUri\":")
+    add_text(message, &used, lsp_json_string(encoded, lsp.uri(server.root[..server.root_length], uri)))
+    add_text(message, &used, ",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\"]},\"textDocument\":{\"synchronization\":{\"dynamicRegistration\":false},\"completion\":{\"contextSupport\":true,\"completionItem\":{\"snippetSupport\":true}},\"publishDiagnostics\":{\"versionSupport\":true},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"inlayHint\":{},\"semanticTokens\":{\"requests\":{\"full\":true},\"tokenTypes\":[\"comment\",\"string\",\"keyword\",\"function\",\"method\",\"type\",\"class\",\"struct\",\"enum\",\"interface\",\"namespace\",\"typeParameter\",\"number\",\"enumMember\",\"macro\",\"regexp\",\"variable\",\"parameter\",\"property\",\"operator\",\"decorator\"],\"tokenModifiers\":[],\"formats\":[\"relative\"]},\"codeAction\":{\"dataSupport\":true,\"resolveSupport\":{\"properties\":[\"edit\",\"command\"]},\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\",\"refactor\",\"source\"]}}}},\"workspace\":{\"applyEdit\":true,\"workspaceEdit\":{\"documentChanges\":true,\"resourceOperations\":[]}}},\"clientInfo\":{\"name\":\"DNA\",\"version\":\"preview\"}}}")
+    _ = lsp_send(app, index, message[..used])
+  }
   lsp_note(app, "Language server initializing.")
   app.prompt_state.panel = .None
 }
@@ -942,12 +928,12 @@ fn lsp_for(app: *App) usize {
   }
   return 8
 }
-fn lsp_document_uri(scratch: *mem.Arena, out: []u8, used: *usize, path: []const u8) {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  uri := mem.push_bytes(scratch, 12288)
-  encoded := mem.push_bytes(scratch, 32768)
-  add_text(out, used, lsp_json_string(encoded, lsp.uri(path, uri)))
+fn lsp_document_uri(out: []u8, used: *usize, path: []const u8) {
+  region {
+    uri := #alloc([]u8, 12288)
+    encoded := #alloc([]u8, 32768)
+    add_text(out, used, lsp_json_string(encoded, lsp.uri(path, uri)))
+  }
 }
 // The line index skips unchanged preceding lines; only this line needs UTF-16 counting.
 fn lsp_document_position(doc: *const buffer.Document, offset: usize) lsp.Position {
@@ -979,15 +965,16 @@ fn lsp_sync_slot(app: *App, index: usize, slot_index: usize, force: bool) bool {
     matches = buffer.equal(filetype_name(slot), server.language[..server.length])
   }
   if tracked.identity != 0 && (!matches || tracked.identity != slot.identity || !buffer.equal(tracked.path[..tracked.length], files.name(&slot.file))) {
-    close_mark := mem.arena_mark(app.scratch)
-    close_message := mem.push_bytes(app.scratch, 32768)
-    close_used: usize = 0
-    lsp_header(close_message, &close_used, "textDocument/didClose", 0)
-    add_text(close_message, &close_used, "{\"textDocument\":{\"uri\":")
-    lsp_document_uri(app.scratch, close_message, &close_used, tracked.path[..tracked.length])
-    add_text(close_message, &close_used, "}}}")
-    sent := lsp_send(app, index, close_message[..close_used])
-    mem.arena_rewind(app.scratch, close_mark)
+    sent := false
+    region {
+      close_message := #alloc([]u8, 32768)
+      close_used: usize = 0
+      lsp_header(close_message, &close_used, "textDocument/didClose", 0)
+      add_text(close_message, &close_used, "{\"textDocument\":{\"uri\":")
+      lsp_document_uri(close_message, &close_used, tracked.path[..tracked.length])
+      add_text(close_message, &close_used, "}}}")
+      sent = lsp_send(app, index, close_message[..close_used])
+    }
     if !sent { return false }
     lsp_shadow_release(app, index, slot_index)
     tracked.* = LspDocument{}
@@ -1072,7 +1059,11 @@ fn lsp_sync_slot(app: *App, index: usize, slot_index: usize, force: bool) bool {
     return false
   }
   message := #slice(target, capacity)
-  escaped := mem.push_bytes(work.arena, 65536)
+  work_mem := &work.slab.mem
+  escaped: []u8
+  in work_mem {
+    escaped = #alloc([]u8, 65536)
+  }
   used: usize = 0
   if opening {
     lsp_header(message, &used, "textDocument/didOpen", 0)
@@ -1082,7 +1073,7 @@ fn lsp_sync_slot(app: *App, index: usize, slot_index: usize, force: bool) bool {
   server.next_document_version += 1
   tracked.version = server.next_document_version
   add_text(message, &used, "{\"textDocument\":{\"uri\":")
-  lsp_document_uri(app.scratch, message, &used, files.name(&slot.file))
+  lsp_document_uri(message, &used, files.name(&slot.file))
   add_text(message, &used, ",\"version\":")
   add_number(message, &used, tracked.version)
   if opening {
@@ -1230,7 +1221,7 @@ fn lsp_saved(app: *App, index: usize, slot_index: usize) {
   used: usize = 0
   lsp_header(message, &used, "textDocument/didSave", 0)
   add_text(message, &used, "{\"textDocument\":{\"uri\":")
-  lsp_document_uri(app.scratch, message, &used, files.name(&slot.file))
+  lsp_document_uri(message, &used, files.name(&slot.file))
   add_text(message, &used, "}")
   if server.save_text {
     add_text(message, &used, ",\"text\":")

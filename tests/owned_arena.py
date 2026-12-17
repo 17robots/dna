@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify fixed-capacity ownership over SDK pointer handles."""
+"""Qualify built-in region ownership, small_pages, #try_alloc and bounded C strings."""
 import os
 from pathlib import Path
 import shutil
@@ -10,37 +10,59 @@ import private_display  # hides the desktop display; see tests/private_display.p
 
 ROOT = Path(__file__).resolve().parents[1]
 DYN = os.environ.get('DYN', 'dyn')
-SOURCE = r'''use owner "./owned_arena"
-use cstring "./cstring"
-fn check(ok: bool) { if !ok { #panic("arena ownership contract") } }
+SOURCE = r'''use cstring "./cstring"
+fn check(ok: bool) { if !ok { #panic("region ownership contract") } }
 fn cstr_ok(storage: []u8, text: []const u8) bool {
   _ = cstring.bounded(storage, text) catch { return false }
   return true
 }
+fn try_bytes(count: usize) bool in region {
+  _ = #try_alloc([]u8, count) catch { return false }
+  return true
+}
+fn try_words(count: usize) bool in region {
+  _ = #try_alloc([]u64, count) catch { return false }
+  return true
+}
 fn main() {
-  check(owner.try_create(#cast(usize, -1)) == nil)
-  check(owner.try_create(#cast(usize, -1) - 4095) == nil)
-  arena := owner.try_create(3145728)
-  check(arena != nil)
-  check(owner.arena_used(arena) == 0 && owner.arena_room(arena) >= 3145728)
-  bytes := owner.push_bytes(arena, 2500000)
+  region(small_pages: true) {
+    check(!try_words(#cast(usize, -1)))
+    check(!try_words(#cast(usize, -1) - 4095))
+  }
+  slab := region(limit: 3145728, small_pages: true)
+  bytes: []u8
+  in slab {
+    check(!try_bytes(#cast(usize, -1)))
+    check(!try_bytes(#cast(usize, -1) - 4095))
+    bytes = #try_alloc([]u8, 2500000) catch { #panic("slab allocation") }
+  }
   bytes[0] = 11
   bytes[2499999] = 99
   check(bytes[0] == 11 && bytes[2499999] == 99)
   // A nonoverflowing but impossible reservation must preserve an existing owner.
   // LINUX_RESERVATION_CHECK
-  owner.arena_reset(arena)
-  check(owner.arena_used(arena) == 0)
-  again := owner.push_bytes(arena, 2500000)
-  check(&again[0] == &bytes[0])
-  transferred := arena
-  arena = nil
-  owner.release(arena)
-  owner.release(transferred)
-  lazy := owner.create(0)
-  check(owner.arena_used(lazy) == 0)
-  _ = owner.push_bytes(lazy, 32)
-  owner.release(lazy)
+  in slab {
+    check(!try_bytes(1048576))
+  }
+  check(bytes[0] == 11 && bytes[2499999] == 99)
+  #clear(&slab)
+  in slab {
+    again := #try_alloc([]u8, 2500000) catch { #panic("slab reuse") }
+    check(again.len == 2500000 && again[0] == 0 && again[2499999] == 0)
+  }
+  transferred := #take(&slab)
+  {
+    dropped := #take(&slab)
+    _ = dropped
+  }
+  {
+    dropped := #take(&transferred)
+    _ = dropped
+  }
+  lazy: region
+  in lazy {
+    _ = #alloc([]u8, 32)
+  }
   storage: [5]u8 = [7,7,7,7,7]
   check(!cstr_ok(storage[..], "large") && storage[0] == 7)
   check(!cstr_ok(storage[..], "a\0b") && storage[0] == 7)
@@ -49,11 +71,11 @@ fn main() {
 '''
 with tempfile.TemporaryDirectory(prefix='dna-arena-') as directory:
     work = Path(directory)
-    for module in ('owned_arena', 'cstring'):
+    for module in ('cstring',):
         shutil.copytree(ROOT / 'src' / module, work / module)
     native_source = SOURCE
     if os.uname().sysname == 'Linux':
-        native_source = patched(SOURCE, '// LINUX_RESERVATION_CHECK', 'check(owner.try_create(#cast(usize, 1) << 62) == nil)\n  check(bytes[0] == 11 && bytes[2499999] == 99 && owner.arena_used(arena) == 2500000)')
+        native_source = patched(SOURCE, '// LINUX_RESERVATION_CHECK', 'region { check(!try_bytes(#cast(usize, 1) << 62)) }\n  check(bytes[0] == 11 && bytes[2499999] == 99)')
     (work / 'main.dyn').write_text(native_source)
     for mode in ('debug', 'release'):
         output = work / mode
@@ -66,4 +88,4 @@ with tempfile.TemporaryDirectory(prefix='dna-arena-') as directory:
         emulator = {'aarch64-linux': 'qemu-aarch64', 'riscv64-linux': 'qemu-riscv64', 'x86_64-windows': 'wine'}.get(target)
         if emulator and shutil.which(emulator):
             subprocess.run([emulator, str(output)], check=True, timeout=120)
-print('PASS transferable arena ownership, zero marks, reset, demand commitment, release and bounded C strings')
+print('PASS transferable region ownership, #try_alloc, small_pages, reset, demand commitment, release and bounded C strings')

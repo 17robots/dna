@@ -176,7 +176,7 @@ def protocol_oracle(line, cwd, env, initial, initial_error):
 compiler = real_dyn()
 with tempfile.TemporaryDirectory(prefix='dna-frontend-win-') as temporary:
     stage = Path(temporary)
-    for module in ('host', 'cstring', 'owned_arena', 'filesystem', 'servers'):
+    for module in ('host', 'cstring', 'filesystem', 'servers'):
         shutil.copytree(ROOT / 'src' / module, stage / module)
     shutil.copyfile(ROOT / 'src/c_windows.dyn', stage / 'c_windows.dyn')
     shutil.copyfile(ROOT / 'src/environment.dyn', stage / 'environment.dyn')

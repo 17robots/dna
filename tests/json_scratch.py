@@ -24,7 +24,6 @@ def bytes_literal(value):
 source = (ROOT / 'src/language_server.dyn').read_text()
 helpers = source[source.index('// Preflight the complete encoding'):source.index('extern fn rpc_open')]
 fixture = '''use "heap/encoding/json"
-use mem "./owned_arena"
 use "core/io"
 use "std/thread"
 use "std/sync"
@@ -82,9 +81,8 @@ fn expect_write_fail(state: *LspJsonOutput, source: []const u8) {
   #panic("expected callback failure")
 }
 fn main() {
-  arena := mem.arena_alloc(#sizeof(buffer.Document) + 4096)
-  defer mem.arena_release(arena)
-  document := buffer.allocate(arena)
+  region {
+  document := buffer.allocate()
   defer buffer.release(document)
   if !buffer.load(document, "a\\\"\\\\\\n\\té😀") { #panic("document fixture") }
   expected: []const u8 = "\\\"a\\\\\\\"\\\\\\\\\\\\n\\\\té😀\\\""
@@ -94,16 +92,14 @@ fn main() {
   if lsp_json_document(encoded[..0], document, 0, document.length).len != 0 { #panic("document JSON empty output") }
   // Past LspParallelEscape the encoder splits across threads; slices meet at
   // arbitrary bytes, so the result must still match the serial encoding.
-  large_arena := mem.arena_alloc(160000000)
-  defer mem.arena_release(large_arena)
-  large := mem.push_bytes(large_arena, 20000003)
+  large := #alloc([]u8, 20000003)
   pattern: [10]u8 = [97, 98, 34, 92, 10, 9, 1, 195, 169, 122]
   for index in 0..large.len { large[index] = pattern[index % 10] }
-  large_document := buffer.allocate(large_arena)
+  large_document := buffer.allocate()
   defer buffer.release(large_document)
   if !buffer.load(large_document, large) { #panic("large fixture") }
-  parallel := mem.push_bytes(large_arena, large.len * 6 + 2)
-  serial := mem.push_bytes(large_arena, large.len * 6 + 2)
+  parallel := #alloc([]u8, large.len * 6 + 2)
+  serial := #alloc([]u8, large.len * 6 + 2)
   whole := lsp_json_document(parallel, large_document, 0, large_document.length)
   serial_used: usize = 1
   serial[0] = '"'
@@ -144,12 +140,12 @@ fixture += '''  output: [16]u8
   before := node_storage
   if lsp_json_encode(#slice(#cast(*u8, node), #sizeof(json.Value)), node).len != 0 { #panic("node alias accepted") }
   for index in 0..before.len { if before[index] != node_storage[index] { #panic("node alias changed metadata") } }
+  }
 }
 '''
 with tempfile.TemporaryDirectory(prefix='dna-json-scratch-') as directory:
     stage = Path(directory)
     shutil.copytree(ROOT / 'src/buffer', stage / 'buffer')
-    shutil.copytree(ROOT / 'src/owned_arena', stage / 'owned_arena')
     (stage / 'main.dyn').write_text(fixture)
     for mode in ('debug', 'release'):
         executable = stage / mode

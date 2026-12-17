@@ -362,7 +362,7 @@ def main():
         work = Path(temporary)
         stage = work / 'stage'
         stage.mkdir()
-        for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+        for module in ('filesystem', 'host', 'cstring'):
             shutil.copytree(ROOT / 'src' / module, stage / module)
         for name in ('rec_io_windows.dyn', 'install_windows.dyn', 'plugin_versions_windows.dyn',
                      'recovery.dyn', 'sync_desktop.dyn', 'sync_windows.dyn', 'clock.dyn'):

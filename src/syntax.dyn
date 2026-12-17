@@ -24,7 +24,7 @@ extern fn syntax_stream_needed "dna_syntax_stream_needed"(syntax: rawptr, revisi
 // done; collection releases snapshots after their last read has finished.
 struct SyntaxSnapshot {
   next: *SyntaxSnapshot,
-  arena: *mem.Arena,
+  slab: RegionSlab,
   text: buffer.TextSnapshot,
   done: atomic.AtomicU32,
 }
@@ -49,7 +49,7 @@ fn syntax_snapshot_collect() {
     }
     link.* = source.next
     buffer.snapshot_release(&source.text)
-    arena_owner.release(source.arena)
+    slab_release(&source.slab)
   }
 }
 extern fn syntax_colors "dna_syntax_colors"(syntax: rawptr, output: *u8, length: u32, revision: u64) i32
@@ -303,17 +303,15 @@ fn syntax_colors_ensure(slot: *Slot, needed: usize) bool {
   if capacity > limit {
     capacity = limit
   }
-  next_arena := arena_owner.try_create(capacity + 64)
-  if next_arena == nil { return false }
-  host.small_pages(next_arena.data)
-  next := mem.push_bytes(next_arena, capacity)
+  box := region(small_pages: true)
+  next: []u8
+  in box {
+    next = #try_alloc([]u8, capacity) catch { return false }
+  }
   if slot.colors.len > 0 {
     _ = slice.copy(next[..slot.colors.len], slot.colors)
   }
-  if slot.colors_arena != nil {
-    arena_owner.release(slot.colors_arena)
-  }
-  slot.colors_arena = next_arena
+  slot.colors_slab.mem = #take(&box)
   slot.colors = next
   return true
 }
@@ -362,9 +360,12 @@ fn syntax_window_tick(slot: *Slot) bool {
       high = low + SyntaxWindowLimit
     }
     tag := ((slot.syntax_window_tag + 1) & (SyntaxWindowBit - 1)) | SyntaxWindowBit
-    arena := arena_owner.create(#sizeof(SyntaxSnapshot) + 64)
-    source := mem.push<SyntaxSnapshot>(arena)
-    source.arena = arena
+    box: region
+    source: *SyntaxSnapshot = nil
+    in box {
+      source = #alloc(SyntaxSnapshot)
+    }
+    source.slab.mem = #take(&box)
     source.text = buffer.snapshot_take(doc)
     request := SyntaxStream{ context: #cast(rawptr, source), read: syntax_snapshot_read, done: syntax_snapshot_done,
       length: #cast(u32, doc.length), low: #cast(u32, low), high: #cast(u32, high), revision: tag, document_revision: doc.revision }
@@ -401,7 +402,7 @@ fn syntax_window_tick(slot: *Slot) bool {
     }
     if syntax_stream_edit(slot.syntax, &request, edit_ptr, edit_rev, edit_old_len) == 0 {
       buffer.snapshot_release(&source.text)
-      arena_owner.release(arena)
+      slab_release(&source.slab)
       return false
     }
     source.next = syntax_snapshots

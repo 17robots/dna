@@ -18,14 +18,15 @@ def function(source,name):
         elif source[end]=='}':depth-=1
         end+=1
     return source[start:end]
-HEADER='''use mem "./owner"
-use arena_owner "./owner"
-use buffer "./buffer"
+HEADER='''use buffer "./buffer"
 use host "./host"
 use platform "./platform"
+struct RegionSlab { mem: region }
+fn slab_release(slab: *RegionSlab) { dropped := #take(&slab.mem)
+ _ = dropped }
 struct LspShadow {snapshot:buffer.TextSnapshot,ready:bool}
 struct LspDocument {shadow:LspShadow,identity:u64,revision:u64,observed:u64,changed:u64,path:[4096]u8}
-struct LanguageServer {documents:[]LspDocument,documents_arena:*mem.Arena,allocation_retry_due:u64,ready:bool,dirty_first:*Slot,attach_scan:bool}
+struct LanguageServer {documents:[]LspDocument,documents_slab:RegionSlab,allocation_retry_due:u64,ready:bool,dirty_first:*Slot,attach_scan:bool}
 struct State {servers:[8]LanguageServer}
 struct Document {revision:u64}
 struct Slot {document:*Document,identity:u64,index:usize,lsp_dirty_next:[8]*Slot}
@@ -34,10 +35,13 @@ struct Config {lsp_change_delay_ms:i32}
 struct App {lsp:State,documents:Documents,config:Config}
 failed:bool=false
 allocations:usize=0
-fn fault_allocate(capacity:usize)*mem.Arena {
- if failed {return nil}
+fn fault_region(out: *region) {
+ if failed {
+  out.* = region(limit: 16)
+  return
+ }
  allocations+=1
- return arena_owner.try_create(capacity)
+ out.* = region(small_pages: true)
 }
 fn check(value:bool){if !value{#panic("LSP dynamic storage")}}
 fn main(){
@@ -48,9 +52,9 @@ fn main(){
  shadow:=&server.documents[0].shadow
  shadow.snapshot=buffer.snapshot_take(3)
  shadow.ready=true
- records:=server.documents_arena
+ first_record:=&server.documents[0]
  failed=true
- check(!lsp_documents_ensure(server,97) && server.documents_arena==records && server.documents.len==1)
+ check(!lsp_documents_ensure(server,97) && &server.documents[0]==first_record && server.documents.len==1)
  // No record exists for the unattached new slot, but scheduler still wakes.
  server.ready=true
  platform.now=100
@@ -80,22 +84,21 @@ fn main(){
  // The record pointer moved; reacquire it before accessing the transferred owner.
  shadow=&server.documents[0].shadow
  check(server.documents[0].identity==77 && shadow.ready && shadow.snapshot.length==3 && buffer.live==1)
- records=server.documents_arena
- check(!lsp_documents_ensure(server,#cast(usize,-1)) && server.documents_arena==records)
+ first_record=&server.documents[0]
+ check(!lsp_documents_ensure(server,#cast(usize,-1)) && &server.documents[0]==first_record)
  for i in 1..97 {server.documents[i].shadow.snapshot=buffer.snapshot_take(i)}
  check(buffer.live==97)
  lsp_shadows_release(&app,0)
  // Every snapshot is released exactly once and the records are reset.
  check(buffer.live==0)
  for i in 0..97 {check(!server.documents[i].shadow.ready && server.documents[i].shadow.snapshot.length==0)}
- arena_owner.release(server.documents_arena)
+ slab_release(&server.documents_slab)
 }
 '''
 source=(ROOT/'src/language_server.dyn').read_text()
-helpers=patched('\n'.join(function(source,name) for name in ('lsp_documents_ensure','lsp_shadow_release','lsp_shadows_release','lsp_allocation_retry','lsp_allocation_wait','lsp_wait_ms')), 'arena_owner.try_create', 'fault_allocate')
+helpers=patched('\n'.join(function(source,name) for name in ('lsp_documents_ensure','lsp_shadow_release','lsp_shadows_release','lsp_allocation_retry','lsp_allocation_wait','lsp_wait_ms')), 'box: region', 'box: region\n  fault_region(&box)')
 with tempfile.TemporaryDirectory(prefix='dna-lsp-storage-') as temporary:
     work=Path(temporary)
-    shutil.copytree(ROOT/'src/owned_arena',work/'owner')
     (work/'buffer').mkdir();(work/'buffer/buffer.dyn').write_text('pub struct TextSnapshot {length:usize,held:bool}\npub live:usize=0\npub fn snapshot_take(length:usize)TextSnapshot {live+=1\n return TextSnapshot{length:length,held:true}}\npub fn snapshot_release(snapshot:*TextSnapshot) {if snapshot.held {live-=1}\n snapshot.* = TextSnapshot{}}\n')
     (work/'host').mkdir();(work/'host/host.dyn').write_text('pub fn small_pages(memory:[]u8) {}\n')
     (work/'platform').mkdir();(work/'platform/platform.dyn').write_text('pub now:u64=0\npub fn ticks()u64 {return now}\n')

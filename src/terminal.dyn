@@ -7,7 +7,7 @@ struct TerminalUiState {
   slot: usize,
   quit_confirmed: bool,
   closing_all: bool,
-  cell_arena: *mem.Arena,
+  cell_slab: RegionSlab,
   cells: []u32,
 }
 
@@ -81,11 +81,10 @@ fn release_terminals(app: *App) {
     terminal_close(slot.terminal.handle)
     slot.terminal.handle = nil
   }
-  if app.terminal_state.cell_arena != nil {
-    arena_owner.release(app.terminal_state.cell_arena)
-    app.terminal_state.cell_arena = nil
+  if app.terminal_state.cells.len > 0 {
     empty: []u32
     app.terminal_state.cells = empty
+    slab_release(&app.terminal_state.cell_slab)
   }
 }
 fn terminal_tick(app: *App) bool {
@@ -184,11 +183,11 @@ fn terminal_popup(app: *App, fresh: bool, command: []const u8) {
   term_slot.terminal.handle = created
   terminal_track(app, term_slot)
   term_slot.terminal.keep_output = command.len > 0
-  if term_slot.terminal.directory_arena == nil {
-    dir_arena := arena_owner.create(4096 + 64)
-    host.small_pages(dir_arena.data)
-    term_slot.terminal.directory_arena = dir_arena
-    term_slot.terminal.directory = mem.push_bytes(dir_arena, 4096)
+  if term_slot.terminal.directory.len == 0 {
+    term_slot.terminal.directory_slab.mem = region(small_pages: true)
+    in term_slot.terminal.directory_slab.mem {
+      term_slot.terminal.directory = #alloc([]u8, 4096)
+    }
   }
   term_slot.terminal.directory_length = copy_text(term_slot.terminal.directory, app.workspace.project[..app.workspace.project_length])
   app.terminal_state.task_error_offset = 0
@@ -297,13 +296,13 @@ fn terminal_input_key(app: *App, key: u32, modifiers: u16) bool {
   if terminal_mode(app).input {
     if (modifiers & ModCtrl) != 0 && (modifiers & ModShift) != 0 && key == KeyC {
       // The screen or selection: four bytes per cell, each row newline, and NUL.
-      mark := mem.arena_mark(app.scratch)
-      defer mem.arena_rewind(app.scratch, mark)
-      capacity: usize = 100 * (240 * 4 + 1) + 1
-      text_buf := mem.push_bytes(app.scratch, capacity)
-      text := &text_buf[0]
-      _ = terminal_copy(target, text, capacity)
-      _ = platform.clipboard_set(text)
+      region {
+        capacity: usize = 100 * (240 * 4 + 1) + 1
+        text_buf := #alloc([]u8, capacity)
+        text := &text_buf[0]
+        _ = terminal_copy(target, text, capacity)
+        _ = platform.clipboard_set(text)
+      }
       return true
     }
     if (modifiers & ModCtrl) != 0 && (modifiers & ModShift) != 0 && key == KeyV {
@@ -481,10 +480,10 @@ fn draw_terminal(renderer: rawptr, app: *App, typography: *Typography, width: i3
   if platform.tui_active() {
     // The terminal frontend copies cells; there is no renderer to draw with.
     // Lazily allocate the 1.5 MiB cell buffer only when TUI draws a terminal.
-    if app.terminal_state.cell_arena == nil {
-      app.terminal_state.cell_arena = arena_owner.create(TerminalCellCapacity * #sizeof(u32) + 16)
-      raw := mem.push_bytes(app.terminal_state.cell_arena, TerminalCellCapacity * #sizeof(u32))
-      app.terminal_state.cells = #slice(#cast(*u32, &raw[0]), TerminalCellCapacity)
+    if app.terminal_state.cells.len == 0 {
+      in app.terminal_state.cell_slab.mem {
+        app.terminal_state.cells = #alloc([]u32, TerminalCellCapacity)
+      }
     }
     cursor_column: i32 = -1
     cursor_row: i32 = -1
@@ -526,17 +525,17 @@ fn terminal_capture(app: *App, target: rawptr) {
   slot := terminal_review_slot(app, target)
   if slot == nil { return }
 
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  bytes := mem.push_bytes(app.scratch, 262144)
-  length := terminal_review(target, &bytes[0], bytes.len)
+  region {
+    bytes := #alloc([]u8, 262144)
+    length := terminal_review(target, &bytes[0], bytes.len)
 
-  if length == 0 {
-    notice(app, "Terminal screen exceeds review capacity.")
-    return
+    if length == 0 {
+      notice(app, "Terminal screen exceeds review capacity.")
+      return
+    }
+
+    _ = buffer.load(slot.document, bytes[..length])
   }
-
-  _ = buffer.load(slot.document, bytes[..length])
   buffer.move_to(slot.document, terminal_review_head(target), false)
   buffer.select_current(slot.document)
   slot.terminal.review = true
@@ -557,13 +556,13 @@ fn terminal_review_motion(app: *App, target: rawptr, key: u32, modifiers: u16) b
     return true
   }
   if key == KeyY {
-    mark := mem.arena_mark(app.scratch)
-    defer mem.arena_rewind(app.scratch, mark)
-    bytes := mem.push_bytes(app.scratch, 262144)
-    length := copy_text(bytes, buffer.range(slot.document, buffer.start(slot.document), buffer.end(slot.document)))
+    region {
+      bytes := #alloc([]u8, 262144)
+      length := copy_text(bytes, buffer.range(slot.document, buffer.start(slot.document), buffer.end(slot.document)))
 
-    if length > 0 {
-      _ = platform.clipboard_set(&bytes[0])
+      if length > 0 {
+        _ = platform.clipboard_set(&bytes[0])
+      }
     }
 
     return true

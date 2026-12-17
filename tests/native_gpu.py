@@ -20,7 +20,6 @@ ROOT=Path(__file__).resolve().parents[1]
 BACKEND=os.environ.get('DNA_NATIVE_BACKEND','wayland')
 DYN=os.environ['DYN']
 SOURCE=r'''
-use mem "./owned_arena"
 use "core/slice"
 use "heap/c"
 #link("c")
@@ -165,12 +164,11 @@ fn main() {
  native_probe_software=true
  renderer:=gui_create_renderer(window,nil)
  check(renderer!=nil && !native_gui.direct,"software reference")
- owner:=mem.arena_alloc(65536)
- defer mem.arena_release(owner)
+ region {
  size:=#cast(usize,native_gui.surface.width*native_gui.surface.height)*4
- reference:=mem.push_bytes(owner,size)
- popup_reference:=mem.push_bytes(owner,size)
- actual:=mem.push_bytes(owner,size)
+ reference:=#alloc([]u8,size)
+ popup_reference:=#alloc([]u8,size)
+ actual:=#alloc([]u8,size)
  scene(renderer,0)
  snapshot(reference)
  popup_scene(renderer)
@@ -246,7 +244,7 @@ fn main() {
  check(native_gui.gpu.slot_count<=2048 && native_present.gpu_flush(&native_gui.gpu),"bounded atlas")
  // Force atlas-space rollover with pending vertices. Earlier glyphs must
  // be submitted before their texels are overwritten by the new generation.
- large:=mem.push_bytes(owner,1024*512)
+ large:=#alloc([]u8,1024*512)
  clear:=Rect{x:250.0,y:150.0,width:3.0,height:1.0}
  check(gui_color(renderer,0,0,0,255) && gui_fill(renderer,&clear),"rollover background")
  check(gui_scale(renderer,1.0/1024.0,1.0/512.0),"rollover scale")
@@ -261,6 +259,7 @@ fn main() {
  snapshot(actual)
  at:=#cast(usize,150*native_gui.surface.width+250)*4
  check(actual[at]==55 && actual[at+4]==111 && actual[at+8]==199,"atlas eviction overwrote pending glyph pixels")
+ }
  check(gui_present(renderer),"swap")
  retained:=gui_create_texture(renderer,0,2,2,2)
  check(retained!=nil,"retained target")
@@ -322,12 +321,12 @@ with tempfile.TemporaryDirectory(prefix='dna-native-gpu-') as directory:
             if types[end]=='}':depth-=1
             end+=1
         declarations.append(types[match.start():end])
-    (stage/'types.dyn').write_text('use mem "./owned_arena"\n#link("dna_native")\n'+'\n'.join(re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M))+'\n'+'\n'.join(declarations))
+    (stage/'types.dyn').write_text('#link("dna_native")\n'+'\n'.join(re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M))+'\n'+'\n'.join(declarations))
     gui=patched((ROOT/'src/platform/gui.dyn').read_text(), 'native_gui.direct = !native_software_requested()', 'native_gui.direct=!native_probe_software')
     gui=install_gpu_probe(gui)
     gui+='\nnative_probe_software:bool\n'
     (stage/'platform.dyn').write_text(gui)
-    for module in ('host','owned_arena','cstring'):
+    for module in ('host','cstring'):
         shutil.copytree(ROOT/'src'/module,stage/module)
     for selection in [*(ROOT/'src/platform').glob('window_*.dyn'), *(ROOT/'src/platform').glob('memory_*.dyn')]:
         shutil.copyfile(selection,stage/selection.name)

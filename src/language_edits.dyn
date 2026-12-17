@@ -63,11 +63,10 @@ fn lsp_edit_plan_need(app: *const App, edit: *const json.Value) usize {
 }
 fn lsp_edits_files_ensure(plan: *LspEditPlan) bool {
   if plan.files.len != 0 { return true }
-  allocated := arena_owner.create(16 * #sizeof(LspEditFile) + 64)
-  host.small_pages(allocated.data)
-  raw := mem.push_bytes(allocated, 16 * #sizeof(LspEditFile))
-  plan.files_arena = allocated
-  plan.files = #slice(#cast(*LspEditFile, &raw[0]), 16)
+  plan.files_slab.mem = region(small_pages: true)
+  in plan.files_slab.mem {
+    plan.files = #alloc([]LspEditFile, 16)
+  }
   return true
 }
 fn lsp_edit_file(app: *App, uri: []const u8, edits: *const json.Value, version: *const json.Value) bool {
@@ -96,9 +95,11 @@ fn lsp_edit_file(app: *App, uri: []const u8, edits: *const json.Value, version: 
       item.slot = slot_index
       item.identity = slot.identity
       item.revision = slot.document.revision
-      storage := mem.push_bytes(plan.arena, slot.document.length + 1)
-      _ = copy_text(storage, buffer.all(slot.document))
-      item.before = storage[..slot.document.length]
+      in plan.slab.mem {
+        storage := #try_alloc([]u8, slot.document.length + 1) catch { return false }
+        _ = copy_text(storage, buffer.all(slot.document))
+        plan.files[plan.count].before = storage[..slot.document.length]
+      }
       break
     }
   }
@@ -109,21 +110,23 @@ fn lsp_edit_file(app: *App, uri: []const u8, edits: *const json.Value, version: 
     region {
       read := fs.read_all(#cast(str, decoded), buffer.Capacity) catch { return false }
       if !buffer.valid(read) { return false }
-      if mem.arena_room(plan.arena) < read.len { return false }
-      storage := mem.push_bytes(plan.arena, read.len)
-      _ = slice.copy(storage, read)
-      item.before = storage[..read.len]
+      in plan.slab.mem {
+        storage := #try_alloc([]u8, read.len) catch { return false }
+        _ = slice.copy(storage, read)
+        plan.files[plan.count].before = storage[..read.len]
+      }
     }
   }
   output_cap := item.before.len + lsp_edits_added(edits) + 16
   if output_cap > buffer.Capacity + 1 {
     output_cap = buffer.Capacity + 1
   }
-  if mem.arena_room(plan.arena) < output_cap { return false }
-  output := mem.push_bytes(plan.arena, output_cap)
-  applied := lsp.edits(item.before, edits, output)
-  if !applied.valid { return false }
-  item.after = output[..applied.value]
+  in plan.slab.mem {
+    output := #try_alloc([]u8, output_cap) catch { return false }
+    applied := lsp.edits(item.before, edits, output)
+    if !applied.valid { return false }
+    plan.files[plan.count].after = output[..applied.value]
+  }
   plan.count += 1
   return true
 }
@@ -137,10 +140,7 @@ fn lsp_prepare_edit_mode(app: *App, edit: *const json.Value, direct: bool, comma
     return
   }
   need := lsp_edit_plan_need(app, edit) + 65536
-  allocated := arena_owner.create(need)
-  host.small_pages(allocated.data)
-  app.lsp.edits.arena = allocated
-  allocated = nil
+  app.lsp.edits.slab.mem = region(limit: need, small_pages: true)
   app.lsp.edits.owned = true
   changes := json.object_get(edit, "changes")
   documents := json.object_get(edit, "documentChanges")
@@ -290,98 +290,99 @@ fn lsp_completion(app: *App, item: *const json.Value) {
     return
   }
   format := lsp.number(json.object_get(item, "insertTextFormat"))
-  allocated := arena_owner.create(((buffer.Capacity + 1) * 24))
-  defer arena_owner.release(allocated)
-  capacity := (buffer.Capacity + 1) * 6
-  message := mem.push_bytes(allocated, capacity)
-  encoded := mem.push_bytes(allocated, capacity)
-  used := copy_text(message, "{\"changes\":{")
-  lsp_document_uri(app.scratch, message, &used, files.name(&slot.file))
-  add_text(message, &used, ":[")
-  edit := json.object_get(item, "textEdit")
-  content := json_text(item, "insertText")
-  if content.len == 0 {
-    content = json_text(item, "label")
-  }
-  if json.is_object(edit) {
-    content = json_text(edit, "newText")
-  }
   snippet := lsp.Snippet{}
   insertion_start := state.position
-  if format.value == 2 {
-    plain := mem.push_bytes(allocated, buffer.Capacity + 1)
-    snippet = lsp.parse_snippet(#cast(str, content), plain)
-    if !snippet.valid {
-      notice(app, "Completion uses unsupported snippet variables, choices, or transforms; buffer unchanged.")
-      return
+  region {
+    capacity := (buffer.Capacity + 1) * 6
+    message := #alloc([]u8, capacity)
+    encoded := #alloc([]u8, capacity)
+    used := copy_text(message, "{\"changes\":{")
+    lsp_document_uri(message, &used, files.name(&slot.file))
+    add_text(message, &used, ":[")
+    edit := json.object_get(item, "textEdit")
+    content := json_text(item, "insertText")
+    if content.len == 0 {
+      content = json_text(item, "label")
     }
-    content = plain[..snippet.length]
-  }
-  if json.is_object(edit) {
-    range := json.object_get(edit, "range")
-    if json.is_missing(range) {
-      range = json.object_get(edit, "replace")
+    if json.is_object(edit) {
+      content = json_text(edit, "newText")
     }
-    start := lsp_document_offset(slot.document, json.object_get(range, "start"))
-    finish := lsp_document_offset(slot.document, json.object_get(range, "end"))
-    if !start.valid || !finish.valid || start.value > finish.value {
-      notice(app, "Invalid completion range.")
-      return
-    }
-    insertion_start = start.value
-    text := buffer.all(slot.document)
-    add_text(message, &used, "{\"range\":{\"start\":")
-    lsp_position(message, &used, lsp.position(text, start.value))
-    add_text(message, &used, ",\"end\":")
-    lsp_position(message, &used, lsp.position(text, completion_shift(state, finish.value)))
-    add_text(message, &used, "},\"newText\":")
-    add_text(message, &used, lsp_json_string(encoded, content))
-    add_text(message, &used, "}")
-  } else {
-    prefix := state.position
-    doc := slot.document
-    for prefix > 0 {
-      previous := buffer.previous(doc, prefix)
-      byte := buffer.byte_at(doc, previous)
-      if !((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95 || byte >= 128) {
-        break
-      }
-      prefix = previous
-    }
-    if prefix > 0 && content.len > 0 && content[0] == '#' && buffer.byte_at(doc, prefix - 1) == '#' {
-      prefix -= 1
-    }
-    insertion_start = prefix
-    add_text(message, &used, "{\"range\":{\"start\":")
-    lsp_position(message, &used, lsp.position(buffer.all(doc), prefix))
-    add_text(message, &used, ",\"end\":")
-    lsp_position(message, &used, lsp.position(buffer.all(doc), state.position))
-    add_text(message, &used, "},\"newText\":")
-    add_text(message, &used, lsp_json_string(encoded, content))
-    add_text(message, &used, "}")
-  }
-  additional := json.object_get(item, "additionalTextEdits")
-  if json.is_array(additional) {
-    extra := additional.first
-    for extra != nil {
-      serialized := lsp_json_encode(encoded, extra)
-      if serialized.len == 0 || used + serialized.len + 8 >= capacity {
-        notice(app, "Completion exceeds message capacity.")
+    if format.value == 2 {
+      plain := #alloc([]u8, buffer.Capacity + 1)
+      snippet = lsp.parse_snippet(#cast(str, content), plain)
+      if !snippet.valid {
+        notice(app, "Completion uses unsupported snippet variables, choices, or transforms; buffer unchanged.")
         return
       }
-      add_text(message, &used, ",")
-      add_text(message, &used, serialized)
-      extra = extra.next
+      content = plain[..snippet.length]
+    }
+    if json.is_object(edit) {
+      range := json.object_get(edit, "range")
+      if json.is_missing(range) {
+        range = json.object_get(edit, "replace")
+      }
+      start := lsp_document_offset(slot.document, json.object_get(range, "start"))
+      finish := lsp_document_offset(slot.document, json.object_get(range, "end"))
+      if !start.valid || !finish.valid || start.value > finish.value {
+        notice(app, "Invalid completion range.")
+        return
+      }
+      insertion_start = start.value
+      text := buffer.all(slot.document)
+      add_text(message, &used, "{\"range\":{\"start\":")
+      lsp_position(message, &used, lsp.position(text, start.value))
+      add_text(message, &used, ",\"end\":")
+      lsp_position(message, &used, lsp.position(text, completion_shift(state, finish.value)))
+      add_text(message, &used, "},\"newText\":")
+      add_text(message, &used, lsp_json_string(encoded, content))
+      add_text(message, &used, "}")
+    } else {
+      prefix := state.position
+      doc := slot.document
+      for prefix > 0 {
+        previous := buffer.previous(doc, prefix)
+        byte := buffer.byte_at(doc, previous)
+        if !((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95 || byte >= 128) {
+          break
+        }
+        prefix = previous
+      }
+      if prefix > 0 && content.len > 0 && content[0] == '#' && buffer.byte_at(doc, prefix - 1) == '#' {
+        prefix -= 1
+      }
+      insertion_start = prefix
+      add_text(message, &used, "{\"range\":{\"start\":")
+      lsp_position(message, &used, lsp.position(buffer.all(doc), prefix))
+      add_text(message, &used, ",\"end\":")
+      lsp_position(message, &used, lsp.position(buffer.all(doc), state.position))
+      add_text(message, &used, "},\"newText\":")
+      add_text(message, &used, lsp_json_string(encoded, content))
+      add_text(message, &used, "}")
+    }
+    additional := json.object_get(item, "additionalTextEdits")
+    if json.is_array(additional) {
+      extra := additional.first
+      for extra != nil {
+        serialized := lsp_json_encode(encoded, extra)
+        if serialized.len == 0 || used + serialized.len + 8 >= capacity {
+          notice(app, "Completion exceeds message capacity.")
+          return
+        }
+        add_text(message, &used, ",")
+        add_text(message, &used, serialized)
+        extra = extra.next
+      }
+    }
+    add_text(message, &used, "]}}")
+    region {
+      parsed := json.parse_borrowed_bytes(message[..used]) catch {
+        notice(app, "Invalid completion edit.")
+        return
+      }
+      lsp_prepare_edit(app, parsed)
     }
   }
-  add_text(message, &used, "]}}")
-  region {
-    parsed := json.parse_borrowed_bytes(message[..used]) catch {
-      notice(app, "Invalid completion edit.")
-      return
-    }
-    lsp_prepare_edit(app, parsed)
-  }
+  additional := json.object_get(item, "additionalTextEdits")
   if app.prompt_state.panel == .LspEdit && snippet.valid {
     adjusted := insertion_start
     extra_edit := additional.first
@@ -496,36 +497,36 @@ fn lsp_action_request(app: *App, item: *const json.Value, resolve: bool) {
   }
   lsp_sync(app, state.server, true)
   if app.lsp.servers[state.server].process == nil { return }
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  message := mem.push_bytes(app.scratch, 131072)
-  encoded := mem.push_bytes(app.scratch, 65536)
-  serialized := lsp_json_encode(encoded, item)
-  if serialized.len == 0 {
-    notice(app, "Code action arguments exceed capacity.")
-    return
+  region {
+    message := #alloc([]u8, 131072)
+    encoded := #alloc([]u8, 65536)
+    serialized := lsp_json_encode(encoded, item)
+    if serialized.len == 0 {
+      notice(app, "Code action arguments exceed capacity.")
+      return
+    }
+    app.lsp.request_started = platform.ticks()
+    app.lsp.serial += 1
+    app.lsp.pending = app.lsp.serial
+    app.lsp.server = state.server
+    app.lsp.slot = state.slot
+    app.lsp.identity = state.identity
+    app.lsp.revision = state.revision
+    app.lsp.position = state.position
+    app.lsp.insert = state.insert
+    app.lsp.deadline = platform.ticks() + #cast(u64, app.config.lsp_timeout_ms)
+    method: []const u8 = "workspace/executeCommand"
+    app.lsp.kind = .ExecuteCommand
+    if resolve {
+      method = "codeAction/resolve"
+      app.lsp.kind = .CodeActionResolve
+    }
+    used: usize = 0
+    lsp_header(message[..], &used, method, app.lsp.pending)
+    add_text(message[..], &used, serialized)
+    add_text(message[..], &used, "}")
+    _ = lsp_send(app, state.server, message[..used])
   }
-  app.lsp.request_started = platform.ticks()
-  app.lsp.serial += 1
-  app.lsp.pending = app.lsp.serial
-  app.lsp.server = state.server
-  app.lsp.slot = state.slot
-  app.lsp.identity = state.identity
-  app.lsp.revision = state.revision
-  app.lsp.position = state.position
-  app.lsp.insert = state.insert
-  app.lsp.deadline = platform.ticks() + #cast(u64, app.config.lsp_timeout_ms)
-  method: []const u8 = "workspace/executeCommand"
-  app.lsp.kind = .ExecuteCommand
-  if resolve {
-    method = "codeAction/resolve"
-    app.lsp.kind = .CodeActionResolve
-  }
-  used: usize = 0
-  lsp_header(message[..], &used, method, app.lsp.pending)
-  add_text(message[..], &used, serialized)
-  add_text(message[..], &used, "}")
-  _ = lsp_send(app, state.server, message[..used])
   app.prompt_state.panel = .None
 }
 fn lsp_edit_reply(app: *App, applied: bool) {

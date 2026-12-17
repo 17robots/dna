@@ -12,7 +12,7 @@ const TreeDepthLimit: u16 = 48
 
 struct TreeNode { offset: u32, length: u16, depth: u16, parent: u16, directory: bool, expanded: bool }
 struct TreeState {
-  storage: *mem.Arena,
+  storage: RegionSlab,
   nodes: []TreeNode,
   names: []u8,
   root: [4096]u8,
@@ -51,14 +51,17 @@ extern fn directory_watch_poll "dna_directory_watch_poll"(watch: rawptr) i32
 extern fn directory_watch_close "dna_directory_watch_close"(watch: rawptr)
 
 fn tree_storage_ensure(tree: *TreeState) bool {
-  if tree.storage != nil { return true }
-  need := TreeCapacity * #sizeof(TreeNode) + TreeNameCapacity + 256
-  arena := arena_owner.try_create(need)
-  if arena == nil { return false }
-  host.small_pages(arena.data)
-  tree.storage = arena
-  tree.nodes = mem.push_array<TreeNode>(arena, TreeCapacity)
-  tree.names = mem.push_bytes(arena, TreeNameCapacity)
+  if tree.nodes.len > 0 { return true }
+  box := region(small_pages: true)
+  nodes: []TreeNode
+  names: []u8
+  in box {
+    nodes = #try_alloc([]TreeNode, TreeCapacity) catch { return false }
+    names = #try_alloc([]u8, TreeNameCapacity) catch { return false }
+  }
+  tree.storage.mem = #take(&box)
+  tree.nodes = nodes
+  tree.names = names
   return true
 }
 fn tree_open(app: *const App) bool {
@@ -178,19 +181,19 @@ fn tree_sort(tree: *const TreeState, items: []TreeNode) {
 fn tree_compact_names(app: *App) {
   tree := &app.tree
   if !tree_storage_ensure(tree) { return }
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  repacked := mem.push_bytes(app.scratch, tree.names_used)
-  used: usize = 0
-  for index in 0..tree.count {
-    node := &tree.nodes[index]
-    name := tree.names[node.offset..#cast(usize, node.offset) + #cast(usize, node.length)]
-    _ = slice.copy(repacked[used..], name)
-    node.offset = #cast(u32, used)
-    used += name.len
+  region {
+    repacked := #alloc([]u8, tree.names_used)
+    used: usize = 0
+    for index in 0..tree.count {
+      node := &tree.nodes[index]
+      name := tree.names[node.offset..#cast(usize, node.offset) + #cast(usize, node.length)]
+      _ = slice.copy(repacked[used..], name)
+      node.offset = #cast(u32, used)
+      used += name.len
+    }
+    _ = slice.copy(tree.names[..], repacked[..used])
+    tree.names_used = used
   }
-  _ = slice.copy(tree.names[..], repacked[..used])
-  tree.names_used = used
 }
 // List a directory's entries below `parent` (node 0 for the root),
 // directories first, and insert them after it.
@@ -219,61 +222,61 @@ fn tree_expand(app: *App, parent: usize) {
     return
   }
   defer fs.close_directory(&opened)
-  fresh_mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, fresh_mark)
-  fresh := mem.push_array<TreeNode>(app.scratch, 2048)
-  count: usize = 0
-  for {
-    entry := fs.next_entry(&opened) catch {
-      break
+  region {
+    fresh := #alloc([]TreeNode, 2048)
+    count: usize = 0
+    for {
+      entry := fs.next_entry(&opened) catch {
+        break
+      }
+      if opened.ended { break }
+      name := entry.name
+      if buffer.equal(name, ".git") || buffer.equal(name, ".jj") || name.len >= 512 || !valid_leaf(name) || !utf8.valid(name) {
+        continue
+      }
+      if count == fresh.len || tree.count + count >= TreeCapacity || tree.names_used + name.len > TreeNameCapacity {
+        tree.limited = true
+        break
+      }
+      is_directory := entry.kind == .Directory
+      // Symlinks and unknown kinds: ask the file itself.
+      if entry.kind == .Symlink || entry.kind == .Unknown {
+        child: [4096]u8
+        used := copy_text(child[..], directory)
+        add_text(child[..], &used, "/")
+        add_text(child[..], &used, name)
+        info := files.metadata(child[..used]) catch fs.Metadata{}
+        is_directory = (info.mode & 61440) == 16384
+      }
+      parent_idx: u16 = 0
+      if nested {
+        parent_idx = #cast(u16, parent)
+      }
+      offset := tree.names_used
+      tree.names_used += copy_text(tree.names[offset..], name)
+      fresh[count] = TreeNode{ offset: #cast(u32, offset), length: #cast(u16, name.len), depth: depth, parent: parent_idx, directory: is_directory }
+      count += 1
     }
-    if opened.ended { break }
-    name := entry.name
-    if buffer.equal(name, ".git") || buffer.equal(name, ".jj") || name.len >= 512 || !valid_leaf(name) || !utf8.valid(name) {
-      continue
-    }
-    if count == fresh.len || tree.count + count >= TreeCapacity || tree.names_used + name.len > TreeNameCapacity {
-      tree.limited = true
-      break
-    }
-    is_directory := entry.kind == .Directory
-    // Symlinks and unknown kinds: ask the file itself.
-    if entry.kind == .Symlink || entry.kind == .Unknown {
-      child: [4096]u8
-      used := copy_text(child[..], directory)
-      add_text(child[..], &used, "/")
-      add_text(child[..], &used, name)
-      info := files.metadata(child[..used]) catch fs.Metadata{}
-      is_directory = (info.mode & 61440) == 16384
-    }
-    parent_idx: u16 = 0
+    tree_sort(tree, fresh[..count])
+    at: usize = 0
     if nested {
-      parent_idx = #cast(u16, parent)
+      at = parent + 1
+      tree.nodes[parent].expanded = true
     }
-    offset := tree.names_used
-    tree.names_used += copy_text(tree.names[offset..], name)
-    fresh[count] = TreeNode{ offset: #cast(u32, offset), length: #cast(u16, name.len), depth: depth, parent: parent_idx, directory: is_directory }
-    count += 1
-  }
-  tree_sort(tree, fresh[..count])
-  at: usize = 0
-  if nested {
-    at = parent + 1
-    tree.nodes[parent].expanded = true
-  }
-  old_count := tree.count
-  _ = slice.move(tree.nodes[at + count..], tree.nodes[at..old_count])
-  for k in at + count..old_count + count {
-    if tree.nodes[k].parent >= at {
-      tree.nodes[k].parent += #cast(u16, count)
+    old_count := tree.count
+    _ = slice.move(tree.nodes[at + count..], tree.nodes[at..old_count])
+    for k in at + count..old_count + count {
+      if tree.nodes[k].parent >= at {
+        tree.nodes[k].parent += #cast(u16, count)
+      }
     }
+    _ = slice.copy(tree.nodes[at..], fresh[..count])
+    tree.watch_dirty = true
+    if nested && tree.selected >= at && tree.selected < old_count {
+      tree.selected += count
+    }
+    tree.count = old_count + count
   }
-  _ = slice.copy(tree.nodes[at..], fresh[..count])
-  tree.watch_dirty = true
-  if nested && tree.selected >= at && tree.selected < old_count {
-    tree.selected += count
-  }
-  tree.count = old_count + count
 }
 fn tree_subtree_end(tree: *const TreeState, index: usize) usize {
   end := index + 1
@@ -306,62 +309,62 @@ fn tree_collapse(tree: *TreeState, index: usize) {
 fn tree_reload(app: *App) {
   tree := &app.tree
   if !tree_storage_ensure(tree) { return }
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  remembered := mem.push_bytes(app.scratch, 131072)
-  remembered_used: usize = 0
-  selected: [4096]u8
-  selected_length: usize = 0
-  if tree.selected < tree.count {
-    selected_length = copy_text(selected[..], tree_relative(tree, tree.selected, selected[..]))
-  }
-  if tree.loaded {
-    for index in 0..tree.count {
-      if tree.nodes[index].expanded {
+  region {
+    remembered := #alloc([]u8, 131072)
+    remembered_used: usize = 0
+    selected: [4096]u8
+    selected_length: usize = 0
+    if tree.selected < tree.count {
+      selected_length = copy_text(selected[..], tree_relative(tree, tree.selected, selected[..]))
+    }
+    if tree.loaded {
+      for index in 0..tree.count {
+        if tree.nodes[index].expanded {
+          relative: [4096]u8
+          path := tree_relative(tree, index, relative[..])
+          if remembered_used + path.len + 1 <= remembered.len {
+            remembered_used += copy_text(remembered[remembered_used..], path)
+            remembered[remembered_used] = 0
+            remembered_used += 1
+          }
+        }
+      }
+    }
+    tree.count = 0
+    tree.names_used = 0
+    tree.selected = 0
+    tree.limited = false
+    tree.loaded = true
+    tree.stale = false
+    root := tree.root[..tree.root_length]
+    leaf := path_leaf_start(root)
+    tree.names_used = copy_text(tree.names[..], root[leaf..])
+    tree.nodes[0] = TreeNode{ offset: 0, length: #cast(u16, tree.names_used), depth: 0, directory: true }
+    tree.count = 1
+    tree_expand(app, 0)
+    index: usize = 1
+    for index < tree.count {
+      if tree.nodes[index].directory {
         relative: [4096]u8
         path := tree_relative(tree, index, relative[..])
-        if remembered_used + path.len + 1 <= remembered.len {
-          remembered_used += copy_text(remembered[remembered_used..], path)
-          remembered[remembered_used] = 0
-          remembered_used += 1
+        at: usize = 0
+        for at < remembered_used {
+          end := at
+          for remembered[end] != 0 {
+            end += 1
+          }
+          if buffer.equal(remembered[at..end], path) {
+            tree_expand(app, index)
+            break
+          }
+          at = end + 1
         }
       }
+      index += 1
     }
-  }
-  tree.count = 0
-  tree.names_used = 0
-  tree.selected = 0
-  tree.limited = false
-  tree.loaded = true
-  tree.stale = false
-  root := tree.root[..tree.root_length]
-  leaf := path_leaf_start(root)
-  tree.names_used = copy_text(tree.names[..], root[leaf..])
-  tree.nodes[0] = TreeNode{ offset: 0, length: #cast(u16, tree.names_used), depth: 0, directory: true }
-  tree.count = 1
-  tree_expand(app, 0)
-  index: usize = 1
-  for index < tree.count {
-    if tree.nodes[index].directory {
-      relative: [4096]u8
-      path := tree_relative(tree, index, relative[..])
-      at: usize = 0
-      for at < remembered_used {
-        end := at
-        for remembered[end] != 0 {
-          end += 1
-        }
-        if buffer.equal(remembered[at..end], path) {
-          tree_expand(app, index)
-          break
-        }
-        at = end + 1
-      }
+    if selected_length > 0 {
+      _ = tree_reveal_relative(app, selected[..selected_length])
     }
-    index += 1
-  }
-  if selected_length > 0 {
-    _ = tree_reveal_relative(app, selected[..selected_length])
   }
 }
 // Expand down to a path below the root and select it. False when absent.
@@ -671,14 +674,11 @@ fn tree_watch_release(app: *App) {
 }
 fn tree_release(app: *App) {
   tree_watch_release(app)
-  if app.tree.storage != nil {
-    arena_owner.release(app.tree.storage)
-    app.tree.storage = nil
-  }
   app.tree.nodes = app.tree.nodes[..0]
   app.tree.names = app.tree.names[..0]
   app.tree.count = 0
   app.tree.names_used = 0
+  slab_release(&app.tree.storage)
 }
 // After a file action: reload and select what it produced.
 fn tree_after_file_op(app: *App, selected: []const u8) {

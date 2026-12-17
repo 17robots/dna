@@ -123,7 +123,7 @@ def main():
         work = Path(temporary)
         stage = work / 'stage'
         stage.mkdir()
-        for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+        for module in ('filesystem', 'host', 'cstring'):
             shutil.copytree(ROOT / 'src' / module, stage / module)
         # Compile the exact production filesystem adapter, not an ACL mock.
         (stage / 'main.dyn').write_text(SOURCE, encoding='utf-8')

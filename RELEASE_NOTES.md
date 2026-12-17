@@ -1,3 +1,27 @@
+# DNA 0.1.0-preview.42
+
+Experimental preview built with the published Dyn **0.1.0-preview.78** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.42`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 41
+
+- **Dyn preview 78 & `kit v0.11.0`:** Pinned Dyn `0.1.0-preview.78` (verified
+  platform checksums in `mise.toml`) and updated `kit` to `v0.11.0` in
+  `dyn.dcf` / `dyn.lock`.
+- **Removed `src/owned_arena` & completed native regions migration:** Deleted
+  the custom `src/owned_arena/` allocator module and migrated all remaining
+  editor, buffer, workspace, explorer, picker, dialog, LSP, TUI, and test
+  storage sites onto Dyn's built-in `region`, `region(small_pages: true)`,
+  `#try_alloc`, `#take`, and `#clear` primitives.
+
+## Verification
+
+- `just fmt-check`, `just check-targets` (all 12 targets), `python3 tests/site.py`,
+  `just test`, Windows cross-object tests (`frontend_windows.py`,
+  `installer_windows.py`), and `just smoke`: pass with Dyn `0.1.0-preview.78`.
+
 # DNA 0.1.0-preview.41
 
 Experimental preview built with the published Dyn **0.1.0-preview.77** compiler,

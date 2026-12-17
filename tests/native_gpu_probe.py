@@ -9,7 +9,7 @@ import private_display  # hides the desktop display; see tests/private_display.p
 HELPER=r'''
 native_probe_framebuffer:u32
 native_probe_texture:u32
-native_probe_owner:*mem.Arena
+native_probe_owner:*NativeOwner=nil
 native_probe_buffer:[]u8
 native_probe_width:i32
 native_probe_height:i32
@@ -50,9 +50,17 @@ fn native_probe_pixels()[]const u8 {
  if !native_probe_resize() || !native_present.gpu_flush(&native_gui.gpu) {#panic("GPU probe flush")}
  size:=#cast(usize,native_gui.surface.width)*#cast(usize,native_gui.surface.height)*4
  if native_probe_buffer.len!=size {
-  if native_probe_owner==nil {native_probe_owner=mem.arena_alloc(65536)}
-  else {mem.arena_reset(native_probe_owner)}
-  native_probe_buffer=mem.push_bytes(native_probe_owner,size)
+  native_owner_release(&native_probe_owner)
+  box:region
+  owner:*NativeOwner=nil
+  buf:[]u8
+  in box {
+   owner=#alloc(NativeOwner)
+   buf=#alloc([]u8,size)
+  }
+  owner.mem=#take(&box)
+  native_probe_owner=owner
+  native_probe_buffer=buf
  }
  api:=&native_gui.gpu.api
  api.pixel_store_i(3333,1)
@@ -76,8 +84,7 @@ fn native_probe_destroy() {
   remove(1,&native_probe_framebuffer)
   native_gui.gpu.api.delete_textures(1,&native_probe_texture)
  }
- mem.arena_release(native_probe_owner)
- native_probe_owner=nil
+ native_owner_release(&native_probe_owner)
  native_probe_framebuffer=0
  native_probe_texture=0
  native_probe_width=0

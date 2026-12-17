@@ -24,7 +24,7 @@ fn recovery_delay(app: *const App) u64 {
   }
   return base * steps
 }
-struct RestoredDocument { arena: *mem.Arena, document: *buffer.Document, colors: []u8, stamp: fs.Metadata }
+struct RestoredDocument { slab: RegionSlab, document: *buffer.Document, colors: []u8, stamp: fs.Metadata }
 
 extern fn recovery_open "dna_recovery_open"(directory: *const u8) rawptr
 extern fn recovery_submit "dna_recovery_submit"(recovery: rawptr, bytes: *const u8, length: usize) i32
@@ -51,14 +51,10 @@ const RecoveryRecordLimit: usize = 4294967295
 const RecoveryPatchLimit: usize = 4026531840
 // Edited regions above this are recorded as pieces rather than one patch.
 const RecoveryPiecesMinimum: usize = 1048576
-fn recovery_pieces(saved: *workspace.SavedBuffer, state: *workspace.State, doc: *const buffer.Document) bool {
-  if state.patches == nil {
-    state.patches = mem.arena_alloc(RecoveryPatchLimit + 268435456)
-  }
-  list := buffer.saved_pieces(doc, state.patches, RecoveryPatchLimit)
+fn recovery_pieces_in_region(saved: *workspace.SavedBuffer, doc: *const buffer.Document) bool in region {
+  list := buffer.saved_pieces(doc, RecoveryPatchLimit)
   if !list.valid { return false }
-  if mem.arena_room(state.patches) < list.pieces.len * 24 + 1 { return false }
-  encoded := mem.push_bytes(state.patches, list.pieces.len * 24 + 1)[..list.pieces.len * 24]
+  encoded := (#try_alloc([]u8, list.pieces.len * 24 + 1) catch { return false })[..list.pieces.len * 24]
   for piece, index in list.pieces {
     kind: usize = 0
     if piece.literal {
@@ -75,6 +71,11 @@ fn recovery_pieces(saved: *workspace.SavedBuffer, state: *workspace.State, doc: 
   saved.pieces = encoded
   saved.patch = list.literals
   return true
+}
+fn recovery_pieces(saved: *workspace.SavedBuffer, state: *workspace.State, doc: *const buffer.Document) bool {
+  in state.patches {
+    return recovery_pieces_in_region(saved, doc)
+  }
 }
 fn recovery_patch(saved: *workspace.SavedBuffer, state: *workspace.State, slot: *Slot) bool {
   doc := slot.document
@@ -102,20 +103,20 @@ fn recovery_patch(saved: *workspace.SavedBuffer, state: *workspace.State, slot: 
 }
 fn recovery_apply_pieces(doc: *buffer.Document, saved: *const workspace.SavedBuffer) bool {
   count := saved.pieces.len / 24
-  arena := arena_owner.create(count * #sizeof(buffer.Piece) + 64)
-  defer arena_owner.release(arena)
-  pieces := #slice((#cast(*buffer.Piece, &mem.push_bytes(arena, count * #sizeof(buffer.Piece) + 16)[0])), count)
-  for index in 0..count {
-    words: [3]usize
-    for word in 0..3 {
-      for byte in 0..8 {
-        words[word] |= #cast(usize, saved.pieces[index * 24 + word * 8 + byte]) << (byte * 8)
+  region {
+    pieces := #alloc([]buffer.Piece, count)
+    for index in 0..count {
+      words: [3]usize
+      for word in 0..3 {
+        for byte in 0..8 {
+          words[word] |= #cast(usize, saved.pieces[index * 24 + word * 8 + byte]) << (byte * 8)
+        }
       }
+      if words[0] > 1 { return false }
+      pieces[index] = buffer.Piece{ literal: words[0] == 1, offset: words[1], length: words[2] }
     }
-    if words[0] > 1 { return false }
-    pieces[index] = buffer.Piece{ literal: words[0] == 1, offset: words[1], length: words[2] }
+    if !buffer.apply_pieces(doc, pieces, saved.patch) { return false }
   }
-  if !buffer.apply_pieces(doc, pieces, saved.patch) { return false }
   buffer.checkpoint(doc)
   return true
 }
@@ -189,44 +190,43 @@ fn session_save(app: *App, argument: []const u8) bool {
   defer workspace.release(&state)
   if !session_capture(app, &state, false) { return false }
   snapshot_size := workspace.encoded_size(&state)
-  allocated := arena_owner.try_create(snapshot_size)
-  if allocated == nil {
-    notice(app, "Could not allocate a session snapshot. Workspace unchanged.")
-    return false
-  }
-  defer arena_owner.release(allocated)
-  bytes := mem.push_bytes(allocated, snapshot_size)
-  length := workspace.encode(&state, bytes)
-  for slot in app.documents.slots {
-    if slot.document != nil {
-      buffer.release_views(slot.document)
+  region {
+    bytes := #try_alloc([]u8, snapshot_size) catch {
+      notice(app, "Could not allocate a session snapshot. Workspace unchanged.")
+      return false
     }
-  }
-  if length == 0 {
-    notice(app, "Session exceeds snapshot capacity.")
-    return false
-  }
-  temporary: [4096]u8
-  used := copy_text(temporary[..], path)
-  add_text(temporary[..], &used, ".tmp")
-  // Session text must never sit in a temporary readable by others.
-  created := fs.create_private(#cast(str, temporary[..used])) catch {
-    notice(app, "Cannot create session snapshot. Ensure its parent directory exists and no .tmp file remains.")
-    return false
-  }
-  tx := fs.AtomicFile{ file: created, destination: #cast(str, path), temporary: #cast(str, temporary[..used]), active: true }
-  defer fs.atomic_abort(&tx)
-  fs.set_permissions(&tx.file, 384) catch {
-    notice(app, "Session write failed.")
-    return false
-  }
-  fs.write(&tx.file, bytes[..length]) catch {
-    notice(app, "Session write failed.")
-    return false
-  }
-  fs.atomic_commit(&tx) catch {
-    notice(app, "Session write failed.")
-    return false
+    length := workspace.encode(&state, bytes)
+    for slot in app.documents.slots {
+      if slot.document != nil {
+        buffer.release_views(slot.document)
+      }
+    }
+    if length == 0 {
+      notice(app, "Session exceeds snapshot capacity.")
+      return false
+    }
+    temporary: [4096]u8
+    used := copy_text(temporary[..], path)
+    add_text(temporary[..], &used, ".tmp")
+    // Session text must never sit in a temporary readable by others.
+    created := fs.create_private(#cast(str, temporary[..used])) catch {
+      notice(app, "Cannot create session snapshot. Ensure its parent directory exists and no .tmp file remains.")
+      return false
+    }
+    tx := fs.AtomicFile{ file: created, destination: #cast(str, path), temporary: #cast(str, temporary[..used]), active: true }
+    defer fs.atomic_abort(&tx)
+    fs.set_permissions(&tx.file, 384) catch {
+      notice(app, "Session write failed.")
+      return false
+    }
+    fs.write(&tx.file, bytes[..length]) catch {
+      notice(app, "Session write failed.")
+      return false
+    }
+    fs.atomic_commit(&tx) catch {
+      notice(app, "Session write failed.")
+      return false
+    }
   }
   notice(app, "Session saved, including unsaved text, filetypes, splits, and cursor positions.")
   return true
@@ -269,17 +269,10 @@ fn session_restore(app: *App, argument: []const u8) bool {
     if count > #cast(usize, -1) / #sizeof(RestoredDocument) || count > #cast(u64, -1) - app.documents.next_identity {
       return false
     }
-    metadata := arena_owner.try_create(count * #sizeof(RestoredDocument) + #alignof(RestoredDocument))
-    if metadata == nil {
+    restored := #try_alloc([]RestoredDocument, count) catch {
       notice(app, "Could not allocate restored buffer metadata. Workspace unchanged.")
       return false
     }
-    defer arena_owner.release(metadata)
-    if mem.arena_room(metadata) < count * #sizeof(RestoredDocument) + #alignof(RestoredDocument) {
-      notice(app, "Could not initialize restored metadata. Workspace unchanged.")
-      return false
-    }
-    restored := mem.push_array<RestoredDocument>(metadata, count)
     committed := false
     defer {
       if !committed {
@@ -289,20 +282,17 @@ fn session_restore(app: *App, argument: []const u8) bool {
     for index in 0..count {
       saved := workspace.buffer_at(&state, index)
       if saved.used {
-        memory := arena_owner.try_create(#sizeof(buffer.Document) + 64)
-        if memory == nil {
+        box := region(small_pages: true)
+        doc: *buffer.Document = nil
+        in box {
+          doc = buffer.try_allocate()
+        }
+        if doc == nil {
           notice(app, "Could not allocate a restored buffer. Workspace unchanged.")
           return false
         }
-        host.small_pages(memory.data)
-        restored[index].arena = memory
-        memory = nil
-        restored[index].document = buffer.try_allocate(restored[index].arena)
-        if restored[index].document == nil {
-          notice(app, "Could not initialize a restored buffer. Workspace unchanged.")
-          return false
-        }
-        doc := restored[index].document
+        restored[index].slab.mem = #take(&box)
+        restored[index].document = doc
         if saved.reload {
           // Read (or map) the file straight into storage the document adopts.
           disk := files.read_document(saved.path)
@@ -383,11 +373,11 @@ fn session_restore(app: *App, argument: []const u8) bool {
       }
       document_lifecycle_changed(app, index)
       current.document = nil
-      current.arena = nil
+      slab_release(&current.doc_slab)
       if index < count {
         current.document = restored[index].document
-        current.arena = restored[index].arena
-        restored[index].arena = nil
+        current.doc_slab.mem = #take(&restored[index].slab.mem)
+        restored[index].document = nil
       }
       current.file.length = 0
       current.file.recovery_owned = false
@@ -407,7 +397,6 @@ fn session_restore(app: *App, argument: []const u8) bool {
           current.arena_born = render_clock()
         }
         allocation_record(app, "document", #sizeof(buffer.Document) + 64, current.arena_born, false)
-        current.colors_arena = nil
         current.colors = current.colors[..0]
         current.file.stamp = restored[index].stamp
         current.disk_changed = false
@@ -470,12 +459,10 @@ fn session_restore(app: *App, argument: []const u8) bool {
 }
 fn cleanup_restored(documents: []RestoredDocument) {
   for index in 0..documents.len {
-    if documents[index].arena != nil {
-      if documents[index].document != nil {
-        buffer.release(documents[index].document)
-      }
-      arena_owner.release(documents[index].arena)
-      documents[index].arena = nil
+    if documents[index].document != nil {
+      buffer.release(documents[index].document)
+      documents[index].document = nil
+      slab_release(&documents[index].slab)
     }
   }
 }
@@ -518,31 +505,33 @@ fn recovery_tick(app: *App) {
   work := &app.operations.recovery_encode
   if !work_acquire(app, work, snapshot_size, "recovery_encode") { return }
   defer work_finish(app, work, "recovery_encode")
-  bytes := mem.push_bytes(work.arena, snapshot_size)
-  encode_started := operation_begin(app)
-  encoded_length := workspace.encode(&state, bytes)
-  for slot in app.documents.slots {
-    if slot.document != nil {
-      buffer.release_views(slot.document)
+  in work.slab.mem {
+    bytes := #alloc([]u8, snapshot_size)
+    encode_started := operation_begin(app)
+    encoded_length := workspace.encode(&state, bytes)
+    for slot in app.documents.slots {
+      if slot.document != nil {
+        buffer.release_views(slot.document)
+      }
     }
-  }
-  app.recovery.last_size = encoded_length
-  operation_end(app, "recovery_encode", encode_started)
-  copy_started := operation_begin(app)
-  submitted: i32 = 0
-  if encoded_length > 0 {
-    submitted = recovery_submit(app.recovery.worker, &bytes[0], encoded_length)
-  }
-  operation_end(app, "recovery_submit", copy_started)
-  if submitted != 0 {
-    operation_bytes(app, "recovery_worker_copy", encoded_length)
-  }
-  if encoded_length > 0 && submitted != 0 {
-    app.recovery.ready = true
-    app.recovery.view = app.view.revision
-    app.recovery.active = app.documents.active
-    app.recovery.project_length = copy_text(app.recovery.project[..], app.workspace.project[..app.workspace.project_length])
-    app.recovery.generation = app.documents.generation
+    app.recovery.last_size = encoded_length
+    operation_end(app, "recovery_encode", encode_started)
+    copy_started := operation_begin(app)
+    submitted: i32 = 0
+    if encoded_length > 0 {
+      submitted = recovery_submit(app.recovery.worker, &bytes[0], encoded_length)
+    }
+    operation_end(app, "recovery_submit", copy_started)
+    if submitted != 0 {
+      operation_bytes(app, "recovery_worker_copy", encoded_length)
+    }
+    if encoded_length > 0 && submitted != 0 {
+      app.recovery.ready = true
+      app.recovery.view = app.view.revision
+      app.recovery.active = app.documents.active
+      app.recovery.project_length = copy_text(app.recovery.project[..], app.workspace.project[..app.workspace.project_length])
+      app.recovery.generation = app.documents.generation
+    }
   }
 }
 

@@ -223,7 +223,7 @@ def main():
         work = Path(temporary)
         stage = work / 'stage'
         stage.mkdir()
-        for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+        for module in ('filesystem', 'host', 'cstring'):
             shutil.copytree(ROOT / 'src' / module, stage / module)
         for source in ('process_windows.dyn', 'process_common.dyn', 'rec_io_windows.dyn'):
             shutil.copyfile(ROOT / 'src/native/dyn' / source, stage / source)

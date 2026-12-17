@@ -656,111 +656,117 @@ fn comment_toggle(app: *App) {
   line_count := last - first + 1
   // Batch all line comment edits into one buffer.replace (1 rope edit + 1 undo step).
   out_cap := region_len + line_count * (token.len + 1) + 64
-  src_arena := arena_owner.try_create(region_len + 64)
-  out_arena := arena_owner.try_create(out_cap)
-  if src_arena != nil && out_arena != nil {
-    defer arena_owner.release(src_arena)
-    defer arena_owner.release(out_arena)
-    src := mem.push_bytes(src_arena, region_len)
-    if region_len > 0 {
-      buffer.copy_range(doc, region_start, region_end, src)
+  region {
+    src_ok := true
+    src := #try_alloc([]u8, region_len) catch {
+      src_ok = false
+      empty_src: []u8
+      break empty_src
     }
-    // Pass 1: comment unless every non-blank line is already commented.
-    commented := true
-    pos: usize = 0
-    for pos <= region_len {
-      nl := buffer.find_byte_in(src, pos, 10)
-      if nl > region_len {
-        nl = region_len
+    out_ok := false
+    out: []u8
+    if src_ok {
+      out_ok = true
+      out = #try_alloc([]u8, out_cap) catch {
+        out_ok = false
+        empty_out: []u8
+        break empty_out
       }
-      ws := pos
-      for ws < nl && (src[ws] == ' ' || src[ws] == 9) {
-        ws += 1
+    }
+    if src_ok && out_ok {
+      if region_len > 0 {
+        buffer.copy_range(doc, region_start, region_end, src)
       }
-      is_blank := ws == nl || (ws + 1 == nl && src[ws] == 13)
-      if !is_blank {
-        if ws + token.len > nl || !buffer.equal(src[ws..ws + token.len], token) {
-          commented = false
+      // Pass 1: comment unless every non-blank line is already commented.
+      commented := true
+      pos: usize = 0
+      for pos <= region_len {
+        nl := buffer.find_byte_in(src, pos, 10)
+        if nl > region_len {
+          nl = region_len
+        }
+        ws := pos
+        for ws < nl && (src[ws] == ' ' || src[ws] == 9) {
+          ws += 1
+        }
+        is_blank := ws == nl || (ws + 1 == nl && src[ws] == 13)
+        if !is_blank {
+          if ws + token.len > nl || !buffer.equal(src[ws..ws + token.len], token) {
+            commented = false
+            break
+          }
+        }
+        if nl == region_len { break }
+        pos = nl + 1
+      }
+      // Pass 2: build transformed region in one linear sweep.
+      used: usize = 0
+      pos = 0
+      for pos <= region_len {
+        nl := buffer.find_byte_in(src, pos, 10)
+        has_nl := nl < region_len
+        if !has_nl {
+          nl = region_len
+        }
+        ws := pos
+        for ws < nl && (src[ws] == ' ' || src[ws] == 9) {
+          ws += 1
+        }
+        is_blank := ws == nl || (ws + 1 == nl && src[ws] == 13)
+        if is_blank {
+          if nl > pos {
+            _ = slice.copy(out[used..used + (nl - pos)], src[pos..nl])
+            used += nl - pos
+          }
+        } else if commented {
+          if ws > pos {
+            _ = slice.copy(out[used..used + (ws - pos)], src[pos..ws])
+            used += ws - pos
+          }
+          skip := ws + token.len
+          if skip < nl && src[skip] == ' ' {
+            skip += 1
+          }
+          if nl > skip {
+            _ = slice.copy(out[used..used + (nl - skip)], src[skip..nl])
+            used += nl - skip
+          }
+        } else {
+          if ws > pos {
+            _ = slice.copy(out[used..used + (ws - pos)], src[pos..ws])
+            used += ws - pos
+          }
+          _ = slice.copy(out[used..used + token.len], token)
+          used += token.len
+          out[used] = ' '
+          used += 1
+          if nl > ws {
+            _ = slice.copy(out[used..used + (nl - ws)], src[ws..nl])
+            used += nl - ws
+          }
+        }
+        if has_nl {
+          out[used] = 10
+          used += 1
+          pos = nl + 1
+        } else {
           break
         }
       }
-      if nl == region_len { break }
-      pos = nl + 1
+      doc.secondary.count = 0
+      buffer.checkpoint(doc)
+      doc.anchor = region_start
+      doc.cursor = region_end
+      if !buffer.replace(doc, out[..used]) {
+        notice(app, "Commenting exceeds document capacity.")
+      }
+      buffer.checkpoint(doc)
+      first_start := buffer.row_start(doc, first)
+      last_end := buffer.line_end(doc, buffer.row_start(doc, last))
+      doc.anchor = first_start
+      doc.cursor = last_end
+      return
     }
-    // Pass 2: build transformed region in one linear sweep.
-    out := mem.push_bytes(out_arena, out_cap)
-    used: usize = 0
-    pos = 0
-    for pos <= region_len {
-      nl := buffer.find_byte_in(src, pos, 10)
-      has_nl := nl < region_len
-      if !has_nl {
-        nl = region_len
-      }
-      ws := pos
-      for ws < nl && (src[ws] == ' ' || src[ws] == 9) {
-        ws += 1
-      }
-      is_blank := ws == nl || (ws + 1 == nl && src[ws] == 13)
-      if is_blank {
-        if nl > pos {
-          _ = slice.copy(out[used..used + (nl - pos)], src[pos..nl])
-          used += nl - pos
-        }
-      } else if commented {
-        if ws > pos {
-          _ = slice.copy(out[used..used + (ws - pos)], src[pos..ws])
-          used += ws - pos
-        }
-        skip := ws + token.len
-        if skip < nl && src[skip] == ' ' {
-          skip += 1
-        }
-        if nl > skip {
-          _ = slice.copy(out[used..used + (nl - skip)], src[skip..nl])
-          used += nl - skip
-        }
-      } else {
-        if ws > pos {
-          _ = slice.copy(out[used..used + (ws - pos)], src[pos..ws])
-          used += ws - pos
-        }
-        _ = slice.copy(out[used..used + token.len], token)
-        used += token.len
-        out[used] = ' '
-        used += 1
-        if nl > ws {
-          _ = slice.copy(out[used..used + (nl - ws)], src[ws..nl])
-          used += nl - ws
-        }
-      }
-      if has_nl {
-        out[used] = 10
-        used += 1
-        pos = nl + 1
-      } else {
-        break
-      }
-    }
-    doc.secondary.count = 0
-    buffer.checkpoint(doc)
-    doc.anchor = region_start
-    doc.cursor = region_end
-    if !buffer.replace(doc, out[..used]) {
-      notice(app, "Commenting exceeds document capacity.")
-    }
-    buffer.checkpoint(doc)
-    first_start := buffer.row_start(doc, first)
-    last_end := buffer.line_end(doc, buffer.row_start(doc, last))
-    doc.anchor = first_start
-    doc.cursor = last_end
-    return
-  }
-  if src_arena != nil {
-    arena_owner.release(src_arena)
-  }
-  if out_arena != nil {
-    arena_owner.release(out_arena)
   }
   // Fallback for ranges exceeding allocation budget.
   commented := true
@@ -958,38 +964,52 @@ fn shell_command(app: *App, mode: u8, command: []const u8) {
       break
     }
     alloc_size := #cast(usize, out_need) + 1
-    reserved := arena_owner.try_create(alloc_size + 64)
-    if reserved == nil {
-      job_close(job)
-      notice(app, "Out of memory for shell command output.")
-      break
+    pipe_ok := true
+    pipe_length: usize = 0
+    region {
+      alloc_ok := true
+      output := #try_alloc([]u8, alloc_size) catch {
+        alloc_ok = false
+        empty_out: []u8
+        break empty_out
+      }
+      if !alloc_ok {
+        job_close(job)
+        notice(app, "Out of memory for shell command output.")
+        pipe_ok = false
+      } else {
+        length := job_output(job, &output[0], alloc_size)
+        job_close(job)
+        if !buffer.valid(output[..length]) {
+          notice(app, "Shell command produced invalid text.")
+          pipe_ok = false
+        } else {
+          // :pipe replaces the selection; the output commands insert beside it.
+          at := low
+          end := high
+          if mode == 2 {
+            end = low
+          } else if mode == 3 {
+            at = high
+          }
+          if !buffer.replace_range(doc, at, end, output[..length], &selections) {
+            notice(app, "Shell output exceeds document capacity.")
+            pipe_ok = false
+          } else {
+            pipe_length = length
+          }
+        }
+      }
     }
-    output := mem.push_bytes(reserved, alloc_size)
-    length := job_output(job, &output[0], alloc_size)
-    job_close(job)
-    if !buffer.valid(output[..length]) {
-      arena_owner.release(reserved)
-      notice(app, "Shell command produced invalid text.")
-      break
-    }
-    // :pipe replaces the selection; the output commands insert beside it.
+    if !pipe_ok { break }
     at := low
-    end := high
-    if mode == 2 {
-      end = low
-    } else if mode == 3 {
+    if mode == 3 {
       at = high
     }
-    ok := buffer.replace_range(doc, at, end, output[..length], &selections)
-    arena_owner.release(reserved)
-    if !ok {
-      notice(app, "Shell output exceeds document capacity.")
-      break
-    }
     if mode == 0 {
-      selections.items[index] = buffer.Selection{ anchor: at, cursor: at + length }
+      selections.items[index] = buffer.Selection{ anchor: at, cursor: at + pipe_length }
     } else if mode == 2 {
-      selections.items[index] = buffer.Selection{ anchor: low + length, cursor: high + length }
+      selections.items[index] = buffer.Selection{ anchor: low + pipe_length, cursor: high + pipe_length }
     } else {
       selections.items[index] = buffer.Selection{ anchor: low, cursor: high }
     }

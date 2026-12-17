@@ -1,7 +1,7 @@
 struct DirectoryState {
   path: [4096]u8,
   length: usize,
-  entries_arena: *mem.Arena,
+  entries_slab: RegionSlab,
   entries: []Entry,
   count: usize,
   selected: usize,
@@ -11,11 +11,11 @@ enum FileAction { Create, CreateDirectory, Rename, Trash }
 
 struct FileEdit { kind: FileAction, name: [512]u8, original, length: usize }
 struct Explorer {
-  arena: *mem.Arena,
+  doc_slab: RegionSlab,
   path: [4096]u8,
   context: ExplorerContext,
   document: *buffer.Document,
-  vim_arena: *mem.Arena,
+  vim_slab: RegionSlab,
   vim: *VimState,
   insert: bool,
   extend: bool,
@@ -24,7 +24,7 @@ struct Explorer {
   quit_after_discard: bool,
   scroll_x: f32,
   scroll_y: f32,
-  edits_arena: *mem.Arena,
+  edits_slab: RegionSlab,
   edits: []FileEdit,
   root_inode: u64,
   plan_revision: u64,
@@ -40,10 +40,10 @@ struct Explorer {
 
 fn explorer_vim_ensure(app: *App) *VimState {
   if app.explorer.vim != nil { return app.explorer.vim }
-  allocated := arena_owner.create(#sizeof(VimState) + 64)
-  host.small_pages(allocated.data)
-  app.explorer.vim_arena = allocated
-  app.explorer.vim = mem.push<VimState>(allocated)
+  app.explorer.vim_slab.mem = region(small_pages: true)
+  in app.explorer.vim_slab.mem {
+    app.explorer.vim = #alloc(VimState)
+  }
   app.explorer.vim.* = VimState{}
   return app.explorer.vim
 }
@@ -61,18 +61,15 @@ fn directory_entries_reserve(app: *App, need: usize) bool {
   if cap > buffer.RowAnchorLimit {
     cap = buffer.RowAnchorLimit
   }
-  allocated := arena_owner.try_create(cap * #sizeof(Entry) + 64)
-  if allocated == nil { return false }
-  host.small_pages(allocated.data)
-  raw := mem.push_bytes(allocated, cap * #sizeof(Entry))
-  next := #slice(#cast(*Entry, &raw[0]), cap)
+  box := region(small_pages: true)
+  next: []Entry
+  in box {
+    next = #try_alloc([]Entry, cap) catch { return false }
+  }
   if app.directory_state.count > 0 && app.directory_state.entries.len > 0 {
     _ = slice.copy(next[..app.directory_state.count], app.directory_state.entries[..app.directory_state.count])
   }
-  if app.directory_state.entries_arena != nil {
-    arena_owner.release(app.directory_state.entries_arena)
-  }
-  app.directory_state.entries_arena = allocated
+  app.directory_state.entries_slab.mem = #take(&box)
   app.directory_state.entries = next
   return true
 }
@@ -94,23 +91,19 @@ fn explorer_edits_ensure(app: *App, need: usize) bool {
   if cap > buffer.RowAnchorLimit {
     cap = buffer.RowAnchorLimit
   }
-  allocated := arena_owner.try_create(cap * #sizeof(FileEdit) + 64)
-  if allocated == nil { return false }
-  host.small_pages(allocated.data)
-  raw := mem.push_bytes(allocated, cap * #sizeof(FileEdit))
-  next := #slice(#cast(*FileEdit, &raw[0]), cap)
+  box := region(small_pages: true)
+  next: []FileEdit
+  in box {
+    next = #try_alloc([]FileEdit, cap) catch { return false }
+  }
   if app.explorer.edit_count > 0 && app.explorer.edits.len > 0 {
     _ = slice.copy(next[..app.explorer.edit_count], app.explorer.edits[..app.explorer.edit_count])
   }
-  if app.explorer.vim_arena != nil {
-    arena_owner.release(app.explorer.vim_arena)
-    app.explorer.vim_arena = nil
+  if app.explorer.vim != nil {
     app.explorer.vim = nil
+    slab_release(&app.explorer.vim_slab)
   }
-  if app.explorer.edits_arena != nil {
-    arena_owner.release(app.explorer.edits_arena)
-  }
-  app.explorer.edits_arena = allocated
+  app.explorer.edits_slab.mem = #take(&box)
   app.explorer.edits = next
   return true
 }
@@ -144,70 +137,69 @@ fn explorer_buffer_open(app: *App) {
 }
 fn explorer_load(app: *App) {
   if app.explorer.document == nil {
-    allocated := arena_owner.create(#sizeof(buffer.Document))
-    host.small_pages(allocated.data)
-    app.explorer.arena = allocated
-    allocated = nil
-    app.explorer.document = buffer.allocate(app.explorer.arena)
+    app.explorer.doc_slab.mem = region(small_pages: true)
+    in app.explorer.doc_slab.mem {
+      app.explorer.document = buffer.allocate()
+    }
     _ = buffer.load(app.explorer.document, "")
   }
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-  listing := mem.push_bytes(app.scratch, 262144)
-  listing[0] = 0
-  used: usize = 0
-  index: usize = 0
-  selected_cursor: usize = 0
-  for index < app.directory_state.count {
-    entry := &app.directory_state.entries[index]
-    if !valid_leaf(entry.name[..entry.length]) {
-      app.explorer.stale = true
-      notice(app, "Directory contains a filename that cannot be edited safely.")
-      return
+  region {
+    listing := #alloc([]u8, 262144)
+    listing[0] = 0
+    used: usize = 0
+    index: usize = 0
+    selected_cursor: usize = 0
+    for index < app.directory_state.count {
+      entry := &app.directory_state.entries[index]
+      if !valid_leaf(entry.name[..entry.length]) {
+        app.explorer.stale = true
+        notice(app, "Directory contains a filename that cannot be edited safely.")
+        return
+      }
+      storage: [4096]u8
+      path := joined(app, entry.name[..entry.length], storage[..])
+      info := files.metadata(path) catch fs.Metadata{}
+      entry.inode = info.inode
+      entry.device = info.device
+      entry.mode = info.mode
+      if info.mode != 0 {
+        entry.directory = (info.mode & 61440) == 16384
+      }
+      if used + entry.length + 16 >= 262144 {
+        app.explorer.stale = true
+        notice(app, "Directory listing exceeds the editable buffer capacity.")
+        return
+      }
+      if index == app.directory_state.selected {
+        selected_cursor = used
+      }
+      add_text(listing[..], &used, entry.name[..entry.length])
+      if entry.directory {
+        add_text(listing[..], &used, "/")
+      }
+      add_text(listing[..], &used, "\n")
+      index += 1
     }
-    storage: [4096]u8
-    path := joined(app, entry.name[..entry.length], storage[..])
-    info := files.metadata(path) catch fs.Metadata{}
-    entry.inode = info.inode
-    entry.device = info.device
-    entry.mode = info.mode
-    if info.mode != 0 {
-      entry.directory = (info.mode & 61440) == 16384
+    root := files.metadata(app.directory_state.path[..app.directory_state.length]) catch fs.Metadata{}
+    app.explorer.root_inode = root.inode
+    app.explorer.root_device = root.device
+    retiring_length := app.explorer.document.length
+    if retiring_length > 8191 {
+      retiring_length = 8191
+      // Do not retain half a UTF-8 scalar at the bounded snapshot's edge.
+      for retiring_length > 0 && (buffer.byte_at(app.explorer.document, retiring_length) & 192) == 128 {
+        retiring_length -= 1
+      }
     }
-    if used + entry.length + 16 >= 262144 {
-      app.explorer.stale = true
-      notice(app, "Directory listing exceeds the editable buffer capacity.")
-      return
+    if explorer_context_ensure(app) {
+      app.explorer.retiring_length = copy_text(app.explorer.retiring_text, buffer.range(app.explorer.document, 0, retiring_length))
+    } else {
+      app.explorer.retiring_length = 0
     }
-    if index == app.directory_state.selected {
-      selected_cursor = used
-    }
-    add_text(listing[..], &used, entry.name[..entry.length])
-    if entry.directory {
-      add_text(listing[..], &used, "/")
-    }
-    add_text(listing[..], &used, "\n")
-    index += 1
+    _ = buffer.load(app.explorer.document, listing[..used])
+    buffer.track_rows(app.explorer.document, app.directory_state.count)
+    buffer.move_to(app.explorer.document, selected_cursor, false)
   }
-  root := files.metadata(app.directory_state.path[..app.directory_state.length]) catch fs.Metadata{}
-  app.explorer.root_inode = root.inode
-  app.explorer.root_device = root.device
-  retiring_length := app.explorer.document.length
-  if retiring_length > 8191 {
-    retiring_length = 8191
-    // Do not retain half a UTF-8 scalar at the bounded snapshot's edge.
-    for retiring_length > 0 && (buffer.byte_at(app.explorer.document, retiring_length) & 192) == 128 {
-      retiring_length -= 1
-    }
-  }
-  if explorer_context_ensure(app) {
-    app.explorer.retiring_length = copy_text(app.explorer.retiring_text, buffer.range(app.explorer.document, 0, retiring_length))
-  } else {
-    app.explorer.retiring_length = 0
-  }
-  _ = buffer.load(app.explorer.document, listing[..used])
-  buffer.track_rows(app.explorer.document, app.directory_state.count)
-  buffer.move_to(app.explorer.document, selected_cursor, false)
   app.explorer.path_length = copy_text(app.explorer.path[..], app.directory_state.path[..app.directory_state.length])
   app.explorer.scroll_x = 0.0
   app.explorer.scroll_y = 0.0
@@ -808,32 +800,26 @@ fn draw_explorer(renderer: rawptr, app: *App, typography: *Typography, width: i3
 fn explorer_release(app: *App) {
   if app.explorer.document != nil {
     buffer.release(app.explorer.document)
-    arena_owner.release(app.explorer.arena)
-    app.explorer.arena = nil
     app.explorer.document = nil
+    slab_release(&app.explorer.doc_slab)
   }
-  if app.explorer.vim_arena != nil {
-    arena_owner.release(app.explorer.vim_arena)
-    app.explorer.vim_arena = nil
+  if app.explorer.vim != nil {
     app.explorer.vim = nil
+    slab_release(&app.explorer.vim_slab)
   }
-  if app.explorer.edits_arena != nil {
-    arena_owner.release(app.explorer.edits_arena)
-    app.explorer.edits_arena = nil
+  if app.explorer.edits.len > 0 {
     empty_edits: []FileEdit
     app.explorer.edits = empty_edits
     app.explorer.edit_count = 0
+    slab_release(&app.explorer.edits_slab)
   }
-  if app.directory_state.entries_arena != nil {
-    arena_owner.release(app.directory_state.entries_arena)
-    app.directory_state.entries_arena = nil
+  if app.directory_state.entries.len > 0 {
     empty_entries: []Entry
     app.directory_state.entries = empty_entries
     app.directory_state.count = 0
+    slab_release(&app.directory_state.entries_slab)
   }
-  if app.explorer.context.storage != nil {
-    arena_owner.release(app.explorer.context.storage)
-    app.explorer.context.storage = nil
+  if app.explorer.context.children.len > 0 {
     empty_children: []Entry
     empty_trail: []ExplorerColumn
     empty_bytes: []u8
@@ -843,6 +829,7 @@ fn explorer_release(app: *App) {
     app.explorer.context.preview = empty_bytes
     app.explorer.context.preview_path = empty_bytes
     app.explorer.retiring_text = empty_bytes
+    slab_release(&app.explorer.context.storage)
     app.explorer.context.child_count = 0
     app.explorer.context.trail_count = 0
     app.explorer.context.anchor_length = 0

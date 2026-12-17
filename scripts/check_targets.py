@@ -17,7 +17,7 @@ from dyn_path import real_dyn
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ('x86_64-linux', 'aarch64-linux', 'x86_64-macos', 'aarch64-macos', 'x86_64-windows', 'aarch64-windows')
 # Native support imports these editor modules by relative path.
-NATIVE_MODULES = ('filesystem', 'host', 'cstring', 'owned_arena')
+NATIVE_MODULES = ('filesystem', 'host', 'cstring')
 
 
 def check(compiler, target, directory):

@@ -17,7 +17,7 @@ WORK.mkdir(parents=True,exist_ok=True)
 source=(ROOT/'src/line_layout.dyn').read_text();baseline=WORK/'baseline-line_layout.dyn'
 if not baseline.exists():baseline.write_text(source)
 name='layout-baseline' if args.baseline else 'layout-candidate';stage=WORK/name;stage.mkdir(exist_ok=True)
-for module in ('buffer','owned_arena'):
+for module in ('buffer',):
  shutil.rmtree(stage/module,ignore_errors=True)
  shutil.copytree(ROOT/'src'/module,stage/module)
 (stage/'ttf').mkdir(exist_ok=True)
@@ -32,9 +32,7 @@ pub fn draw(text:rawptr,x,y:f32)bool{return true}
 pub fn size(text:rawptr,w:*i32,h:*i32)bool{return false}
 pub fn substring(text:rawptr,offset:i32,out:*Substring)bool{return true}
 ''')
-main='''use mem "./owned_arena"
-use arena_owner "./owned_arena"
-use buffer "./buffer"
+main='''use buffer "./buffer"
 use ttf "./ttf"
 struct Typography {font:rawptr,engine:rawptr,line:f32}
 struct Rgb {red:u8,green:u8,blue:u8}
@@ -44,9 +42,8 @@ struct FoldRange {start_row:usize,end_row:usize}
 struct FoldState {ranges:[64]FoldRange,count:usize}
 fn fold_hidden(folds:*const FoldState,row:usize)bool{return false}
 pub fn probe()u64 {
- arena:=arena_owner.create(0)
- defer arena_owner.release(arena)
- doc:=buffer.allocate(arena)
+ region {
+ doc:=buffer.allocate()
  source:[12000]u8
  used:usize=0
  for i in 0..600 {for byte in "office אבג é AV\\n" {source[used]=byte
@@ -64,6 +61,7 @@ pub fn probe()u64 {
  for i in 0..4 {_=line_layout_update(&typography,&layouts[i],doc,1,TextViewport{start:buffer.row_start(doc,first[i]),end:buffer.row_start(doc,first[i]+20)})
   after+=layouts[i].builds}
  return after-before
+ }
 }
 '''
 # Document exceeds the inline fixture source buffer on multibyte text; reserve

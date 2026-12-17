@@ -51,10 +51,10 @@ fn active_file_config(app: *App) *FileConfig {
 }
 fn file_config_ensure(slot: *Slot) *FileConfig {
   if slot.file_config != nil { return slot.file_config }
-  allocated := arena_owner.create(#sizeof(FileConfig) + 64)
-  host.small_pages(allocated.data)
-  slot.file_config_arena = allocated
-  slot.file_config = mem.push<FileConfig>(allocated)
+  slot.file_config_slab.mem = region(small_pages: true)
+  in slot.file_config_slab.mem {
+    slot.file_config = #alloc(FileConfig)
+  }
   return slot.file_config
 }
 fn file_config(app: *App, slot: *Slot) *FileConfig {
@@ -114,22 +114,9 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
   config.generation = app.configuration.file_generation
   config.path_length = copy_text(config.path[..], absolute)
   config.filetype_length = copy_text(config.filetype[..], filetype)
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
-
-  // Global file.
-  global := scratch_settings(app)
-  if global == nil {
-    // Out of scratch space: the editor-wide values stand in.
-    config.indent_width = app.config.indent_width
-    config.insert_tabs = app.config.insert_tabs
-    config.trim_trailing_whitespace = app.config.trim_trailing_whitespace
-    config.final_newline = app.config.final_newline
-    config.format_on_save = app.config.format_on_save
-    config.ready = false
-    return
-  }
   region {
+    // Global file.
+    global := #alloc(settings.Settings)
     global_layer := settings.Layer{}
     global_text: str = ""
     if app.configuration.global_source_ready {
@@ -139,7 +126,7 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
       gmeta := files.metadata(gpath) catch fs.Metadata{}
       if gmeta.mode != 0 {
         read := fs.read_text_bounded(#cast(str, gpath), 16384) catch ""
-        prepared_global := config_prepare_source(app, #cast(str, gpath), read)
+        prepared_global := config_prepare_source(#cast(str, gpath), read)
         if prepared_global.ok {
           global_text = prepared_global.text
         }
@@ -183,13 +170,12 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
     if project_path.len > 0 && !buffer.equal(project_path, app.configuration.path[..app.configuration.path_length]) {
       read := fs.read_text_bounded(#cast(str, project_path), 16384) catch ""
       if read.len > 0 {
-        layered := scratch_settings(app)
-        if layered == nil { return }
+        layered := #alloc(settings.Settings)
         settings.defaults(layered)
         layer := settings.Layer{ project: true, trusted: trust_check(app, project_path, read) }
         layer.locks = global_layer.locks
         layer.lock_count = global_layer.lock_count
-        prepared_proj := config_prepare_source(app, #cast(str, project_path), read)
+        prepared_proj := config_prepare_source(#cast(str, project_path), read)
         if prepared_proj.ok && settings.parse_layer(prepared_proj.text, layered, &layer) {
           file_config_layer(config, layered, filetype, .Project)
           config.project_length = copy_text(config.project[..], project_path)
@@ -201,10 +187,10 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
     if global_text.len > 0 {
       home_storage: [4096]u8
       home_text := host.environment("HOME", home_storage[..]) catch home_storage[..0]
-      output := mem.push_bytes(app.scratch, global_text.len)
+      output := #alloc([]u8, global_text.len)
       // Every section is copied into FileConfig before the next is parsed.
       // Reuse one Settings value regardless of the number of matching sections.
-      layered := scratch_settings(app)
+      layered := #alloc(settings.Settings)
       at: usize = 0
       for settings.project_section_next(global_text, #cast(str, absolute), #cast(str, home_text), &at, output) {
         settings.defaults(layered)
@@ -219,8 +205,8 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
 
     // :set values for this session.
     if app.configuration.overrides_length > 0 || app.configuration.module_overrides_length > 0 {
-      text := mem.push_bytes(app.scratch, 8192)
-      layered := scratch_settings(app)
+      text := #alloc([]u8, 8192)
+      layered := #alloc(settings.Settings)
       settings.defaults(layered)
       layer := settings.Layer{ project: true, trusted: true, session: true }
       layer.locks = global_layer.locks
@@ -231,9 +217,6 @@ fn file_config_resolve(app: *App, config: *FileConfig, absolute: []const u8, fil
     }
   }
   config.ready = true
-}
-fn scratch_settings(app: *App) *settings.Settings {
-  return mem.push<settings.Settings>(app.scratch)
 }
 // Applies the keys one layer set explicitly: top-level ones, then its
 // section for this filetype.

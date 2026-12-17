@@ -26,13 +26,16 @@ def block(source, marker):
 
 
 source = (ROOT / "src/persistence.dyn").read_text()
-fixture = '''use mem "./owned_arena"
-use arena_owner "./owned_arena"
-use buffer "./buffer"
+fixture = '''use buffer "./buffer"
 use workspace "./workspace"
 use files "./files"
 use fs "std/fs"
 use platform "./platform"
+struct RegionSlab { mem: region }
+fn slab_release(slab: *RegionSlab) {
+  dropped := #take(&slab.mem)
+  _ = dropped
+}
 extern fn fill "__memset_chk"(target:*u8,byte:i32,length:usize,room:usize) rawptr
 struct Terminal {handle:rawptr}
 struct Slot {document:*buffer.Document,file:files.State,filetype:[65]u8,filetype_length:usize,inferred_filetype:bool,terminal:Terminal}
@@ -42,11 +45,13 @@ struct View {focused:usize,revision:u64,panes:[15]Pane}
 struct Project {project:[4096]u8,project_length:usize}
 struct Configuration {path:[4096]u8,path_length:usize}
 struct Config {recovery_enabled:bool}
-struct Work {arena:*mem.Arena}
+struct Work {slab:RegionSlab}
 struct Operations {recovery_encode:Work}
 ''' + block(source, "struct RecoveryState {") + '''
 struct App {documents:Documents,view:View,workspace:Project,configuration:Configuration,config:Config,recovery:RecoveryState,operations:Operations,logs:usize,notices:usize}
+struct RecordOwner { mem: region }
 submissions:usize=0
+record_owner:*RecordOwner=nil
 record_storage:*u8=nil
 record_capacity:usize=0
 record_length:usize=0
@@ -62,8 +67,16 @@ fn recovery_error(worker:rawptr) i32 {return 0}
 fn recovery_open(path:*const u8) rawptr {return #cast(rawptr,1)}
 fn recovery_submit(worker:rawptr,bytes:*const u8,length:usize) i32 {
  if record_storage==nil {
-  record_arena:=mem.arena_alloc(300000000)
-  record_storage=&mem.push_bytes(record_arena,290000000)[0]
+  box: region
+  owner:*RecordOwner=nil
+  buf:[]u8
+  in box {
+   owner=#alloc(RecordOwner)
+   buf=#alloc([]u8,290000000)
+  }
+  owner.mem=#take(&box)
+  record_owner=owner
+  record_storage=&buf[0]
   record_capacity=290000000
  }
  check(length<=record_capacity)
@@ -81,12 +94,11 @@ fn add_text(output:[]u8,used:*usize,input:[]const u8) {
  used.*+=copy_text(output[used.*..],input)
 }
 fn work_acquire(app:*App,work:*Work,capacity:usize,label:[]const u8) bool {
- work.arena=mem.arena_alloc(capacity+4096)
- return work.arena!=nil
+ work.slab.mem=region(block:capacity+4096)
+ return true
 }
 fn work_finish(app:*App,work:*Work,label:[]const u8) {
- mem.arena_release(work.arena)
- work.arena=nil
+ slab_release(&work.slab)
 }
 fn operation_begin(app:*App) u64 {return 0}
 fn operation_end(app:*App,name:[]const u8,started:u64) {}
@@ -106,10 +118,9 @@ fn assert_retained(previous:[]const u8,count:usize,app:*App) {
  check(app.logs>0)
 }
 fn main() {
- arena:=mem.arena_alloc(2*#sizeof(buffer.Document)+4096)
- defer mem.arena_release(arena)
- document:=buffer.allocate(arena)
- restored:=buffer.allocate(arena)
+ region {
+ document:=buffer.allocate()
+ restored:=buffer.allocate()
  defer buffer.release(document)
  defer buffer.release(restored)
  original:usize=41943040
@@ -184,13 +195,13 @@ fn main() {
  check(restored.length==document.length && buffer.byte_at(restored,0)=='B' && buffer.byte_at(restored,restored.length-1)=='C')
  check(buffer.equal(buffer.range(restored,middle,middle+3),"XYZ"))
  // New text past the former 256 MiB patch bound still fits one record.
- inserted_arena:=mem.arena_alloc(290000000)
- defer mem.arena_release(inserted_arena)
- inserted:=mem.push_bytes(inserted_arena,280000000)
- _=fill(&inserted[0],98,inserted.len,inserted.len)
- document.anchor=1000
- document.cursor=1000
- check(buffer.replace(document,inserted))
+ region {
+  inserted:=#alloc([]u8,280000000)
+  _=fill(&inserted[0],98,inserted.len,inserted.len)
+  document.anchor=1000
+  document.cursor=1000
+  check(buffer.replace(document,inserted))
+ }
  capture(&app)
  check(submissions==4)
  large:=workspace.State{}
@@ -200,10 +211,11 @@ fn main() {
  check(restore_patch(&app,restored,&large.buffers[0],slot.file.stamp))
  check(restored.length==document.length && buffer.byte_at(restored,1000)=='b' && buffer.byte_at(restored,1000+280000000-1)=='b' && buffer.byte_at(restored,1000+280000000)=='a')
  check(buffer.byte_at(restored,0)=='B' && buffer.byte_at(restored,restored.length-1)=='C')
+ }
 }
 '''
 fixture += "\n".join(block(source, "fn " + name + "(") for name in
-                     ("recovery_pieces", "recovery_apply_pieces", "recovery_patch", "session_capture", "recovery_tick"))
+                     ("recovery_pieces_in_region", "recovery_pieces", "recovery_apply_pieces", "recovery_patch", "session_capture", "recovery_tick"))
 helpers = (ROOT / "src/text_helpers.dyn").read_text()
 fixture += "\n" + block(helpers, "fn path_leaf_start(") + "\n" + block(helpers, "fn config_dir_path(")
 fixture += "\nconst RecoveryPatchLimit: usize = 4026531840\nconst RecoveryRecordLimit: usize = 4294967295\nconst RecoveryPiecesMinimum: usize = 1048576\n"
@@ -216,7 +228,7 @@ fn restore_patch(app:*App,doc:*buffer.Document,saved:*const workspace.SavedBuffe
 '''
 with tempfile.TemporaryDirectory(prefix="dna-recovery-capture-") as temporary:
     stage = Path(temporary)
-    for module in ("buffer", "workspace", "owned_arena"):
+    for module in ("buffer", "workspace"):
         shutil.copytree(ROOT / "src" / module, stage / module)
     for name, contents in {
         "files": '''use fs "std/fs"

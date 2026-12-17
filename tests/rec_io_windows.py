@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory(prefix='dna-rec-io-') as temporary:
     stage.mkdir()
     bridge = stage / 'native'
     bridge.mkdir()
-    for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+    for module in ('filesystem', 'host', 'cstring'):
         shutil.copytree(ROOT / 'src' / module, bridge / module)
     shutil.copyfile(ROOT / 'src/native/dyn/rec_io_windows.dyn', bridge / 'rec_io_windows.dyn')
     # The fixture lives in the production adapter's module, so private policy

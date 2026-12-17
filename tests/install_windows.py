@@ -118,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix='dna-install-win-') as temporary:
     stage = Path(temporary)
     bridge = stage / 'native'
     bridge.mkdir()
-    for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+    for module in ('filesystem', 'host', 'cstring'):
         shutil.copytree(ROOT / 'src' / module, bridge / module)
     for name in ('rec_io_windows.dyn', 'install_windows.dyn'):
         shutil.copyfile(ROOT / 'src/native/dyn' / name, bridge / name)

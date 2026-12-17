@@ -144,13 +144,13 @@ fn main(){
  result.stop=true
  check(!text.selection(handle,0,source.len,capture,&result) && result.count==1)
  // A long selected line walks cells once rather than querying each prefix.
- owner:=mem.arena_alloc(0)
- defer mem.arena_release(owner)
- bytes:=mem.push_bytes(owner,20000)
- for i in 0..bytes.len {bytes[i]=97}
- check(text.set(handle,&bytes[0],bytes.len))
- result=Captured{}
- check(text.selection(handle,0,bytes.len,capture,&result) && result.count==20000 && result.width==160000)
+ region {
+  bytes:=#alloc([]u8,20000)
+  for i in 0..bytes.len {bytes[i]=97}
+  check(text.set(handle,&bytes[0],bytes.len))
+  result=Captured{}
+  check(text.selection(handle,0,bytes.len,capture,&result) && result.count==20000 && result.width==160000)
+ }
 }
 '''
 def literal(data): return '"'+''.join(f'\\x{x:02x}' for x in data)+'"'
@@ -232,13 +232,13 @@ with tempfile.TemporaryDirectory(prefix='dna-selection-') as directory:
     run_fixture(stage,dict(os.environ))
     # Real TUI layout functions run without changing the terminal or opening a GUI.
     stage=work/'tui';stage.mkdir()
-    for name in ['platform','text','host','cstring','owned_arena']:shutil.copytree(ROOT/'src'/name,stage/name)
+    for name in ['platform','text','host','cstring']:shutil.copytree(ROOT/'src'/name,stage/name)
     shutil.copyfile(ROOT/'modules/stubs/platform_gui.dyn',stage/'platform/gui.dyn')
     shutil.copyfile(ROOT/'modules/stubs/text_native.dyn',stage/'text/native.dyn')
     shutil.rmtree(stage/'platform/native_present')
     shutil.rmtree(stage/'platform/backend')
     with (stage/'platform/tui.dyn').open('a') as stream:stream.write('\npub fn selection_probe_active(){state.active=true}\n')
-    (stage/'main.dyn').write_text('use mem "./owned_arena"\n'+TUI)
+    (stage/'main.dyn').write_text(TUI)
     native=ROOT/'build/deps/install/lib'
     if not (native/'libdna_native.so').exists():raise SystemExit('Run just deps before TUI selection adapter oracle')
     run_fixture(stage,dict(os.environ,DYN_LIBRARY_PATH=str(native),LD_LIBRARY_PATH=str(native)))

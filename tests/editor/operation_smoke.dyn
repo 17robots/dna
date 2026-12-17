@@ -1,240 +1,241 @@
 // Exercise production ownership, invalidation, and deadlines through their callers.
 fn operations_smoke() {
-  owner := arena_owner.create((#sizeof(App) + 128))
-  scratch := arena_owner.create((2097152))
-  defer arena_owner.release(owner)
-  defer arena_owner.release(scratch)
-  app := mem.push<App>(owner)
-  app.scratch = scratch
-  settings.defaults(&app.config)
-  app.workspace.project_length = copy_text(app.workspace.project[..], "/tmp")
-  defer operations_release(app)
-  defer release_editor_state(app)
-  defer release_terminals(app)
-  defer lsp_release(app)
-  if !new_buffer(app) {
-    #panic("operation buffer")
-  }
-  pane_init(app)
-  if !files.set_name(app.documents.file, "/tmp/dna-operation.dyn") {
-    #panic("operation path")
-  }
-  if !lsp_documents_ensure(&app.lsp.servers[0], app.documents.slots.len) {
-    #panic("LSP fixture document tracking")
-  }
-  server := &app.lsp.servers[0]
-  server.length = copy_text(server.language[..], "dyn")
-  server.next_document_version = 1
-  slot := app.documents.slots[0]
-  slot.filetype_length = copy_text(slot.filetype[..], "dyn")
-  tracked := &server.documents[0]
-  tracked.identity = slot.identity
-  tracked.revision = slot.document.revision
-  tracked.version = 1
-  tracked.length = copy_text(tracked.path[..], files.name(&slot.file))
-  lsp_attach_slot(app, 0, slot)
-  work := &app.operations.lsp_receive
-  // Dropping and growing workspaces must account for each owner exactly once.
-  reserved := app.operations.reserved
-  releases := app.operations.releases
-  allocations := app.operations.allocations
-  if !work_acquire(app, work, 65536, "lsp_receive") || app.operations.reserved != reserved + 65536 {
-    #panic("workspace initial accounting")
-  }
-  if !work_acquire(app, work, 131072, "lsp_receive") || app.operations.reserved != reserved + 131072 || app.operations.releases != releases + 1 || app.operations.allocations != allocations + 2 {
-    #panic("workspace growth accounting")
-  }
-  work_drop(app, work, "lsp_receive")
-  work_drop(app, work, "lsp_receive")
-  if work.capacity != 0 || work.born != 0 || work.arena != nil || app.operations.reserved != reserved || app.operations.releases != releases + 2 {
-    #panic("workspace release accounting")
-  }
-  log: []const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"message\":\"background\"}}"
-  baseline_allocations := app.operations.allocations
-  index: usize = 0
-  for index < 100 {
-    if !work_acquire(app, work, 131072, "lsp_receive") {
-      #panic("receive pool")
+  region(small_pages: true) {
+    app := #alloc(App)
+    settings.defaults(&app.config)
+    app.workspace.project_length = copy_text(app.workspace.project[..], "/tmp")
+    defer operations_release(app)
+    defer release_editor_state(app)
+    defer release_terminals(app)
+    defer lsp_release(app)
+    if !new_buffer(app) {
+      #panic("operation buffer")
     }
-    retained := lsp_handle(app, 0, log, work.arena)
-    lsp_receive_finish(app, work, retained)
-    if retained || app.render_pending != 0 {
-      #panic("log-only message repainted")
+    pane_init(app)
+    if !files.set_name(app.documents.file, "/tmp/dna-operation.dyn") {
+      #panic("operation path")
     }
-    index += 1
-  }
-  if app.operations.allocations != baseline_allocations + 1 || app.operations.reused != 99 {
-    #panic("receive arena not reused")
-  }
-  diagnostic: []const u8 = "{\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///tmp/dna-operation.dyn\",\"version\":1,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"message\":\"error\"}]}}"
-  _ = work_acquire(app, work, 131072, "lsp_receive")
-  _ = lsp_handle(app, 0, diagnostic, work.arena)
-  work_finish(app, work, "lsp_receive")
-  if (app.render_pending & RenderLsp) == 0 {
-    #panic("visible diagnostics did not repaint")
-  }
-  app.render_pending = 0
-  _ = work_acquire(app, work, 131072, "lsp_receive")
-  _ = lsp_handle(app, 0, diagnostic, work.arena)
-  work_finish(app, work, "lsp_receive")
-  if app.render_pending != 0 {
-    #panic("duplicate diagnostics repainted")
-  }
-  if !new_buffer(app) {
-    #panic("hidden diagnostics buffer")
-  }
-  app.documents.slots[0].diagnostics.count = 0
-  _ = work_acquire(app, work, 131072, "lsp_receive")
-  _ = lsp_handle(app, 0, diagnostic, work.arena)
-  work_finish(app, work, "lsp_receive")
-  if app.documents.slots[0].diagnostics.count != 1 || app.render_pending != 0 {
-    #panic("hidden diagnostics update")
-  }
-  activate(app, 0)
-  app.lsp.pending = 9
-  app.lsp.server = 0
-  app.lsp.kind = .Completion
-  app.lsp.slot = 0
-  app.lsp.identity = app.documents.slots[0].identity
-  app.lsp.revision = app.documents.current.revision
-  app.lsp.position = app.documents.current.cursor
-  app.lsp.insert = app.view.insert
-  reply: []const u8 = "{\"id\":9,\"result\":[{\"label\":\"retained\"}]}"
-  _ = work_acquire(app, work, 131072, "lsp_receive")
-  kept := lsp_handle(app, 0, reply, work.arena)
-  lsp_receive_finish(app, work, kept)
-  if !kept || work.capacity != 0 || app.lsp.results.count != 1 {
-    #panic("result ownership transfer")
-  }
-  _ = work_acquire(app, work, 131072, "lsp_receive")
-  _ = lsp_handle(app, 0, log, work.arena)
-  work_finish(app, work, "lsp_receive")
-  if !buffer.equal(json_text(app.lsp.results.items[0], "label"), "retained") {
-    #panic("pooled message corrupted retained result")
-  }
-  lsp_results_release(app)
-  if !work_acquire(app, work, 3145728, "lsp_receive") {
-    #panic("large receive")
-  }
-  work_finish(app, work, "lsp_receive")
-  if work.capacity != 0 || app.operations.reserved != app.documents.count * (#sizeof(buffer.Document) + 64) {
-    #panic("large arena kept resident")
-  }
-  // Dense numeric arrays (e.g. textDocument/semanticTokens/full) expand by up
-  // to ~36x into json.Value nodes and must never exhaust lsp_receive.
-  if lsp_receive_budget(#max(usize)) != 0 {
-    #panic("lsp receive budget overflow guard")
-  }
-  if !buffer.load(slot.document, "fn main() {}\n") {
-    #panic("semantic tokens fixture document")
-  }
-  server.supports_semantic_tokens = true
-  server.semantic_token_count = 1
-  server.semantic_token_styles[0] = 3
-  semantic_payload: [16384]u8
-  semantic_len := copy_text(semantic_payload[..], "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"data\":[")
-  for token_index in 0..#cast(usize, 1200) {
-    if token_index > 0 {
-      add_text(semantic_payload[..], &semantic_len, ",")
+    if !lsp_documents_ensure(&app.lsp.servers[0], app.documents.slots.len) {
+      #panic("LSP fixture document tracking")
     }
-    add_text(semantic_payload[..], &semantic_len, "0,0,1,0,0")
-  }
-  add_text(semantic_payload[..], &semantic_len, "]}}")
-  semantic_budget := lsp_receive_budget(semantic_len)
-  if semantic_budget == 0 || !work_acquire(app, work, semantic_budget, "lsp_receive") {
-    #panic("dense semantic tokens receive budget")
-  }
-  semantic_bytes := mem.push_bytes(work.arena, semantic_len + 1)
-  _ = slice.copy(semantic_bytes[..semantic_len], semantic_payload[..semantic_len])
-  semantic_bytes[semantic_len] = 0
-  app.lsp.semantic_pending = 11
-  app.lsp.semantic_server = 0
-  app.lsp.semantic_slot = 0
-  app.lsp.semantic_identity = slot.identity
-  app.lsp.semantic_revision = slot.document.revision
-  semantic_kept := lsp_handle(app, 0, semantic_bytes[..semantic_len], work.arena)
-  lsp_receive_finish(app, work, semantic_kept)
-  if semantic_kept || slot.semantic_tokens == nil || slot.semantic_tokens.count != 1200 {
-    #panic("dense semantic tokens decode")
-  }
-  work_drop(app, work, "lsp_receive")
-  app.prompt_state.panel = .None
-  app.render_pending = 0
-  app.config.reload_config = false
-  app.config.recovery_enabled = false
-  app.picker_state.pending = true
-  app.picker_state.watching = true
-  app.picker_state.refresh_due = 1
-  if editor_wait_ms(app, true) == 0 || editor_wait_ms(app, false) > 16 {
-    #panic("pending picker refresh deadline")
-  }
-  app.picker_state.pending = false
-  app.picker_state.refresh_due = 0
-  if editor_wait_ms(app, false) > 250 {
-    #panic("picker notification fallback")
-  }
-  app.picker_state.watching = false
-  if editor_wait_ms(app, true) != 2147483647 {
-    #panic("idle deadline polls")
-  }
-  app.pointer.hover_due = platform.ticks() + 200
-  if editor_wait_ms(app, true) > 200 {
-    #panic("hover deadline ignored")
-  }
-  app.pointer.hover_due = 0
-  app.lsp.pending = 10
-  app.lsp.deadline = platform.ticks() + 75
-  if editor_wait_ms(app, true) > 75 {
-    #panic("LSP timeout deadline ignored")
-  }
-  app.lsp.automatic = true
-  app.lsp.kind = .Completion
-  app.view.insert = true
-  app.lsp.request_started = platform.ticks()
-  app.config.automatic_completion = false
-  language_test_delay(21)
-  if editor_wait_ms(app, true) == 0 {
-    #panic("disabled completion preview must not spin")
-  }
-  app.config.automatic_completion = true
-  app.view.insert = false
-  app.lsp.automatic = false
-  app.lsp.kind = .None
-  app.lsp.pending = 0
-  // A hidden command still drains output, then repaints when made visible.
-  terminal_popup(app, true, "printf first; sleep 0.2; printf second; sleep 1")
-  handle := app.documents.slots[app.terminal_state.slot].terminal.handle
-  if handle == nil {
-    #panic("hidden terminal fixture")
-  }
-  app.prompt_state.panel = .None
-  output: [1024]u8
-  deadline := platform.ticks() + 2000
-  seen: bool = false
-  for platform.ticks() < deadline && !seen {
-    if terminal_tick(app) {
-      #panic("hidden terminal output repainted")
+    server := &app.lsp.servers[0]
+    server.length = copy_text(server.language[..], "dyn")
+    server.next_document_version = 1
+    slot := app.documents.slots[0]
+    slot.filetype_length = copy_text(slot.filetype[..], "dyn")
+    tracked := &server.documents[0]
+    tracked.identity = slot.identity
+    tracked.revision = slot.document.revision
+    tracked.version = 1
+    tracked.length = copy_text(tracked.path[..], files.name(&slot.file))
+    lsp_attach_slot(app, 0, slot)
+    work := &app.operations.lsp_receive
+    // Dropping and growing workspaces must account for each owner exactly once.
+    reserved := app.operations.reserved
+    releases := app.operations.releases
+    allocations := app.operations.allocations
+    if !work_acquire(app, work, 65536, "lsp_receive") || app.operations.reserved != reserved + 65536 {
+      #panic("workspace initial accounting")
     }
-    length := terminal_snapshot(handle, &output[0], 1024)
-    seen = fuzzy.substring_match(#cast(str, output[..length]), "first")
-    language_test_delay(1)
-  }
-  if !seen {
-    #panic("hidden terminal was not drained")
-  }
-  app.prompt_state.panel = .Terminal
-  visible: bool = false
-  seen = false
-  for platform.ticks() < deadline && !seen {
-    if terminal_tick(app) {
-      visible = true
+    if !work_acquire(app, work, 131072, "lsp_receive") || app.operations.reserved != reserved + 131072 || app.operations.releases != releases + 1 || app.operations.allocations != allocations + 2 {
+      #panic("workspace growth accounting")
     }
-    size := terminal_snapshot(handle, &output[0], 1024)
-    seen = fuzzy.substring_match(#cast(str, output[..size]), "second")
-    language_test_delay(1)
-  }
-  if !seen || !visible {
-    #panic("visible terminal did not repaint")
+    work_drop(app, work, "lsp_receive")
+    work_drop(app, work, "lsp_receive")
+    if work.capacity != 0 || work.born != 0 || app.operations.reserved != reserved || app.operations.releases != releases + 2 {
+      #panic("workspace release accounting")
+    }
+    log: []const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"message\":\"background\"}}"
+    baseline_allocations := app.operations.allocations
+    index: usize = 0
+    for index < 100 {
+      if !work_acquire(app, work, 131072, "lsp_receive") {
+        #panic("receive pool")
+      }
+      retained := lsp_handle(app, 0, log, &work.slab.mem)
+      lsp_receive_finish(app, work, retained)
+      if retained || app.render_pending != 0 {
+        #panic("log-only message repainted")
+      }
+      index += 1
+    }
+    if app.operations.allocations != baseline_allocations + 1 || app.operations.reused != 99 {
+      #panic("receive arena not reused")
+    }
+    diagnostic: []const u8 = "{\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///tmp/dna-operation.dyn\",\"version\":1,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":1,\"message\":\"error\"}]}}"
+    _ = work_acquire(app, work, 131072, "lsp_receive")
+    _ = lsp_handle(app, 0, diagnostic, &work.slab.mem)
+    work_finish(app, work, "lsp_receive")
+    if (app.render_pending & RenderLsp) == 0 {
+      #panic("visible diagnostics did not repaint")
+    }
+    app.render_pending = 0
+    _ = work_acquire(app, work, 131072, "lsp_receive")
+    _ = lsp_handle(app, 0, diagnostic, &work.slab.mem)
+    work_finish(app, work, "lsp_receive")
+    if app.render_pending != 0 {
+      #panic("duplicate diagnostics repainted")
+    }
+    if !new_buffer(app) {
+      #panic("hidden diagnostics buffer")
+    }
+    app.documents.slots[0].diagnostics.count = 0
+    _ = work_acquire(app, work, 131072, "lsp_receive")
+    _ = lsp_handle(app, 0, diagnostic, &work.slab.mem)
+    work_finish(app, work, "lsp_receive")
+    if app.documents.slots[0].diagnostics.count != 1 || app.render_pending != 0 {
+      #panic("hidden diagnostics update")
+    }
+    activate(app, 0)
+    app.lsp.pending = 9
+    app.lsp.server = 0
+    app.lsp.kind = .Completion
+    app.lsp.slot = 0
+    app.lsp.identity = app.documents.slots[0].identity
+    app.lsp.revision = app.documents.current.revision
+    app.lsp.position = app.documents.current.cursor
+    app.lsp.insert = app.view.insert
+    reply: []const u8 = "{\"id\":9,\"result\":[{\"label\":\"retained\"}]}"
+    _ = work_acquire(app, work, 131072, "lsp_receive")
+    kept := lsp_handle(app, 0, reply, &work.slab.mem)
+    lsp_receive_finish(app, work, kept)
+    if !kept || work.capacity != 0 || app.lsp.results.count != 1 {
+      #panic("result ownership transfer")
+    }
+    _ = work_acquire(app, work, 131072, "lsp_receive")
+    _ = lsp_handle(app, 0, log, &work.slab.mem)
+    work_finish(app, work, "lsp_receive")
+    if !buffer.equal(json_text(app.lsp.results.items[0], "label"), "retained") {
+      #panic("pooled message corrupted retained result")
+    }
+    lsp_results_release(app)
+    if !work_acquire(app, work, 3145728, "lsp_receive") {
+      #panic("large receive")
+    }
+    work_finish(app, work, "lsp_receive")
+    if work.capacity != 0 || app.operations.reserved != app.documents.count * (#sizeof(buffer.Document) + 64) {
+      #panic("large arena kept resident")
+    }
+    // Dense numeric arrays (e.g. textDocument/semanticTokens/full) expand by up
+    // to ~36x into json.Value nodes and must never exhaust lsp_receive.
+    if lsp_receive_budget(#max(usize)) != 0 {
+      #panic("lsp receive budget overflow guard")
+    }
+    if !buffer.load(slot.document, "fn main() {}\n") {
+      #panic("semantic tokens fixture document")
+    }
+    server.supports_semantic_tokens = true
+    server.semantic_token_count = 1
+    server.semantic_token_styles[0] = 3
+    semantic_payload: [16384]u8
+    semantic_len := copy_text(semantic_payload[..], "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"data\":[")
+    for token_index in 0..#cast(usize, 1200) {
+      if token_index > 0 {
+        add_text(semantic_payload[..], &semantic_len, ",")
+      }
+      add_text(semantic_payload[..], &semantic_len, "0,0,1,0,0")
+    }
+    add_text(semantic_payload[..], &semantic_len, "]}}")
+    semantic_budget := lsp_receive_budget(semantic_len)
+    if semantic_budget == 0 || !work_acquire(app, work, semantic_budget, "lsp_receive") {
+      #panic("dense semantic tokens receive budget")
+    }
+    work_mem := &work.slab.mem
+    semantic_bytes: []u8
+    in work_mem {
+      semantic_bytes = #alloc([]u8, semantic_len + 1)
+    }
+    _ = slice.copy(semantic_bytes[..semantic_len], semantic_payload[..semantic_len])
+    semantic_bytes[semantic_len] = 0
+    app.lsp.semantic_pending = 11
+    app.lsp.semantic_server = 0
+    app.lsp.semantic_slot = 0
+    app.lsp.semantic_identity = slot.identity
+    app.lsp.semantic_revision = slot.document.revision
+    semantic_kept := lsp_handle(app, 0, semantic_bytes[..semantic_len], work_mem)
+    lsp_receive_finish(app, work, semantic_kept)
+    if semantic_kept || slot.semantic_tokens == nil || slot.semantic_tokens.count != 1200 {
+      #panic("dense semantic tokens decode")
+    }
+    work_drop(app, work, "lsp_receive")
+    app.prompt_state.panel = .None
+    app.render_pending = 0
+    app.config.reload_config = false
+    app.config.recovery_enabled = false
+    app.picker_state.pending = true
+    app.picker_state.watching = true
+    app.picker_state.refresh_due = 1
+    if editor_wait_ms(app, true) == 0 || editor_wait_ms(app, false) > 16 {
+      #panic("pending picker refresh deadline")
+    }
+    app.picker_state.pending = false
+    app.picker_state.refresh_due = 0
+    if editor_wait_ms(app, false) > 250 {
+      #panic("picker notification fallback")
+    }
+    app.picker_state.watching = false
+    if editor_wait_ms(app, true) != 2147483647 {
+      #panic("idle deadline polls")
+    }
+    app.pointer.hover_due = platform.ticks() + 200
+    if editor_wait_ms(app, true) > 200 {
+      #panic("hover deadline ignored")
+    }
+    app.pointer.hover_due = 0
+    app.lsp.pending = 10
+    app.lsp.deadline = platform.ticks() + 75
+    if editor_wait_ms(app, true) > 75 {
+      #panic("LSP timeout deadline ignored")
+    }
+    app.lsp.automatic = true
+    app.lsp.kind = .Completion
+    app.view.insert = true
+    app.lsp.request_started = platform.ticks()
+    app.config.automatic_completion = false
+    language_test_delay(21)
+    if editor_wait_ms(app, true) == 0 {
+      #panic("disabled completion preview must not spin")
+    }
+    app.config.automatic_completion = true
+    app.view.insert = false
+    app.lsp.automatic = false
+    app.lsp.kind = .None
+    app.lsp.pending = 0
+    // A hidden command still drains output, then repaints when made visible.
+    terminal_popup(app, true, "printf first; sleep 0.2; printf second; sleep 1")
+    handle := app.documents.slots[app.terminal_state.slot].terminal.handle
+    if handle == nil {
+      #panic("hidden terminal fixture")
+    }
+    app.prompt_state.panel = .None
+    output: [1024]u8
+    deadline := platform.ticks() + 2000
+    seen: bool = false
+    for platform.ticks() < deadline && !seen {
+      if terminal_tick(app) {
+        #panic("hidden terminal output repainted")
+      }
+      length := terminal_snapshot(handle, &output[0], 1024)
+      seen = fuzzy.substring_match(#cast(str, output[..length]), "first")
+      language_test_delay(1)
+    }
+    if !seen {
+      #panic("hidden terminal was not drained")
+    }
+    app.prompt_state.panel = .Terminal
+    visible: bool = false
+    seen = false
+    for platform.ticks() < deadline && !seen {
+      if terminal_tick(app) {
+        visible = true
+      }
+      size := terminal_snapshot(handle, &output[0], 1024)
+      seen = fuzzy.substring_match(#cast(str, output[..size]), "second")
+      language_test_delay(1)
+    }
+    if !seen || !visible {
+      #panic("visible terminal did not repaint")
+    }
   }
 }
 
@@ -283,50 +284,50 @@ fn syntax_budget_smoke() {
     return
   }
   _ = configured
-  owned := arena_owner.create((#sizeof(App) + 128))
-  defer arena_owner.release(owned)
-  app := mem.push<App>(owned)
-  defer release_editor_state(app)
-  defer syntax_release(app)
-  name: [5]u8 = [106, 115, 111, 110, 0]
-  index: usize = 0
-  for index < 5 {
-    if !new_buffer(app) {
-      #panic("syntax budget document")
+  region(small_pages: true) {
+    app := #alloc(App)
+    defer release_editor_state(app)
+    defer syntax_release(app)
+    name: [5]u8 = [106, 115, 111, 110, 0]
+    index: usize = 0
+    for index < 5 {
+      if !new_buffer(app) {
+        #panic("syntax budget document")
+      }
+      slot := app.documents.slots[app.documents.active]
+      slot.syntax = syntax_open_named(&root[0], &name[0])
+      if slot.syntax == nil {
+        #panic("syntax budget parser")
+      }
+      syntax_track(app, slot)
+      slot.syntax_used = #cast(u64, index) + 1
+      _ = buffer.load(slot.document, "{}")
+      buffer.move_to(slot.document, 2, false)
+      _ = buffer.replace(slot.document, " ")
+      buffer.checkpoint(slot.document)
+      index += 1
     }
-    slot := app.documents.slots[app.documents.active]
-    slot.syntax = syntax_open_named(&root[0], &name[0])
-    if slot.syntax == nil {
-      #panic("syntax budget parser")
+    pane_init(app)
+    syntax_trim(app)
+    // Eviction is asynchronous and bounded to one retiring parser. Drain that
+    // slot before asking for the next eviction; document ownership stays live.
+    syntax_collect(1)
+    syntax_trim(app)
+    syntax_collect(1)
+    if app.documents.slots[0].syntax != nil || app.documents.slots[1].syntax != nil || app.documents.slots[2].syntax == nil || app.documents.slots[3].syntax == nil || app.documents.slots[4].syntax == nil {
+      #panic("inactive syntax budget")
     }
-    syntax_track(app, slot)
-    slot.syntax_used = #cast(u64, index) + 1
-    _ = buffer.load(slot.document, "{}")
-    buffer.move_to(slot.document, 2, false)
-    _ = buffer.replace(slot.document, " ")
-    buffer.checkpoint(slot.document)
-    index += 1
-  }
-  pane_init(app)
-  syntax_trim(app)
-  // Eviction is asynchronous and bounded to one retiring parser. Drain that
-  // slot before asking for the next eviction; document ownership stays live.
-  syntax_collect(1)
-  syntax_trim(app)
-  syntax_collect(1)
-  if app.documents.slots[0].syntax != nil || app.documents.slots[1].syntax != nil || app.documents.slots[2].syntax == nil || app.documents.slots[3].syntax == nil || app.documents.slots[4].syntax == nil {
-    #panic("inactive syntax budget")
-  }
-  index = 0
-  for index < 5 {
-    doc := app.documents.slots[index].document
-    if !buffer.equal(buffer.all(doc), "{} ") {
-      #panic("syntax eviction lost text")
+    index = 0
+    for index < 5 {
+      doc := app.documents.slots[index].document
+      if !buffer.equal(buffer.all(doc), "{} ") {
+        #panic("syntax eviction lost text")
+      }
+      buffer.undo(doc)
+      if !buffer.equal(buffer.all(doc), "{}") {
+        #panic("syntax eviction lost undo")
+      }
+      index += 1
     }
-    buffer.undo(doc)
-    if !buffer.equal(buffer.all(doc), "{}") {
-      #panic("syntax eviction lost undo")
-    }
-    index += 1
   }
 }

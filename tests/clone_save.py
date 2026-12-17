@@ -83,7 +83,7 @@ fn test_resize(file: *fs.File, length: usize) !io.IoErr {
 '''
 with tempfile.TemporaryDirectory(prefix='dna-clone-save-') as directory:
     stage = Path(directory)
-    for module in ('owned_arena', 'cstring', 'host', 'filesystem', 'files', 'buffer'):
+    for module in ('cstring', 'host', 'filesystem', 'files', 'buffer'):
         shutil.copytree(ROOT/'src'/module, stage/module)
     (stage/'main.dyn').write_text((ROOT/'tests/clone_save/main.dyn').read_text())
     subprocess.run(['cc','-x','c','-c','-o',str(stage/'shim.o'),'-'],input=SHIM,text=True,check=True)

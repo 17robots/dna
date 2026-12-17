@@ -9,16 +9,17 @@ from source_patch import patched
 import private_display  # hides the desktop display; see tests/private_display.py
 ROOT=Path(__file__).resolve().parents[1]
 source=Path(os.environ.get('DNA_PICKER_SOURCE',ROOT/'src'))
-BASE='''use mem "./owned_arena"
-use fuzzy "core/text/fuzzy"
+BASE='''use fuzzy "core/text/fuzzy"
 use "./buffer"
 use platform "./platform"
+struct RegionSlab { mem: region }
+fn slab_release(slab: *RegionSlab) { dropped := #take(&slab.mem); _ = dropped }
 struct Entry {name:[512]u8,length:usize,directory:bool}
 enum Panel {None,Open,SaveAs}
 enum ResourceKind {None,Themes,Layouts,Settings,Recovery,TaskOutput,Languages,VcsStatus,Diagnostics,Jumps}
 struct Resource {kind:ResourceKind,fonts:bool}
 struct Prompt {panel:Panel,text:[4096]u8,length:usize}
-struct PickerState {worker:rawptr,generation,refresh_due:u64,pending,watching,watch_fallback:bool,index:*PickerIndex,arena:*mem.Arena,received_count:usize}
+struct PickerState {worker:rawptr,generation,refresh_due:u64,pending,watching,watch_fallback:bool,index:*PickerIndex,slab:RegionSlab,received_count:usize}
 struct App {completion:CompletionState,picker_state:PickerState,resource_state:Resource,prompt_state:Prompt}
 submits:usize=0
 probe_status:i32=0
@@ -85,7 +86,6 @@ CHECK='''fn main(){
 }'''
 with tempfile.TemporaryDirectory(prefix='dna-picker-state-',dir=ROOT/'build') as d:
  stage=Path(d)
- shutil.copytree(ROOT/'src/owned_arena',stage/'owned_arena')
  (stage/'buffer').mkdir();(stage/'buffer/buffer.dyn').write_text('pub fn equal(a:[]const u8,b:[]const u8)bool{if a.len!=b.len{return false}\nfor i in 0..a.len{if a[i]!=b[i]{return false}}\nreturn true}\n')
  (stage/'platform').mkdir();(stage/'platform/platform.dyn').write_text('pub fn ticks()u64{return 100}\n')
  completion=(source/'completion.dyn').read_text()

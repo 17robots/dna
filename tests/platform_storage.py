@@ -45,7 +45,7 @@ fn main() {
         subprocess.run([DYN,'build',str(stage),'--'+mode,'--link',str(stage/'shim.o'),'--output',str(binary)],check=True)
         subprocess.run([str(binary)],check=True,timeout=10)
     (stage/'main.dyn').unlink()
-    for module in ('filesystem','host','cstring','owned_arena'):
+    for module in ('filesystem','host','cstring'):
         shutil.copytree(ROOT/'src'/module,stage/module)
     (stage/'main.dyn').write_text('use fs "std/fs"\nuse dna_fs "./filesystem"\nfn main() { file:=fs.File{}\n _=dna_fs.map_file(file.descriptor,1)\n dna_fs.resize(&file,1) catch {}\n _=dna_fs.WholeFileClones\n dna_fs.make_private_directory("unused") catch {}\n opened:=dna_fs.open_no_follow("unused") catch fs.File{}\n fs.close(&opened) }\n')
     for target in ('x86_64-macos','aarch64-macos','x86_64-windows','aarch64-windows','aarch64-linux'):

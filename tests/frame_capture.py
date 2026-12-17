@@ -101,7 +101,7 @@ struct FrameCapture {
   last_ms: i64,
   meta: [8192]u8,
   meta_length: usize,
-  owner: *mem.Arena,
+  owner: *NativeOwner,
   pixels: []u8,
   header: [32]u8,
   frames: u32,
@@ -272,12 +272,17 @@ fn capture_frame() {
   height := native_gui.surface.height
   size := #cast(usize, width) * #cast(usize, height) * 4
   if frame_capture.pixels.len != size {
-    if frame_capture.owner == nil {
-      frame_capture.owner = mem.arena_alloc(65536)
-    } else {
-      mem.arena_reset(frame_capture.owner)
+    native_owner_release(&frame_capture.owner)
+    box: region
+    owner: *NativeOwner = nil
+    buf: []u8
+    in box {
+      owner = #alloc(NativeOwner)
+      buf = #alloc([]u8, size)
     }
-    frame_capture.pixels = mem.push_bytes(frame_capture.owner, size)
+    owner.mem = #take(&box)
+    frame_capture.owner = owner
+    frame_capture.pixels = buf
   }
   flags: u64 = 0
   if native_gui.direct {

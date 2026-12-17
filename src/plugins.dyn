@@ -1,7 +1,7 @@
 use "heap/encoding/json"
 
 struct PluginState {
-  storage: *mem.Arena,
+  storage: RegionSlab,
   slots: []Plugin,
   commands: []PluginCommand,
   command_count: usize,
@@ -9,7 +9,7 @@ struct PluginState {
   pending_index: usize,
   log: []u8,
   log_length: usize,
-  buffers_arena: *mem.Arena,
+  buffers_slab: RegionSlab,
   incoming: []u8,
   edit: []u8,
   edit_length: usize,
@@ -48,25 +48,33 @@ fn json_text(value: *const json.Value, key: []const u8) []const u8 {
 }
 fn plugin_storage_ensure(app: *App) bool {
   state := &app.plugin_state
-  if state.storage != nil { return true }
-  need := 8 * #sizeof(Plugin) + 32 * #sizeof(PluginCommand) + #sizeof(Plugin) + 8192 + 256
-  allocated := arena_owner.try_create(need)
-  if allocated == nil { return false }
-  host.small_pages(allocated.data)
-  state.storage = allocated
-  state.slots = mem.push_array<Plugin>(allocated, 8)
-  state.commands = mem.push_array<PluginCommand>(allocated, 32)
-  state.pending = mem.push<Plugin>(allocated)
-  state.log = mem.push_bytes(allocated, 8192)
+  if state.slots.len > 0 { return true }
+  box := region(small_pages: true)
+  slots: []Plugin
+  commands: []PluginCommand
+  pending: *Plugin = nil
+  log: []u8
+  in box {
+    slots = #try_alloc([]Plugin, 8) catch { return false }
+    commands = #try_alloc([]PluginCommand, 32) catch { return false }
+    pending = #try_alloc(Plugin) catch { return false }
+    log = #try_alloc([]u8, 8192) catch { return false }
+  }
+  state.storage.mem = #take(&box)
+  state.slots = slots
+  state.commands = commands
+  state.pending = pending
+  state.log = log
   return true
 }
 fn plugin_buffers_ensure(app: *App) bool {
-  if app.plugin_state.incoming.len != 0 { return true }
-  allocated := arena_owner.create(524288 + 65536 + 64)
-  host.small_pages(allocated.data)
-  app.plugin_state.buffers_arena = allocated
-  app.plugin_state.incoming = mem.push_bytes(allocated, 524288)
-  app.plugin_state.edit = mem.push_bytes(allocated, 65536)
+  state := &app.plugin_state
+  if state.incoming.len != 0 { return true }
+  state.buffers_slab.mem = region(small_pages: true)
+  in state.buffers_slab.mem {
+    state.incoming = #alloc([]u8, 524288)
+    state.edit = #alloc([]u8, 65536)
+  }
   return true
 }
 fn plugin_release(app: *App) {
@@ -75,17 +83,14 @@ fn plugin_release(app: *App) {
       plugin_stop(app, index, "Plugins disabled.")
     }
   }
-  if app.plugin_state.buffers_arena != nil {
-    arena_owner.release(app.plugin_state.buffers_arena)
-    app.plugin_state.buffers_arena = nil
+  if app.plugin_state.incoming.len > 0 {
     empty: []u8
     app.plugin_state.incoming = empty
     app.plugin_state.edit = empty
     app.plugin_state.edit_length = 0
+    slab_release(&app.plugin_state.buffers_slab)
   }
-  if app.plugin_state.storage != nil {
-    arena_owner.release(app.plugin_state.storage)
-    app.plugin_state.storage = nil
+  if app.plugin_state.slots.len > 0 {
     empty_slots: []Plugin
     empty_cmds: []PluginCommand
     empty_log: []u8
@@ -95,6 +100,7 @@ fn plugin_release(app: *App) {
     app.plugin_state.pending = nil
     app.plugin_state.log = empty_log
     app.plugin_state.log_length = 0
+    slab_release(&app.plugin_state.storage)
   }
 }
 fn plugins_running(app: *App) bool {
@@ -324,31 +330,31 @@ fn plugin_run_command(app: *App, command_index: usize) {
     notice(app, "Plugin protocol v1 currently limits document requests to 64 KiB.")
     return
   }
-  allocated := arena_owner.create(1048576)
-  defer arena_owner.release(allocated)
-  message := mem.push_bytes(allocated, 524288)
-  escaped := mem.push_bytes(allocated, 524288)
-  used: usize = 0
-  add_text(message, &used, "{\"type\":\"command\",\"name\":")
-  add_text(message, &used, lsp_json_string(escaped, command.name[..command.length]))
-  add_text(message, &used, ",\"buffer\":")
-  add_number(message, &used, app.documents.active)
-  add_text(message, &used, ",\"revision\":")
-  add_number(message, &used, #cast(usize, app.documents.current.revision))
-  if plugin.read {
-    encoded := lsp_json_string(escaped, buffer.all(app.documents.current))
-    if encoded.len == 0 {
-      notice(app, "Buffer contains control characters unsupported by plugin JSON encoding.")
-      return
+  region {
+    message := #alloc([]u8, 524288)
+    escaped := #alloc([]u8, 524288)
+    used: usize = 0
+    add_text(message, &used, "{\"type\":\"command\",\"name\":")
+    add_text(message, &used, lsp_json_string(escaped, command.name[..command.length]))
+    add_text(message, &used, ",\"buffer\":")
+    add_number(message, &used, app.documents.active)
+    add_text(message, &used, ",\"revision\":")
+    add_number(message, &used, #cast(usize, app.documents.current.revision))
+    if plugin.read {
+      encoded := lsp_json_string(escaped, buffer.all(app.documents.current))
+      if encoded.len == 0 {
+        notice(app, "Buffer contains control characters unsupported by plugin JSON encoding.")
+        return
+      }
+      add_text(message, &used, ",\"text\":")
+      add_text(message, &used, encoded)
     }
-    add_text(message, &used, ",\"text\":")
-    add_text(message, &used, encoded)
-  }
-  add_text(message, &used, "}\n")
-  if plugin_send(plugin.process, &message[0], used) == 0 {
-    plugin_stop(app, command.owner, "Plugin request queue overflow; disabled.")
-  } else {
-    plugin.deadline = platform.ticks() + #cast(u64, app.config.plugin_timeout_ms)
+    add_text(message, &used, "}\n")
+    if plugin_send(plugin.process, &message[0], used) == 0 {
+      plugin_stop(app, command.owner, "Plugin request queue overflow; disabled.")
+    } else {
+      plugin.deadline = platform.ticks() + #cast(u64, app.config.plugin_timeout_ms)
+    }
   }
   app.prompt_state.panel = .None
 }

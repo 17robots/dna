@@ -175,7 +175,7 @@ def main():
         complete = work / 'complete'
         shutil.copytree(ROOT / 'installer', complete)
         for stage in (helpers, complete):
-            for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+            for module in ('filesystem', 'host', 'cstring'):
                 shutil.copytree(ROOT / 'src' / module, stage / module)
         for target in ('x86_64-windows', 'aarch64-windows'):
             for mode in ('debug', 'release'):

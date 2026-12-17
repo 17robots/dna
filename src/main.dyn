@@ -1,6 +1,5 @@
 use "./cstring"
 use "host"
-use mem "./owned_arena"
 
 extern fn notifications_start "dna_notify_start"() i32
 extern fn notifications_stop "dna_notify_stop"()
@@ -41,495 +40,314 @@ fn startup_failure(text: []const u8) i32 {
 fn editor_main() i32 {
   // Large documents map their file; the native guard survives truncation.
   files.set_mapper(map_file, unmap_file)
-  owned := arena_owner.create((#sizeof(App) + 128))
-  scratch := arena_owner.create(2097152)
+  // Fresh mappings are already zero. Opting out of huge pages keeps untouched
+  // state (path buffers, caches, pools) off the resident set instead of
+  // faulting all of it in up front.
+  region(small_pages: true) {
+    app := #alloc(App)
+    render_trace_open(app)
+    defer render_trace_close(app)
+    defer operations_release(app)
 
-  defer arena_owner.release(scratch)
-  defer arena_owner.release(owned)
+    app_init(app)
 
-  // Fresh mappings are already zero. Pushing uninitialized memory and opting
-  // out of huge pages keeps untouched state (path buffers, caches, pools) off
-  // the resident set instead of faulting all of it in up front.
-  host.small_pages(owned.data)
-  host.small_pages(scratch.data)
-  // Fresh OS pages stay untouched by push_array; App starts zeroed lazily.
-  app := &mem.push_array<App>(owned, 1)[0]
-  render_trace_open(app)
-  defer render_trace_close(app)
-  defer operations_release(app)
-
-  app_init(app, scratch)
-
-  if !new_buffer(app) {
-    #panic("document allocation failed")
-  }
-
-  // Keep conditional cleanup in helpers: repeating its guards in every unwind
-  // path makes current Dyn codegen spend tens of seconds compiling main.
-  defer release_editor_state(app)
-  defer replace_release(app)
-
-  cwd := host.current_directory(app.directory_state.path[..])
-  if cwd <= 0 {
-    #panic("working directory unavailable")
-  }
-
-  app.directory_state.length = cwd
-  app.workspace.project_length = copy_text(app.workspace.project[..], app.directory_state.path[..app.directory_state.length])
-  config_location(app)
-  config_refresh_schemas(app.configuration.path[..app.configuration.path_length])
-  language_root(app)
-
-  // --tui and --gui choose the frontend for this launch; remaining path
-  // arguments open as buffers (or a project directory if the first is a dir).
-  flag_frontend := settings.Frontend.Auto
-  target_seen := false
-  literal_paths := false
-  launch_directory := false
-  first_file_slot := #cast(usize, -1)
-  region {
-    arguments := host.arguments() catch {
-      #panic("arguments unavailable")
+    if !new_buffer(app) {
+      #panic("document allocation failed")
     }
-    for index in 1..arguments.len {
-      argument := arguments[index]
-      if !literal_paths && buffer.equal(argument, "--") {
-        literal_paths = true
-      } else if !literal_paths && buffer.equal(argument, "--tui") {
-        flag_frontend = .Tui
-      } else if !literal_paths && buffer.equal(argument, "--gui") {
-        flag_frontend = .Gui
-      } else if argument.len > 0 {
-        if !target_seen {
-          target_seen = true
-          launch_directory = launch_open(app, argument)
-          if !launch_directory {
-            first_file_slot = app.documents.active
-          }
-        } else {
-          expanded: [4096]u8
-          extra := expand_home(argument, expanded[..])
-          open_file(app, extra)
-          if first_file_slot == #cast(usize, -1) {
-            first_file_slot = app.documents.active
-          }
-        }
+
+    // Keep conditional cleanup in helpers: repeating its guards in every unwind
+    // path makes current Dyn codegen spend tens of seconds compiling main.
+    defer release_editor_state(app)
+    defer replace_release(app)
+
+    cwd := host.current_directory(app.directory_state.path[..])
+    if cwd <= 0 {
+      #panic("working directory unavailable")
+    }
+
+    app.directory_state.length = cwd
+    app.workspace.project_length = copy_text(app.workspace.project[..], app.directory_state.path[..app.directory_state.length])
+    config_location(app)
+    config_refresh_schemas(app.configuration.path[..app.configuration.path_length])
+    language_root(app)
+
+    // --tui and --gui choose the frontend for this launch; remaining path
+    // arguments open as buffers (or a project directory if the first is a dir).
+    flag_frontend := settings.Frontend.Auto
+    target_seen := false
+    literal_paths := false
+    launch_directory := false
+    first_file_slot := #cast(usize, -1)
+    region {
+      arguments := host.arguments() catch {
+        #panic("arguments unavailable")
       }
-    }
-  }
-  if first_file_slot != app.documents.active && first_file_slot < app.documents.slots.len && app.documents.slots[first_file_slot].document != nil && app.prompt_state.panel != .Message {
-    activate(app, first_file_slot)
-  }
-  launch_error: [512]u8
-  launch_error_length: usize = 0
-  if app.prompt_state.panel == .Message {
-    launch_error_length = copy_text(launch_error[..], app.prompt_state.message[..app.prompt_state.message_length])
-  }
-  terminal := frontend_choose(app, flag_frontend)
-  if terminal && !platform.tui_start() {
-    return startup_failure("--tui needs a terminal on stdin and stdout")
-  }
-  defer platform.tui_stop()
-  // Native notifications wake either frontend through its event queue.
-  gui_flags: u32 = 32
-  if terminal {
-    gui_flags = 16384
-  }
-  if !platform.init(gui_flags) {
-    if terminal { return startup_failure("terminal frontend could not start") }
-    return startup_failure("no usable display (set WAYLAND_DISPLAY or DISPLAY, or run dna --tui)")
-  }
-  defer platform.quit()
-
-  notifications := notifications_start() != 0
-  app.configuration.notifications = notifications
-  if notifications {
-    buffer.set_lazy_wake(notify_raw)
-    pattern.set_wake(notify_raw)
-  }
-  defer {
-    buffer.set_lazy_wake(nil)
-    pattern.set_wake(nil)
-    notifications_stop()
-  }
-
-  title: [64]u8
-  encoded_title := cstring.bounded(title[..], "DNA") catch {
-    #panic("title capacity")
-  }
-
-  egl_selected := egl_vendor_set()
-  window := platform.create_window(encoded_title, 1100, 760, 8224)
-  if egl_selected {
-    egl_vendor_clear()
-  }
-  if window == nil {
-    return startup_failure("window creation failed (no usable display or GPU driver; try dna --tui)")
-  }
-  defer platform.destroy_window(window)
-
-  renderer := platform.create_renderer(window, nil)
-  if renderer == nil {
-    return startup_failure("renderer creation failed (OpenGL 3.3 unavailable; try DNA_RENDERER=software or dna --tui)")
-  }
-  defer platform.destroy_renderer(renderer)
-  // Frames land on the display's refresh, evenly spaced and without tearing.
-  // DNA_VSYNC=0 opts out (timer pacing from the display refresh instead).
-  vsync_storage: [8]u8
-  vsync_setting := host.environment("DNA_VSYNC", vsync_storage[..]) catch vsync_storage[..0]
-  if !buffer.equal(vsync_setting, "0") {
-    // Probe support, then start with immediate presentation; draw() turns
-    // vsync on only while something animates.
-    app.view.vsync_supported = platform.render_vsync(renderer, 1) && platform.render_vsync(renderer, 0)
-  }
-  // Animation follows the window system's frame signal when it has one.
-  // DNA_FRAME_SIGNAL=0 keeps refresh pacing measured from presents.
-  signal_storage: [8]u8
-  signal_setting := host.environment("DNA_FRAME_SIGNAL", signal_storage[..]) catch signal_storage[..0]
-  if !buffer.equal(signal_setting, "0") {
-    app.view.frame_signal = platform.frame_request(renderer)
-  }
-  display_refresh(app, window)
-
-  defer release_popup(app)
-
-  if !terminal && !ttf.init() {
-    #panic("font init failed")
-  }
-  defer {
-    if !terminal {
-      ttf.quit()
-    }
-  }
-
-  startup_scale := platform.display_scale(window)
-  if startup_scale <= 0.0 {
-    startup_scale = 1.0
-  }
-  startup_points: f32 = 16.0
-  startup_line_height: f32 = 1.25
-  font_path: [4096]u8
-  font: rawptr = nil
-  if terminal {
-    font = ttf.open(&font_path[0], startup_points)
-  } else {
-    font_configured := startup_font_preference(app, font_path[..], &startup_points, &startup_line_height)
-    if !font_configured {
-      _ = cstring.bounded(font_path[..], "/usr/share/fonts/TTF/ZedMonoNerdFontMono-Regular.ttf") catch {
-        #panic("font path capacity")
-      }
-    }
-    initial_pixels := startup_points * startup_scale
-    font = ttf.open(&font_path[0], initial_pixels)
-    if font == nil && font_configured {
-      // Configured font unreadable: fall back to system default so startup still succeeds.
-      font_configured = false
-      _ = cstring.bounded(font_path[..], "/usr/share/fonts/TTF/ZedMonoNerdFontMono-Regular.ttf") catch {
-        #panic("font path capacity")
-      }
-      font = ttf.open(&font_path[0], initial_pixels)
-    }
-    if font == nil && !font_configured {
-      fallback := cstring.bounded(font_path[..], "/usr/share/fonts/noto/NotoSansMono-Regular.ttf") catch nil
-      if fallback != nil {
-        font = ttf.open(fallback, initial_pixels)
-      }
-    }
-    if font == nil && !font_configured && default_system_font(&font_path[0], 4096) != 0 {
-      font = ttf.open(&font_path[0], initial_pixels)
-    }
-  }
-  if font == nil {
-    return startup_failure("no monospace font found: install one, or set font in config.dcf or DNA_FONT")
-  }
-  app.fonts.original_font_length = copy_text(app.fonts.original_font_path[..], font_path[..c.string_length(&font_path[0], 4096)])
-  app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], app.fonts.original_font_path[..app.fonts.original_font_length])
-  defer ttf.close(font)
-  engine := ttf.engine(renderer)
-  if engine == nil {
-    #panic("text engine failed")
-  }
-  defer ttf.destroy_engine(engine)
-
-  // Rows are laid out per line (line_layout.dyn); the pane object starts
-  // empty like every other pane instead of copying the whole document.
-  empty: [1]u8 = [0]
-  document := ttf.create(engine, font, &empty[0], 0)
-  if document == nil {
-    #panic("document text failed")
-  }
-  defer ttf.destroy(document)
-  palette := ttf.create(engine, font, &empty[0], 0)
-  if palette == nil {
-    #panic("palette text failed")
-  }
-  defer ttf.destroy(palette)
-  if !ttf.whitespace_visible(document, true) || !ttf.wrap(document, 0) || !tint(document, theme().text) || !tint(palette, theme().text) {
-    #panic("text style failed")
-  }
-  chrome := ttf.create(engine, font, &empty[0], 0)
-  if chrome == nil {
-    #panic("chrome text failed")
-  }
-  defer ttf.destroy(chrome)
-  directory_text := ttf.create(engine, font, &empty[0], 0)
-  if directory_text == nil || !ttf.whitespace_visible(directory_text, true) || !ttf.wrap(directory_text, 0) || !tint(directory_text, theme().text) {
-    #panic("explorer text failed")
-  }
-  defer ttf.destroy(directory_text)
-  caret_text := ttf.create(engine, font, &empty[0], 0)
-  if caret_text == nil || !ttf.whitespace_visible(caret_text, true) || !ttf.wrap(caret_text, 0) {
-    #panic("caret text")
-  }
-  defer ttf.destroy(caret_text)
-  preview_text := ttf.create(engine, font, &empty[0], 0)
-  if preview_text == nil || !ttf.wrap(preview_text, 0) || !tint(preview_text, theme().text) {
-    #panic("preview text")
-  }
-  defer ttf.destroy(preview_text)
-  typography := Typography{ line_height: startup_line_height, palette_wrap: -1, primary_caret: caret_text, engine: engine, primary_document: document, original_font: font, preview_text: preview_text, directory_text: directory_text, chrome: chrome, font: font, palette: palette, points: startup_points, scale: startup_scale }
-  typography.observer = app
-  defer cleanup_config_fonts(&typography)
-  defer ui_cache_release(&typography)
-  defer release_background_services(app)
-  resize_font(&typography)
-  config_reload(app, &typography, true)
-  // Loading settings normally dismisses panels; retain a failed launch notice.
-  if launch_error_length > 0 && app.prompt_state.panel == .None {
-    notice(app, launch_error[..launch_error_length])
-  }
-  if launch_directory && app.prompt_state.panel == .None {
-    explorer_open(app)
-  }
-  if terminal {
-    app.config.document_padding = 0.0
-  }
-  environment: [16]u8
-  smoke_set := has_environment("DYN_EDITOR_SMOKE", environment[..])
-  input_storage: [64]u8
-  reduced_storage: [16]u8
-  reduced := host.environment("DNA_REDUCED_MOTION", reduced_storage[..]) catch reduced_storage[..0]
-  if reduced.len > 0 {
-    app.view.reduced_motion = buffer.equal(reduced, "1")
-  }
-  // Terminals cannot animate smoothly; everything snaps.
-  if terminal {
-    app.view.reduced_motion = true
-  }
-  if smoke_set {
-    startup_probe(app, &typography, renderer, window, input_storage[..])
-  }
-  frontend_handoff_restore(app, &typography)
-  render_request(app, RenderStartup)
-  draw(renderer, window, app, &typography)
-  event := platform.Event{}
-  receiving: bool = false
-  event_ready: bool = false
-  background_phase: usize = 0
-  background_pending: bool = true
-  background_again: bool = false
-  // In a window, native text input stays on: switching it on and off as panels
-  // change (the g menu, counts, leaving terminal input) restarts the input
-  // method, and on Wayland the next key can be lost. Instead, the text event
-  // the backend sends for a key that acted as a command (i, g, :) is dropped.
-  command_character: u32 = 0
-  defer save_wait(app)
-  for app.running {
-    // Ready input owns the next paint; maintenance runs only after that paint
-    // or while waiting for input, and can yield between service phases.
-    if !event_ready {
-      event_ready = render_trace_poll(app, &event)
-    }
-    if !event_ready && background_pending {
-      event_ready = background_input_slice(app, &typography, &background_phase, &event)
-      background_pending = background_phase != 0 || background_again
-      if background_phase == 0 {
-        background_again = false
-      }
-    }
-    if !app.running { break }
-
-    // Geometry changes must be presented before interpreting queued pointer input.
-    if (app.render_pending & (RenderConfig | RenderMacro)) != 0 {
-      draw(renderer, window, app, &typography)
-    }
-
-    wants_text := wants_text_input(app) || !platform.tui_active()
-    if wants_text != receiving {
-      if wants_text {
-        if !platform.start_text(window) {
-          #panic("start input failed")
-        }
-      } else {
-        if !platform.stop_text(window) {
-          #panic("stop input failed")
-        }
-      }
-      receiving = wants_text
-    }
-
-    wait_ms := editor_wait_ms(app, notifications)
-    if background_pending {
-      wait_ms = 0
-    }
-
-    if app.render_trace.enabled && wait_ms >= 100 {
-      render_trace_flush(&app.render_trace)
-    }
-
-    wait_started := operation_begin(app)
-
-    if event_ready {
-      operation_wake(app, "ready_poll", 0, true, wait_started)
-    } else if app.render_pending != 0 {
-      // Combine a worker update with already queued input, without delaying paint.
-      event_ready = render_trace_poll(app, &event)
-      operation_wake(app, "pending_poll", 0, event_ready, wait_started)
-      if !event_ready {
-        draw(renderer, window, app, &typography)
-        continue
-      }
-    } else {
-      event_ready = platform.wait_timeout(&event, wait_ms)
-      if event_ready {
-        render_trace_event(app, &event)
-      }
-      operation_wake(app, "wait", wait_ms, event_ready, wait_started)
-      if !event_ready {
-        background_pending = true
-        // Background slices wake the loop early; draw only when a frame is due.
-        if app.view.animation.active && animation_wait_ms(app, platform.ticks()) == 0 {
-          render_request(app, RenderAnimation)
-          draw(renderer, window, app, &typography)
-        }
-        continue
-      }
-    }
-    event_ready = false
-    input_started := operation_begin(app)
-    // Preserve event order, but draw once per bounded batch instead of once
-    // for both key-down and its following text event. Bound prevents starvation.
-    processed: usize = 0
-    redraw: bool = false
-    app.search_state.in_event_batch = true
-
-    for {
-      kind := #cast(u32, (event.words[0] & 4294967295))
-      if app.render_trace.enabled {
-        app.render_trace.events += 1
-        app.render_trace.last_event = kind
-      }
-      if kind >= 1024 && kind <= 1026 && app.render_pending != 0 {
-        draw(renderer, window, app, &typography)
-      }
-      if kind == platform.WorkerWakeEvent {
-        // Completion may arrive after its service phase in the current pass.
-        // Finish this pass, then revisit every phase before waiting for input.
-        background_again = true
-      } else if kind == 256 || kind == 528 {
-        run_command(app, &typography, .QuitAll)
-      } else if kind == 768 {
-        key := #cast(*const platform.KeyEvent, &event)
-        if app.composition.length > 0 {
-          if key.key == KeyEscape {
-            _ = platform.clear_composition(window)
-            app.composition.length = 0
-            redraw = true
-            render_request(app, RenderIme)
-          }
-        } else if !(key.repeated && (key.key == KeyEscape || (key.key == KeyX && (key.modifiers & ModCtrl) != 0 && !terminal_typing(app)))) {
-          app.input_state.character = platform.key_from_scancode(key.scancode, key.modifiers, false)
-          // Its text event follows; when the key was a command rather
-          // than typing, that text must not type (i must not type an i).
-          command_character = 0
-          if !wants_text_input(app) {
-            command_character = app.input_state.character
-            if command_character == 0 {
-              command_character = key.key
+      for index in 1..arguments.len {
+        argument := arguments[index]
+        if !literal_paths && buffer.equal(argument, "--") {
+          literal_paths = true
+        } else if !literal_paths && buffer.equal(argument, "--tui") {
+          flag_frontend = .Tui
+        } else if !literal_paths && buffer.equal(argument, "--gui") {
+          flag_frontend = .Gui
+        } else if argument.len > 0 {
+          if !target_seen {
+            target_seen = true
+            launch_directory = launch_open(app, argument)
+            if !launch_directory {
+              first_file_slot = app.documents.active
+            }
+          } else {
+            expanded: [4096]u8
+            extra := expand_home(argument, expanded[..])
+            open_file(app, extra)
+            if first_file_slot == #cast(usize, -1) {
+              first_file_slot = app.documents.active
             }
           }
-          key_input(app, &typography, key.key, key.modifiers)
-          app.input_state.character = 0
-          redraw = true
-          render_request(app, RenderKey)
-        }
-      } else if kind >= 1024 && kind <= 1026 {
-        had_hover := diagnostic_hover_visible(app)
-        mouse_event(renderer, window, app, &typography, &event, kind)
-        if kind == 1024 {
-          ui_cursor_update(app)
-        }
-        if kind != 1024 || app.pointer.dragging || had_hover || app.ui.redraw {
-          app.ui.redraw = false
-          redraw = true
-          render_request(app, RenderMouse)
-        }
-      } else if kind == 1027 {
-        if mouse_wheel(app, &typography, &event) {
-          redraw = true
-          render_request(app, RenderMouse)
-        }
-      } else if kind == platform.ImeEditEvent {
-        surrounding_edit_apply(app)
-        redraw = true
-        render_request(app, RenderText)
-      } else if kind == platform.InputOverflowEvent {
-        app.composition.length = 0
-        app.pointer.dragging = false
-        command_character = 0
-        notice(app, "Input was dropped because the input queue filled. Retry the last action.")
-        redraw = true
-        render_request(app, RenderWindow)
-      } else if kind == platform.PasteEvent {
-        // A whole bracketed paste from the terminal frontend.
-        paste_input(app, platform.tui_paste())
-        platform.tui_paste_clear()
-        redraw = true
-        render_request(app, RenderText)
-      } else if kind == 770 {
-        composition_update(app, #cast(*const platform.EditingEvent, &event))
-      } else if kind == 771 {
-        received := #cast(*const platform.TextEvent, &event)
-        typing := platform.tui_active() || wants_text_input(app)
-        if !platform.tui_active() && received.text != nil && command_character != 0 && command_character < 128 && c.string_length(received.text, 8) == 1 && #slice(received.text, 1)[0] == #cast(u8, command_character) {
-          typing = false
-        }
-        command_character = 0
-        if received.text != nil && typing {
-          length := c.string_length(received.text, 65536)
-          if length < 65536 {
-            text_input(app, #slice(received.text, length))
-          } else {
-            notice(app, "Text input exceeds capacity.")
-          }
-          redraw = true
-          render_request(app, RenderText)
         }
       }
-      if kind >= 512 && kind <= 540 {
-        if kind == 524 {
-          git_check_heads(app)
-        }
-        // Moving to another monitor can change its refresh rate.
-        display_refresh(app, window)
-        scale := platform.display_scale(window)
-        if scale > 0.0 && scale != typography.scale {
-          typography.scale = scale
-          resize_font(&typography)
+    }
+    if first_file_slot != app.documents.active && first_file_slot < app.documents.slots.len && app.documents.slots[first_file_slot].document != nil && app.prompt_state.panel != .Message {
+      activate(app, first_file_slot)
+    }
+    launch_error: [512]u8
+    launch_error_length: usize = 0
+    if app.prompt_state.panel == .Message {
+      launch_error_length = copy_text(launch_error[..], app.prompt_state.message[..app.prompt_state.message_length])
+    }
+    terminal := frontend_choose(app, flag_frontend)
+    if terminal && !platform.tui_start() {
+      return startup_failure("--tui needs a terminal on stdin and stdout")
+    }
+    defer platform.tui_stop()
+    // Native notifications wake either frontend through its event queue.
+    gui_flags: u32 = 32
+    if terminal {
+      gui_flags = 16384
+    }
+    if !platform.init(gui_flags) {
+      if terminal { return startup_failure("terminal frontend could not start") }
+      return startup_failure("no usable display (set WAYLAND_DISPLAY or DISPLAY, or run dna --tui)")
+    }
+    defer platform.quit()
+
+    notifications := notifications_start() != 0
+    app.configuration.notifications = notifications
+    if notifications {
+      buffer.set_lazy_wake(notify_raw)
+      pattern.set_wake(notify_raw)
+    }
+    defer {
+      buffer.set_lazy_wake(nil)
+      pattern.set_wake(nil)
+      notifications_stop()
+    }
+
+    title: [64]u8
+    encoded_title := cstring.bounded(title[..], "DNA") catch {
+      #panic("title capacity")
+    }
+
+    egl_selected := egl_vendor_set()
+    window := platform.create_window(encoded_title, 1100, 760, 8224)
+    if egl_selected {
+      egl_vendor_clear()
+    }
+    if window == nil {
+      return startup_failure("window creation failed (no usable display or GPU driver; try dna --tui)")
+    }
+    defer platform.destroy_window(window)
+
+    renderer := platform.create_renderer(window, nil)
+    if renderer == nil {
+      return startup_failure("renderer creation failed (OpenGL 3.3 unavailable; try DNA_RENDERER=software or dna --tui)")
+    }
+    defer platform.destroy_renderer(renderer)
+    // Frames land on the display's refresh, evenly spaced and without tearing.
+    // DNA_VSYNC=0 opts out (timer pacing from the display refresh instead).
+    vsync_storage: [8]u8
+    vsync_setting := host.environment("DNA_VSYNC", vsync_storage[..]) catch vsync_storage[..0]
+    if !buffer.equal(vsync_setting, "0") {
+      // Probe support, then start with immediate presentation; draw() turns
+      // vsync on only while something animates.
+      app.view.vsync_supported = platform.render_vsync(renderer, 1) && platform.render_vsync(renderer, 0)
+    }
+    // Animation follows the window system's frame signal when it has one.
+    // DNA_FRAME_SIGNAL=0 keeps refresh pacing measured from presents.
+    signal_storage: [8]u8
+    signal_setting := host.environment("DNA_FRAME_SIGNAL", signal_storage[..]) catch signal_storage[..0]
+    if !buffer.equal(signal_setting, "0") {
+      app.view.frame_signal = platform.frame_request(renderer)
+    }
+    display_refresh(app, window)
+
+    defer release_popup(app)
+
+    if !terminal && !ttf.init() {
+      #panic("font init failed")
+    }
+    defer {
+      if !terminal {
+        ttf.quit()
+      }
+    }
+
+    startup_scale := platform.display_scale(window)
+    if startup_scale <= 0.0 {
+      startup_scale = 1.0
+    }
+    startup_points: f32 = 16.0
+    startup_line_height: f32 = 1.25
+    font_path: [4096]u8
+    font: rawptr = nil
+    if terminal {
+      font = ttf.open(&font_path[0], startup_points)
+    } else {
+      font_configured := startup_font_preference(app, font_path[..], &startup_points, &startup_line_height)
+      if !font_configured {
+        _ = cstring.bounded(font_path[..], "/usr/share/fonts/TTF/ZedMonoNerdFontMono-Regular.ttf") catch {
+          #panic("font path capacity")
         }
       }
-      if kind == 770 {
-        redraw = true
-        render_request(app, RenderIme)
+      initial_pixels := startup_points * startup_scale
+      font = ttf.open(&font_path[0], initial_pixels)
+      if font == nil && font_configured {
+        // Configured font unreadable: fall back to system default so startup still succeeds.
+        font_configured = false
+        _ = cstring.bounded(font_path[..], "/usr/share/fonts/TTF/ZedMonoNerdFontMono-Regular.ttf") catch {
+          #panic("font path capacity")
+        }
+        font = ttf.open(&font_path[0], initial_pixels)
       }
-      if kind == 256 || (kind >= 512 && kind <= 540) {
-        redraw = true
-        render_request(app, RenderWindow)
+      if font == nil && !font_configured {
+        fallback := cstring.bounded(font_path[..], "/usr/share/fonts/noto/NotoSansMono-Regular.ttf") catch nil
+        if fallback != nil {
+          font = ttf.open(fallback, initial_pixels)
+        }
+      }
+      if font == nil && !font_configured && default_system_font(&font_path[0], 4096) != 0 {
+        font = ttf.open(&font_path[0], initial_pixels)
+      }
+    }
+    if font == nil {
+      return startup_failure("no monospace font found: install one, or set font in config.dcf or DNA_FONT")
+    }
+    app.fonts.original_font_length = copy_text(app.fonts.original_font_path[..], font_path[..c.string_length(&font_path[0], 4096)])
+    app.fonts.active_font_length = copy_text(app.fonts.active_font_path[..], app.fonts.original_font_path[..app.fonts.original_font_length])
+    defer ttf.close(font)
+    engine := ttf.engine(renderer)
+    if engine == nil {
+      #panic("text engine failed")
+    }
+    defer ttf.destroy_engine(engine)
+
+    // Rows are laid out per line (line_layout.dyn); the pane object starts
+    // empty like every other pane instead of copying the whole document.
+    empty: [1]u8 = [0]
+    document := ttf.create(engine, font, &empty[0], 0)
+    if document == nil {
+      #panic("document text failed")
+    }
+    defer ttf.destroy(document)
+    palette := ttf.create(engine, font, &empty[0], 0)
+    if palette == nil {
+      #panic("palette text failed")
+    }
+    defer ttf.destroy(palette)
+    if !ttf.whitespace_visible(document, true) || !ttf.wrap(document, 0) || !tint(document, theme().text) || !tint(palette, theme().text) {
+      #panic("text style failed")
+    }
+    chrome := ttf.create(engine, font, &empty[0], 0)
+    if chrome == nil {
+      #panic("chrome text failed")
+    }
+    defer ttf.destroy(chrome)
+    directory_text := ttf.create(engine, font, &empty[0], 0)
+    if directory_text == nil || !ttf.whitespace_visible(directory_text, true) || !ttf.wrap(directory_text, 0) || !tint(directory_text, theme().text) {
+      #panic("explorer text failed")
+    }
+    defer ttf.destroy(directory_text)
+    caret_text := ttf.create(engine, font, &empty[0], 0)
+    if caret_text == nil || !ttf.whitespace_visible(caret_text, true) || !ttf.wrap(caret_text, 0) {
+      #panic("caret text")
+    }
+    defer ttf.destroy(caret_text)
+    preview_text := ttf.create(engine, font, &empty[0], 0)
+    if preview_text == nil || !ttf.wrap(preview_text, 0) || !tint(preview_text, theme().text) {
+      #panic("preview text")
+    }
+    defer ttf.destroy(preview_text)
+    typography := Typography{ line_height: startup_line_height, palette_wrap: -1, primary_caret: caret_text, engine: engine, primary_document: document, original_font: font, preview_text: preview_text, directory_text: directory_text, chrome: chrome, font: font, palette: palette, points: startup_points, scale: startup_scale }
+    typography.observer = app
+    defer cleanup_config_fonts(&typography)
+    defer ui_cache_release(&typography)
+    defer release_background_services(app)
+    resize_font(&typography)
+    config_reload(app, &typography, true)
+    // Loading settings normally dismisses panels; retain a failed launch notice.
+    if launch_error_length > 0 && app.prompt_state.panel == .None {
+      notice(app, launch_error[..launch_error_length])
+    }
+    if launch_directory && app.prompt_state.panel == .None {
+      explorer_open(app)
+    }
+    if terminal {
+      app.config.document_padding = 0.0
+    }
+    environment: [16]u8
+    smoke_set := has_environment("DYN_EDITOR_SMOKE", environment[..])
+    input_storage: [64]u8
+    reduced_storage: [16]u8
+    reduced := host.environment("DNA_REDUCED_MOTION", reduced_storage[..]) catch reduced_storage[..0]
+    if reduced.len > 0 {
+      app.view.reduced_motion = buffer.equal(reduced, "1")
+    }
+    // Terminals cannot animate smoothly; everything snaps.
+    if terminal {
+      app.view.reduced_motion = true
+    }
+    if smoke_set {
+      startup_probe(app, &typography, renderer, window, input_storage[..])
+    }
+    frontend_handoff_restore(app, &typography)
+    render_request(app, RenderStartup)
+    draw(renderer, window, app, &typography)
+    event := platform.Event{}
+    receiving: bool = false
+    event_ready: bool = false
+    background_phase: usize = 0
+    background_pending: bool = true
+    background_again: bool = false
+    // In a window, native text input stays on: switching it on and off as panels
+    // change (the g menu, counts, leaving terminal input) restarts the input
+    // method, and on Wayland the next key can be lost. Instead, the text event
+    // the backend sends for a key that acted as a command (i, g, :) is dropped.
+    command_character: u32 = 0
+    defer save_wait(app)
+    for app.running {
+      // Ready input owns the next paint; maintenance runs only after that paint
+      // or while waiting for input, and can yield between service phases.
+      if !event_ready {
+        event_ready = render_trace_poll(app, &event)
+      }
+      if !event_ready && background_pending {
+        event_ready = background_input_slice(app, &typography, &background_phase, &event)
+        background_pending = background_phase != 0 || background_again
+        if background_phase == 0 {
+          background_again = false
+        }
+      }
+      if !app.running { break }
+
+      // Geometry changes must be presented before interpreting queued pointer input.
+      if (app.render_pending & (RenderConfig | RenderMacro)) != 0 {
+        draw(renderer, window, app, &typography)
       }
 
-      input_now := wants_text_input(app) || !platform.tui_active()
-      if input_now != receiving {
-        if input_now {
+      wants_text := wants_text_input(app) || !platform.tui_active()
+      if wants_text != receiving {
+        if wants_text {
           if !platform.start_text(window) {
             #panic("start input failed")
           }
@@ -538,35 +356,209 @@ fn editor_main() i32 {
             #panic("stop input failed")
           }
         }
-        receiving = input_now
+        receiving = wants_text
       }
-      processed += 1
 
-      if !app.running || processed >= 256 || !render_trace_poll(app, &event) { break }
-    }
-    app.search_state.in_event_batch = false
-    search_preview_flush(app)
-    operation_end(app, "input", input_started)
-    app.render_trace.event_seen = 0
+      wait_ms := editor_wait_ms(app, notifications)
+      if background_pending {
+        wait_ms = 0
+      }
 
-    if (redraw || app.render_pending != 0) && app.running {
-      draw(renderer, window, app, &typography)
-    }
-    if app.running {
-      event_ready = background_input_slice(app, &typography, &background_phase, &event)
-      background_pending = background_phase != 0 || background_again
-      if background_phase == 0 {
-        background_again = false
+      if app.render_trace.enabled && wait_ms >= 100 {
+        render_trace_flush(&app.render_trace)
+      }
+
+      wait_started := operation_begin(app)
+
+      if event_ready {
+        operation_wake(app, "ready_poll", 0, true, wait_started)
+      } else if app.render_pending != 0 {
+        // Combine a worker update with already queued input, without delaying paint.
+        event_ready = render_trace_poll(app, &event)
+        operation_wake(app, "pending_poll", 0, event_ready, wait_started)
+        if !event_ready {
+          draw(renderer, window, app, &typography)
+          continue
+        }
+      } else {
+        event_ready = platform.wait_timeout(&event, wait_ms)
+        if event_ready {
+          render_trace_event(app, &event)
+        }
+        operation_wake(app, "wait", wait_ms, event_ready, wait_started)
+        if !event_ready {
+          background_pending = true
+          // Background slices wake the loop early; draw only when a frame is due.
+          if app.view.animation.active && animation_wait_ms(app, platform.ticks()) == 0 {
+            render_request(app, RenderAnimation)
+            draw(renderer, window, app, &typography)
+          }
+          continue
+        }
+      }
+      event_ready = false
+      input_started := operation_begin(app)
+      // Preserve event order, but draw once per bounded batch instead of once
+      // for both key-down and its following text event. Bound prevents starvation.
+      processed: usize = 0
+      redraw: bool = false
+      app.search_state.in_event_batch = true
+
+      for {
+        kind := #cast(u32, (event.words[0] & 4294967295))
+        if app.render_trace.enabled {
+          app.render_trace.events += 1
+          app.render_trace.last_event = kind
+        }
+        if kind >= 1024 && kind <= 1026 && app.render_pending != 0 {
+          draw(renderer, window, app, &typography)
+        }
+        if kind == platform.WorkerWakeEvent {
+          // Completion may arrive after its service phase in the current pass.
+          // Finish this pass, then revisit every phase before waiting for input.
+          background_again = true
+        } else if kind == 256 || kind == 528 {
+          run_command(app, &typography, .QuitAll)
+        } else if kind == 768 {
+          key := #cast(*const platform.KeyEvent, &event)
+          if app.composition.length > 0 {
+            if key.key == KeyEscape {
+              _ = platform.clear_composition(window)
+              app.composition.length = 0
+              redraw = true
+              render_request(app, RenderIme)
+            }
+          } else if !(key.repeated && (key.key == KeyEscape || (key.key == KeyX && (key.modifiers & ModCtrl) != 0 && !terminal_typing(app)))) {
+            app.input_state.character = platform.key_from_scancode(key.scancode, key.modifiers, false)
+            // Its text event follows; when the key was a command rather
+            // than typing, that text must not type (i must not type an i).
+            command_character = 0
+            if !wants_text_input(app) {
+              command_character = app.input_state.character
+              if command_character == 0 {
+                command_character = key.key
+              }
+            }
+            key_input(app, &typography, key.key, key.modifiers)
+            app.input_state.character = 0
+            redraw = true
+            render_request(app, RenderKey)
+          }
+        } else if kind >= 1024 && kind <= 1026 {
+          had_hover := diagnostic_hover_visible(app)
+          mouse_event(renderer, window, app, &typography, &event, kind)
+          if kind == 1024 {
+            ui_cursor_update(app)
+          }
+          if kind != 1024 || app.pointer.dragging || had_hover || app.ui.redraw {
+            app.ui.redraw = false
+            redraw = true
+            render_request(app, RenderMouse)
+          }
+        } else if kind == 1027 {
+          if mouse_wheel(app, &typography, &event) {
+            redraw = true
+            render_request(app, RenderMouse)
+          }
+        } else if kind == platform.ImeEditEvent {
+          surrounding_edit_apply(app)
+          redraw = true
+          render_request(app, RenderText)
+        } else if kind == platform.InputOverflowEvent {
+          app.composition.length = 0
+          app.pointer.dragging = false
+          command_character = 0
+          notice(app, "Input was dropped because the input queue filled. Retry the last action.")
+          redraw = true
+          render_request(app, RenderWindow)
+        } else if kind == platform.PasteEvent {
+          // A whole bracketed paste from the terminal frontend.
+          paste_input(app, platform.tui_paste())
+          platform.tui_paste_clear()
+          redraw = true
+          render_request(app, RenderText)
+        } else if kind == 770 {
+          composition_update(app, #cast(*const platform.EditingEvent, &event))
+        } else if kind == 771 {
+          received := #cast(*const platform.TextEvent, &event)
+          typing := platform.tui_active() || wants_text_input(app)
+          if !platform.tui_active() && received.text != nil && command_character != 0 && command_character < 128 && c.string_length(received.text, 8) == 1 && #slice(received.text, 1)[0] == #cast(u8, command_character) {
+            typing = false
+          }
+          command_character = 0
+          if received.text != nil && typing {
+            length := c.string_length(received.text, 65536)
+            if length < 65536 {
+              text_input(app, #slice(received.text, length))
+            } else {
+              notice(app, "Text input exceeds capacity.")
+            }
+            redraw = true
+            render_request(app, RenderText)
+          }
+        }
+        if kind >= 512 && kind <= 540 {
+          if kind == 524 {
+            git_check_heads(app)
+          }
+          // Moving to another monitor can change its refresh rate.
+          display_refresh(app, window)
+          scale := platform.display_scale(window)
+          if scale > 0.0 && scale != typography.scale {
+            typography.scale = scale
+            resize_font(&typography)
+          }
+        }
+        if kind == 770 {
+          redraw = true
+          render_request(app, RenderIme)
+        }
+        if kind == 256 || (kind >= 512 && kind <= 540) {
+          redraw = true
+          render_request(app, RenderWindow)
+        }
+
+        input_now := wants_text_input(app) || !platform.tui_active()
+        if input_now != receiving {
+          if input_now {
+            if !platform.start_text(window) {
+              #panic("start input failed")
+            }
+          } else {
+            if !platform.stop_text(window) {
+              #panic("stop input failed")
+            }
+          }
+          receiving = input_now
+        }
+        processed += 1
+
+        if !app.running || processed >= 256 || !render_trace_poll(app, &event) { break }
+      }
+      app.search_state.in_event_batch = false
+      search_preview_flush(app)
+      operation_end(app, "input", input_started)
+      app.render_trace.event_seen = 0
+
+      if (redraw || app.render_pending != 0) && app.running {
+        draw(renderer, window, app, &typography)
+      }
+      if app.running {
+        event_ready = background_input_slice(app, &typography, &background_phase, &event)
+        background_pending = background_phase != 0 || background_again
+        if background_phase == 0 {
+          background_again = false
+        }
       }
     }
-  }
 
-  if !buffer.dirty_cached(app.documents.current) {
-    files.discard_recovery(app.documents.file)
-  }
+    if !buffer.dirty_cached(app.documents.current) {
+      files.discard_recovery(app.documents.file)
+    }
 
-  if smoke_set {
-    finish_probe(app)
+    if smoke_set {
+      finish_probe(app)
+    }
+    return 0
   }
-  return 0
 }

@@ -11,7 +11,7 @@ struct ConfigurationState {
   shell_path: [4096]u8,
   path: [4096]u8,
   path_length: usize,
-  storage: *mem.Arena,
+  storage: RegionSlab,
   binding_commands: []u8,
   task_commands: [3072]u8,
   setting_key: [128]u8,
@@ -51,26 +51,25 @@ extern fn path_watch_open "dna_path_watch_open"(path: *const u8) rawptr
 extern fn path_watch_poll "dna_path_watch_poll"(watcher: rawptr) i32
 extern fn path_watch_close "dna_path_watch_close"(watcher: rawptr)
 fn configuration_storage_ensure(app: *App) {
-  if app.configuration.storage != nil { return }
-  allocated := arena_owner.create(32768 + 16384 + 128)
-  host.small_pages(allocated.data)
-  app.configuration.storage = allocated
-  app.configuration.global_source = mem.push_bytes(allocated, 32768)
-  app.configuration.binding_commands = mem.push_bytes(allocated, 16384)
+  if app.configuration.global_source.len > 0 { return }
+  app.configuration.storage.mem = region(small_pages: true)
+  in app.configuration.storage.mem {
+    app.configuration.global_source = #alloc([]u8, 32768)
+    app.configuration.binding_commands = #alloc([]u8, 16384)
+  }
 }
 fn configuration_release(app: *App) {
   if app.configuration.watcher != nil {
     path_watch_close(app.configuration.watcher)
     app.configuration.watcher = nil
   }
-  if app.configuration.storage != nil {
-    arena_owner.release(app.configuration.storage)
-    app.configuration.storage = nil
+  if app.configuration.global_source.len > 0 {
     empty: []u8
     app.configuration.global_source = empty
     app.configuration.global_source_length = 0
     app.configuration.global_source_ready = false
     app.configuration.binding_commands = empty
+    slab_release(&app.configuration.storage)
   }
 }
 extern fn default_system_font "dna_default_font"(output: *u8, capacity: usize) i32
@@ -125,13 +124,11 @@ fn startup_font_preference(app: *App, font_path: []u8, points: *f32, line_height
   path := app.configuration.path[..app.configuration.path_length]
   meta := files.metadata(path) catch fs.Metadata{}
   if (meta.mode & 61440) != 32768 { return env_configured }
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
   region {
     read := fs.read_text_bounded(#cast(str, path), 16384) catch { return env_configured }
-    prepared := config_prepare_source(app, #cast(str, path), read)
+    prepared := config_prepare_source(#cast(str, path), read)
     if !prepared.ok { return env_configured }
-    parsed := scratch_settings(app)
+    parsed := #alloc(settings.Settings)
     settings.defaults(parsed)
     layer := settings.Layer{}
     if !settings.parse_layer(prepared.text, parsed, &layer) { return env_configured }
@@ -159,17 +156,14 @@ fn startup_font_preference(app: *App, font_path: []u8, points: *f32, line_height
   }
   return false
 }
-fn config_prepare_source(app: *App, path: str, raw: str) PreparedConfig {
+fn config_prepare_source(path: str, raw: str) PreparedConfig in region {
   if raw.len == 0 || !settings.is_dcf_path(path) { return .{ ok: true, text: raw } }
-  normalized := mem.push_bytes(app.scratch, 32768)
-  if normalized.len < 32768 { return .{ ok: false, error_line: 1 } }
+  normalized := #alloc([]u8, 32768)
   res := settings.normalize_dcf(raw, normalized)
   if !res.ok { return .{ ok: false, error_line: res.error_line } }
   return .{ ok: true, text: #cast(str, normalized[..res.length]) }
 }
 fn config_check(app: *App) {
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
   region {
     parsed := settings.Settings{}
     settings.defaults(&parsed)
@@ -182,7 +176,7 @@ fn config_check(app: *App) {
           notice(app, "Config check failed: cannot read global config (max 16 KiB).")
           return
         }
-        prepared := config_prepare_source(app, #cast(str, path), read)
+        prepared := config_prepare_source(#cast(str, path), read)
         if !prepared.ok {
           msg: [256]u8
           used: usize = 0
@@ -209,7 +203,7 @@ fn config_check(app: *App) {
         notice(app, "Config check failed: cannot read project config (max 16 KiB).")
         return
       }
-      pprepared := config_prepare_source(app, #cast(str, ppath), pread)
+      pprepared := config_prepare_source(#cast(str, ppath), pread)
       if !pprepared.ok {
         msg: [256]u8
         used: usize = 0
@@ -262,8 +256,6 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     return
   }
   path := app.configuration.path[..app.configuration.path_length]
-  mark := mem.arena_mark(app.scratch)
-  defer mem.arena_rewind(app.scratch, mark)
   region {
     // Without a global file the defaults stand in, and a dna.toml still applies.
     read: str = ""
@@ -280,7 +272,7 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
         return
       }
     }
-    prepared := config_prepare_source(app, #cast(str, path), read)
+    prepared := config_prepare_source(#cast(str, path), read)
     if !prepared.ok {
       message: [256]u8
       used: usize = 0
@@ -316,7 +308,7 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     project_sections_apply(app, &parsed, &global_layer, source)
     // :set values for this session apply last; locks still hold.
     if app.configuration.overrides_length > 0 || app.configuration.module_overrides_length > 0 || app.configuration.place_overrides_length > 0 {
-      overrides := mem.push_bytes(app.scratch, 8192)
+      overrides := #alloc([]u8, 8192)
       session_layer := settings.Layer{ project: true, trusted: true, session: true }
       session_layer.locks = global_layer.locks
       session_layer.lock_count = global_layer.lock_count

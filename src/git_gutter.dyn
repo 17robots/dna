@@ -22,11 +22,11 @@ enum GitActionKind { None, Preview, Revert, Blame }
 // Rows of the current text; a deletion has count 0 and marks the row after it.
 struct GitHunk { first: usize, count: usize, old_first: usize, old_count: usize, kind: GitHunkKind }
 struct GitDiff {
-  // owner holds this struct; arena owns base_hashes (8 bytes per HEAD line);
-  // current_arena owns reusable current_hashes updated incrementally on edits.
-  owner: *mem.Arena,
-  arena: *mem.Arena,
-  current_arena: *mem.Arena,
+  // owner holds this struct; base_slab owns base_hashes (8 bytes per HEAD line);
+  // current_slab owns reusable current_hashes updated incrementally on edits.
+  owner: RegionSlab,
+  base_slab: RegionSlab,
+  current_slab: RegionSlab,
   current_hashes: []u64,
   current_count: usize,
   current_revision: u64,
@@ -55,6 +55,15 @@ struct GitDiff {
   due: u64,
 }
 
+fn git_diff_create() *GitDiff {
+  box := region(small_pages: true)
+  diff: *GitDiff = nil
+  in box {
+    diff = #alloc(GitDiff)
+  }
+  diff.owner.mem = #take(&box)
+  return diff
+}
 fn git_release(slot: *Slot) {
   diff := slot.git
   slot.git_outside = false
@@ -65,14 +74,10 @@ fn git_release(slot: *Slot) {
   if diff.action_job != nil {
     job_close(diff.action_job)
   }
-  if diff.arena != nil {
-    arena_owner.release(diff.arena)
-  }
-  if diff.current_arena != nil {
-    arena_owner.release(diff.current_arena)
-  }
+  slab_release(&diff.base_slab)
+  slab_release(&diff.current_slab)
   slot.git = nil
-  arena_owner.release(diff.owner)
+  slab_release(&diff.owner)
 }
 fn git_wait_ms(app: *const App, now: u64, current: i32) i32 {
   delay := current
@@ -328,8 +333,11 @@ fn git_hunk(diff: *GitDiff, first: usize, inserted: usize, old_first: usize, del
   diff.hunks[diff.hunk_count] = GitHunk{ first: first, count: inserted, old_first: old_first, old_count: deleted, kind: kind }
   diff.hunk_count += 1
 }
-fn git_hash_text(arena: *mem.Arena, text: []const u8) []u64 {
-  if text.len == 0 { return mem.push_array<u64>(arena, 0) }
+fn git_hash_text(text: []const u8) []u64 in region {
+  if text.len == 0 {
+    empty: []u64
+    return empty
+  }
   lines: usize = 0
   for byte in text {
     if byte == 10 {
@@ -339,7 +347,7 @@ fn git_hash_text(arena: *mem.Arena, text: []const u8) []u64 {
   if text[text.len - 1] != 10 {
     lines += 1
   }
-  hashes := mem.push_array<u64>(arena, lines)
+  hashes := #alloc([]u64, lines)
   line_idx: usize = 0
   h: u64 = GitHashOffset
   line_len: u64 = 0
@@ -404,17 +412,15 @@ fn git_current_ensure(diff: *GitDiff, needed: usize) bool {
   for cap < needed {
     cap *= 2
   }
-  next_arena := arena_owner.try_create(cap * #sizeof(u64) + 64)
-  if next_arena == nil { return false }
-  host.small_pages(next_arena.data)
-  next := mem.push_array<u64>(next_arena, cap)
+  box := region(small_pages: true)
+  next: []u64
+  in box {
+    next = #try_alloc([]u64, cap) catch { return false }
+  }
   if diff.current_count > 0 {
     _ = buffer.copy_bytes(#cast(*u8, &next[0]), #cast(*const u8, &diff.current_hashes[0]), diff.current_count * #sizeof(u64))
   }
-  if diff.current_arena != nil {
-    arena_owner.release(diff.current_arena)
-  }
-  diff.current_arena = next_arena
+  diff.current_slab.mem = #take(&box)
   diff.current_hashes = next
   return true
 }
@@ -452,104 +458,127 @@ fn git_diff_hashes(diff: *GitDiff, a: []const u64, b: []const u64) {
   stack_v: [68]isize
   stack_trace: [600]i32
   stack_rev: [36]GitHunk
-  work: *mem.Arena = nil
-  defer {
-    if work != nil {
-      arena_owner.release(work)
-    }
-  }
-  v: []isize = stack_v[..0]
-  trace: []i32 = stack_trace[..0]
-  if max_d > 32 {
-    work_bytes := (2 * max_d + 3) * #sizeof(isize) + trace_count * #sizeof(i32) + (max_d + 2) * #sizeof(GitHunk) + 4096
-    work = arena_owner.create(work_bytes)
-    host.small_pages(work.data)
-    v = mem.push_array<isize>(work, 2 * max_d + 3)
-    trace = mem.push_array<i32>(work, trace_count)
-  } else {
-    v = stack_v[..2 * max_d + 3]
-    trace = stack_trace[..trace_count]
-  }
-  offset := #cast(isize, max_d)
-  found_d: isize = -1
-  for d_u in 0..max_d + 1 {
-    d := #cast(isize, d_u)
-    base_idx := d_u * (d_u + 1) / 2
-    k := -d
-    for k <= d {
-      x: isize = 0
-      if d == 0 {
-        x = 0
-      } else if k == -d || (k != d && v[#cast(usize, offset + k - 1)] < v[#cast(usize, offset + k + 1)]) {
-        x = v[#cast(usize, offset + k + 1)]
-      } else {
-        x = v[#cast(usize, offset + k - 1)] + 1
-      }
-      y := x - k
-      for x < #cast(isize, na) && y < #cast(isize, nb) && a_mid[#cast(usize, x)] == b_mid[#cast(usize, y)] {
-        x += 1
-        y += 1
-      }
-      v[#cast(usize, offset + k)] = x
-      trace[base_idx + #cast(usize, (k + d) / 2)] = #cast(i32, x)
-      if x >= #cast(isize, na) && y >= #cast(isize, nb) {
-        found_d = d
-        break
-      }
-      k += 2
-    }
-    if found_d >= 0 { break }
-  }
-  if found_d < 0 {
-    git_hunk(diff, prefix, nb, prefix, na)
-    return
-  }
-  // Backtrack to collect hunks in reverse, then emit in forward order.
-  reversed: []GitHunk = stack_rev[..0]
-  if work != nil {
-    reversed = mem.push_array<GitHunk>(work, #cast(usize, found_d) + 2)
-  } else {
-    reversed = stack_rev[..#cast(usize, found_d) + 2]
-  }
-  rev_count: usize = 0
-  x := #cast(isize, na)
-  y := #cast(isize, nb)
-  cur_new_end: isize = -1
-  cur_old_end: isize = -1
-  cur_new_count: usize = 0
-  cur_old_count: usize = 0
-  d := found_d
-  for d > 0 {
-    k := x - y
-    prev_d := d - 1
-    prev_base := #cast(usize, prev_d) * #cast(usize, prev_d + 1) / 2
-    prev_k: isize = 0
-    if k == -d {
-      prev_k = k + 1
-    } else if k == d {
-      prev_k = k - 1
+  region(small_pages: true) {
+    v: []isize = stack_v[..0]
+    trace: []i32 = stack_trace[..0]
+    if max_d > 32 {
+      v = #alloc([]isize, 2 * max_d + 3)
+      trace = #alloc([]i32, trace_count)
     } else {
-      left_x := #cast(isize, trace[prev_base + #cast(usize, (k - 1 + prev_d) / 2)])
-      up_x := #cast(isize, trace[prev_base + #cast(usize, (k + 1 + prev_d) / 2)])
-      if left_x < up_x {
+      v = stack_v[..2 * max_d + 3]
+      trace = stack_trace[..trace_count]
+    }
+    offset := #cast(isize, max_d)
+    found_d: isize = -1
+    for d_u in 0..max_d + 1 {
+      d := #cast(isize, d_u)
+      base_idx := d_u * (d_u + 1) / 2
+      k := -d
+      for k <= d {
+        x: isize = 0
+        if d == 0 {
+          x = 0
+        } else if k == -d || (k != d && v[#cast(usize, offset + k - 1)] < v[#cast(usize, offset + k + 1)]) {
+          x = v[#cast(usize, offset + k + 1)]
+        } else {
+          x = v[#cast(usize, offset + k - 1)] + 1
+        }
+        y := x - k
+        for x < #cast(isize, na) && y < #cast(isize, nb) && a_mid[#cast(usize, x)] == b_mid[#cast(usize, y)] {
+          x += 1
+          y += 1
+        }
+        v[#cast(usize, offset + k)] = x
+        trace[base_idx + #cast(usize, (k + d) / 2)] = #cast(i32, x)
+        if x >= #cast(isize, na) && y >= #cast(isize, nb) {
+          found_d = d
+          break
+        }
+        k += 2
+      }
+      if found_d >= 0 { break }
+    }
+    if found_d < 0 {
+      git_hunk(diff, prefix, nb, prefix, na)
+      return
+    }
+    // Backtrack to collect hunks in reverse, then emit in forward order.
+    reversed: []GitHunk = stack_rev[..0]
+    if max_d > 32 {
+      reversed = #alloc([]GitHunk, #cast(usize, found_d) + 2)
+    } else {
+      reversed = stack_rev[..#cast(usize, found_d) + 2]
+    }
+    rev_count: usize = 0
+    x := #cast(isize, na)
+    y := #cast(isize, nb)
+    cur_new_end: isize = -1
+    cur_old_end: isize = -1
+    cur_new_count: usize = 0
+    cur_old_count: usize = 0
+    d := found_d
+    for d > 0 {
+      k := x - y
+      prev_d := d - 1
+      prev_base := #cast(usize, prev_d) * #cast(usize, prev_d + 1) / 2
+      prev_k: isize = 0
+      if k == -d {
         prev_k = k + 1
-      } else {
+      } else if k == d {
         prev_k = k - 1
+      } else {
+        left_x := #cast(isize, trace[prev_base + #cast(usize, (k - 1 + prev_d) / 2)])
+        up_x := #cast(isize, trace[prev_base + #cast(usize, (k + 1 + prev_d) / 2)])
+        if left_x < up_x {
+          prev_k = k + 1
+        } else {
+          prev_k = k - 1
+        }
       }
+      prev_x := #cast(isize, trace[prev_base + #cast(usize, (prev_k + prev_d) / 2)])
+      prev_y := prev_x - prev_k
+      // Diagonal snake after the edit at (edit_x, edit_y).
+      is_insert := prev_k == k + 1
+      edit_x := prev_x
+      edit_y := prev_y
+      if is_insert {
+        edit_y = prev_y + 1
+      } else {
+        edit_x = prev_x + 1
+      }
+      // If there was a diagonal snake separating this edit from the previous hunk, flush the hunk.
+      if cur_new_end >= 0 && edit_y < cur_new_end - #cast(isize, cur_new_count) {
+        hunk_start := prefix + #cast(usize, cur_new_end - #cast(isize, cur_new_count))
+        old_start := prefix + #cast(usize, cur_old_end - #cast(isize, cur_old_count))
+        kind := GitHunkKind.Modified
+        if cur_old_count == 0 {
+          kind = .Added
+        } else if cur_new_count == 0 {
+          kind = .Deleted
+        }
+        if rev_count < reversed.len {
+          reversed[rev_count] = GitHunk{ first: hunk_start, count: cur_new_count, old_first: old_start, old_count: cur_old_count, kind: kind }
+          rev_count += 1
+        }
+        cur_new_end = -1
+        cur_old_end = -1
+        cur_new_count = 0
+        cur_old_count = 0
+      }
+      if cur_new_end < 0 {
+        cur_new_end = edit_y
+        cur_old_end = edit_x
+      }
+      if is_insert {
+        cur_new_count += 1
+      } else {
+        cur_old_count += 1
+      }
+      x = prev_x
+      y = prev_y
+      d = prev_d
     }
-    prev_x := #cast(isize, trace[prev_base + #cast(usize, (prev_k + prev_d) / 2)])
-    prev_y := prev_x - prev_k
-    // Diagonal snake after the edit at (edit_x, edit_y).
-    is_insert := prev_k == k + 1
-    edit_x := prev_x
-    edit_y := prev_y
-    if is_insert {
-      edit_y = prev_y + 1
-    } else {
-      edit_x = prev_x + 1
-    }
-    // If there was a diagonal snake separating this edit from the previous hunk, flush the hunk.
-    if cur_new_end >= 0 && edit_y < cur_new_end - #cast(isize, cur_new_count) {
+    if cur_new_end >= 0 {
       hunk_start := prefix + #cast(usize, cur_new_end - #cast(isize, cur_new_count))
       old_start := prefix + #cast(usize, cur_old_end - #cast(isize, cur_old_count))
       kind := GitHunkKind.Modified
@@ -562,44 +591,14 @@ fn git_diff_hashes(diff: *GitDiff, a: []const u64, b: []const u64) {
         reversed[rev_count] = GitHunk{ first: hunk_start, count: cur_new_count, old_first: old_start, old_count: cur_old_count, kind: kind }
         rev_count += 1
       }
-      cur_new_end = -1
-      cur_old_end = -1
-      cur_new_count = 0
-      cur_old_count = 0
     }
-    if cur_new_end < 0 {
-      cur_new_end = edit_y
-      cur_old_end = edit_x
-    }
-    if is_insert {
-      cur_new_count += 1
-    } else {
-      cur_old_count += 1
-    }
-    x = prev_x
-    y = prev_y
-    d = prev_d
-  }
-  if cur_new_end >= 0 {
-    hunk_start := prefix + #cast(usize, cur_new_end - #cast(isize, cur_new_count))
-    old_start := prefix + #cast(usize, cur_old_end - #cast(isize, cur_old_count))
-    kind := GitHunkKind.Modified
-    if cur_old_count == 0 {
-      kind = .Added
-    } else if cur_new_count == 0 {
-      kind = .Deleted
-    }
-    if rev_count < reversed.len {
-      reversed[rev_count] = GitHunk{ first: hunk_start, count: cur_new_count, old_first: old_start, old_count: cur_old_count, kind: kind }
-      rev_count += 1
-    }
-  }
-  i := rev_count
-  for i > 0 {
-    i -= 1
-    if diff.hunk_count < GitMaxHunks {
-      diff.hunks[diff.hunk_count] = reversed[i]
-      diff.hunk_count += 1
+    i := rev_count
+    for i > 0 {
+      i -= 1
+      if diff.hunk_count < GitMaxHunks {
+        diff.hunks[diff.hunk_count] = reversed[i]
+        diff.hunk_count += 1
+      }
     }
   }
 }
@@ -705,10 +704,7 @@ fn git_tick(app: *App) bool {
         slot.git_outside = true
         continue
       }
-      owner := arena_owner.create(#sizeof(GitDiff) + 4096)
-      host.small_pages(owner.data)
-      slot.git = mem.push<GitDiff>(owner)
-      slot.git.owner = owner
+      slot.git = git_diff_create()
     }
     diff := slot.git
     if diff.action_job != nil {
@@ -720,11 +716,11 @@ fn git_tick(app: *App) bool {
         action_row := diff.action_row
         diff.action = .None
         if astatus == 2 && alength <= GitMaxBytes && slot == app.documents.slots[app.documents.active] && doc.revision == action_rev {
-          raw := arena_owner.create(alength + 64)
-          bytes := mem.push_bytes(raw, alength + 1)
-          _ = job_output(diff.action_job, &bytes[0], alength + 1)
-          git_action_finish(app, slot, bytes[..alength], action, action_row)
-          arena_owner.release(raw)
+          region {
+            bytes := #alloc([]u8, alength + 1)
+            _ = job_output(diff.action_job, &bytes[0], alength + 1)
+            git_action_finish(app, slot, bytes[..alength], action, action_row)
+          }
         } else if slot == app.documents.slots[app.documents.active] && astatus != 2 {
           if action == .Blame {
             status_note(app, "No VCS blame available for this line.")
@@ -742,32 +738,18 @@ fn git_tick(app: *App) bool {
       if status == 1 { continue }
       length := #cast(usize, job_output_length(diff.job))
       if status != 2 || length > GitMaxBytes {
-        if diff.arena != nil {
-          arena_owner.release(diff.arena)
-          diff.arena = nil
-        }
         diff.base_hashes = diff.base_hashes[..0]
+        slab_release(&diff.base_slab)
         diff.state = .Unavailable
       } else {
-        raw := arena_owner.create(length + 64)
-        bytes := mem.push_bytes(raw, length + 1)
-        _ = job_output(diff.job, &bytes[0], length + 1)
-        lines: usize = 0
-        for i in 0..length {
-          if bytes[i] == 10 {
-            lines += 1
+        region {
+          bytes := #alloc([]u8, length + 1)
+          _ = job_output(diff.job, &bytes[0], length + 1)
+          diff.base_slab.mem = region(small_pages: true)
+          in diff.base_slab.mem {
+            diff.base_hashes = git_hash_text(bytes[..length])
           }
         }
-        if length > 0 && bytes[length - 1] != 10 {
-          lines += 1
-        }
-        if diff.arena != nil {
-          arena_owner.release(diff.arena)
-        }
-        diff.arena = arena_owner.create((lines + 1) * #sizeof(u64) + 64)
-        host.small_pages(diff.arena.data)
-        diff.base_hashes = git_hash_text(diff.arena, bytes[..length])
-        arena_owner.release(raw)
         diff.state = .Ready
         diff.revision = 0
         diff.edit_revision = 0

@@ -53,7 +53,7 @@ def stage_bridge(destination):
     if destination.exists():
         shutil.rmtree(destination)
     shutil.copytree(ROOT / 'src/native/dyn', destination)
-    for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+    for module in ('filesystem', 'host', 'cstring'):
         shutil.copytree(ROOT / 'src' / module, destination / module)
     (destination / 'windows_providers.dyn').write_text('#target(kernel: windows)\n#link("utf8proc")\n#link("tree-sitter")\n', encoding='utf-8')
 
@@ -397,7 +397,7 @@ def dependencies():
         if installer.exists():
             shutil.rmtree(installer)
         shutil.copytree(ROOT / 'installer', installer)
-        for module in ('filesystem', 'host', 'cstring', 'owned_arena'):
+        for module in ('filesystem', 'host', 'cstring'):
             shutil.copytree(ROOT / 'src' / module, installer / module)
         run([sys.executable, ROOT / 'scripts/compile.py', compiler, 'build', installer,
             '--release', '--output', binary / 'dna-language.exe'], env=env)

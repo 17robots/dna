@@ -175,15 +175,15 @@ fn main() {
  gui_free(#cast(rawptr,first_clip))
  gui_free(#cast(rawptr,second_clip))
  native_check(native_gui.clipboards==nil,"clipboard free balances owners")
- large_owner:=mem.arena_alloc(0)
- large:=mem.push_bytes(large_owner,1200002)
- for i in 0..1200001 {large[i]=97}
- large[1200001]=0
- native_check(gui_clipboard_set(&large[0]),"large clipboard offer without truncation")
- large_copy:=gui_clipboard_get()
- native_check(large_copy!=nil && c.string_length(large_copy,1200002)==1200001 && #slice(large_copy, 1200001)[1200000]==97,"large complete clipboard allocation")
- gui_free(#cast(rawptr,large_copy))
- mem.arena_release(large_owner)
+ region {
+  large:=#alloc([]u8,1200002)
+  for i in 0..1200001 {large[i]=97}
+  large[1200001]=0
+  native_check(gui_clipboard_set(&large[0]),"large clipboard offer without truncation")
+  large_copy:=gui_clipboard_get()
+  native_check(large_copy!=nil && c.string_length(large_copy,1200002)==1200001 && #slice(large_copy, 1200001)[1200000]==97,"large complete clipboard allocation")
+  gui_free(#cast(rawptr,large_copy))
+ }
  source=events.Event{kind:events.Kind.Overflow,dropped:2}
  native_check(native_event(&source,&event) && event.words[0]==32770 && gui_modifiers()==0 && native_gui.mouse_buttons==0,"overflow reports dropped input without stale state")
  gui_destroy_renderer(renderer)
@@ -229,9 +229,9 @@ with tempfile.TemporaryDirectory(prefix='dna-native-platform-') as directory:
         declarations.append(types[match.start():end])
     # Every event constant the native GUI uses lives with these records.
     constants=re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M)
-    (stage/'types.dyn').write_text('use mem "./owned_arena"\n#link("dna_native")\n'+'\n'.join(constants)+'\n'+'\n'.join(declarations))
+    (stage/'types.dyn').write_text('#link("dna_native")\n'+'\n'.join(constants)+'\n'+'\n'.join(declarations))
     shutil.copyfile(ROOT/'src/platform/gui.dyn',stage/'platform.dyn')
-    for module in ('host','owned_arena','cstring'):
+    for module in ('host','cstring'):
         shutil.copytree(ROOT/'src'/module,stage/module)
     for selection in [*(ROOT/'src/platform').glob('window_*.dyn'), *(ROOT/'src/platform').glob('memory_*.dyn')]:
         shutil.copyfile(selection,stage/selection.name)

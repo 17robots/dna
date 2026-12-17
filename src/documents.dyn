@@ -4,7 +4,8 @@ struct Documents {
   slots: []*Slot,
   index_storage: []*Slot,
   buffer_results: []usize,
-  storage: *mem.Arena,
+  storage: RegionSlab,
+  storage_ready: bool,
   active: usize,
   count: usize,
   next_identity: u64,
@@ -30,7 +31,7 @@ struct TerminalState {
   cursor_y: motion.Tween,
   keep_output: bool,
   refresh_syntax: bool,
-  directory_arena: *mem.Arena,
+  directory_slab: RegionSlab,
   directory: []u8,
   directory_length: usize,
   goto_pending: bool,
@@ -76,15 +77,15 @@ struct Slot {
   syntax_last_snapshot: buffer.TextSnapshot,
   syntax_last_snapshot_valid: bool,
   colors: []u8,
-  colors_arena: *mem.Arena,
-  arena: *mem.Arena,
+  colors_slab: RegionSlab,
+  doc_slab: RegionSlab,
   document: *buffer.Document,
   file: files.State,
   scroll_x: f32,
   scroll_y: f32,
   insert: bool,
   extend: bool,
-  file_config_arena: *mem.Arena,
+  file_config_slab: RegionSlab,
   file_config: *FileConfig,
 }
 
@@ -118,9 +119,9 @@ fn document_lifecycle_changed(app: *App, index: usize) {
 
 fn documents_append_slot(app: *App) *Slot {
   documents := &app.documents
-  if documents.storage == nil {
-    documents.storage = mem.arena_alloc(65536)
-    host.small_pages(documents.storage.data)
+  if !documents.storage_ready {
+    documents.storage.mem = region(block: 65536, small_pages: true)
+    documents.storage_ready = true
   }
   maximum := #cast(usize, -1)
   if documents.slots.len == maximum { return nil }
@@ -131,26 +132,28 @@ fn documents_append_slot(app: *App) *Slot {
     if capacity < 8 {
       capacity = 8
     }
-    if capacity < needed || capacity > maximum / (#sizeof(*Slot) + #sizeof(usize)) { return nil }
-    directory_bytes := capacity * (#sizeof(*Slot) + #sizeof(usize))
-    if directory_bytes > maximum - (#alignof(*Slot) + #alignof(usize)) || mem.arena_room(documents.storage) < directory_bytes + #alignof(*Slot) + #alignof(usize) { return nil }
+    if capacity < needed { return nil }
     // One allocation publishes pointer and picker directories atomically.
-    next := mem.push_array<*Slot>(documents.storage, capacity)
-    indices := mem.push_array<usize>(documents.storage, capacity)
-    for index in 0..documents.slots.len {
-      next[index] = documents.slots[index]
-      indices[index] = documents.buffer_results[index]
+    in documents.storage.mem {
+      next := #try_alloc([]*Slot, capacity) catch { return nil }
+      indices := #try_alloc([]usize, capacity) catch { return nil }
+      for index in 0..documents.slots.len {
+        next[index] = documents.slots[index]
+        indices[index] = documents.buffer_results[index]
+      }
+      documents.index_storage = next
+      documents.buffer_results = indices
+      documents.slots = next[..documents.slots.len]
     }
-    documents.index_storage = next
-    documents.buffer_results = indices
-    documents.slots = next[..documents.slots.len]
   }
   // A cancelled restore can retain unpublished empty records for reuse.
   slot := documents.index_storage[documents.slots.len]
   if slot == nil {
-    if mem.arena_room(documents.storage) < #sizeof(Slot) + #alignof(Slot) { return nil }
-    slot = &mem.push_array<Slot>(documents.storage, 1)[0]
-    documents.index_storage[documents.slots.len] = slot
+    in documents.storage.mem {
+      created := #try_alloc(Slot) catch { return nil }
+      documents.index_storage[documents.slots.len] = created
+    }
+    slot = documents.index_storage[documents.slots.len]
   }
   slot.index = needed - 1
   documents.slots = documents.index_storage[..needed]
@@ -168,15 +171,12 @@ fn new_buffer(app: *App) bool {
   for index < app.documents.slots.len && app.documents.slots[index].document != nil {
     index += 1
   }
-  allocated := arena_owner.try_create(#sizeof(buffer.Document) + 64)
-  if allocated == nil {
-    notice(app, "Could not allocate a new buffer. Existing buffers are unchanged.")
-    return false
+  box := region(small_pages: true)
+  document: *buffer.Document = nil
+  in box {
+    document = buffer.try_allocate()
   }
-  host.small_pages(allocated.data)
-  document := buffer.try_allocate(allocated)
   if document == nil {
-    arena_owner.release(allocated)
     notice(app, "Could not initialize a new buffer. Existing buffers are unchanged.")
     return false
   }
@@ -188,12 +188,10 @@ fn new_buffer(app: *App) bool {
   }
   if slot == nil {
     buffer.release(document)
-    arena_owner.release(allocated)
     notice(app, "Could not grow buffer storage. Existing buffers are unchanged.")
     return false
   }
-  slot.arena = allocated
-  allocated = nil
+  slot.doc_slab.mem = #take(&box)
   app.documents.next_identity += 1
   slot.identity = app.documents.next_identity
   if app.render_trace.enabled {
@@ -202,7 +200,6 @@ fn new_buffer(app: *App) bool {
   allocation_record(app, "document", #sizeof(buffer.Document) + 64, slot.arena_born, false)
   // Reset only lightweight header fields so unused arrays (path, terminal
   // directory, file config) stay untouched and unfaulted.
-  slot.file_config_arena = nil
   slot.file_config = nil
   slot.terminal.owner = nil
   slot.terminal.previous = nil
@@ -213,7 +210,6 @@ fn new_buffer(app: *App) bool {
   slot.terminal.extend = false
   slot.terminal.keep_output = false
   slot.terminal.refresh_syntax = false
-  slot.terminal.directory_arena = nil
   slot.terminal.directory = slot.terminal.directory[..0]
   slot.terminal.directory_length = 0
   slot.terminal.goto_pending = false
@@ -222,7 +218,6 @@ fn new_buffer(app: *App) bool {
   slot.terminal.escape_target = nil
   slot.diagnostics.items = slot.diagnostics.items[..0]
   slot.diagnostics.raw = slot.diagnostics.raw[..0]
-  slot.diagnostics.raw_arena = nil
   slot.diagnostics.count = 0
   slot.diagnostics.revision = 0
   slot.diagnostics.line_count = 0
@@ -231,7 +226,6 @@ fn new_buffer(app: *App) bool {
   slot.disk_changed = false
   slot.git_outside = false
   slot.document = document
-  slot.colors_arena = nil
   slot.colors = slot.colors[..0]
   _ = buffer.load(slot.document, "")
   document_observe(app, slot)
@@ -254,8 +248,8 @@ fn documents_release(app: *App) {
   app.documents.slots = app.documents.slots[..0]
   app.documents.index_storage = app.documents.index_storage[..0]
   app.documents.buffer_results = app.documents.buffer_results[..0]
-  mem.arena_release(app.documents.storage)
-  app.documents.storage = nil
+  slab_release(&app.documents.storage)
+  app.documents.storage_ready = false
 }
 
 // One owner handles document arena accounting and invalidates borrowed pointers.
@@ -270,26 +264,22 @@ fn document_release(app: *App, slot: *Slot) {
   slot_syntax_snapshot_release(slot)
   slot.owner = nil
   buffer.release(slot.document)
-  if slot.file_config_arena != nil {
-    arena_owner.release(slot.file_config_arena)
-    slot.file_config_arena = nil
+  if slot.file_config != nil {
     slot.file_config = nil
+    slab_release(&slot.file_config_slab)
   }
-  if slot.terminal.directory_arena != nil {
-    arena_owner.release(slot.terminal.directory_arena)
-    slot.terminal.directory_arena = nil
+  if slot.terminal.directory.len > 0 {
     slot.terminal.directory = slot.terminal.directory[..0]
     slot.terminal.directory_length = 0
+    slab_release(&slot.terminal.directory_slab)
   }
-  if slot.colors_arena != nil {
-    arena_owner.release(slot.colors_arena)
-    slot.colors_arena = nil
+  if slot.colors.len > 0 {
+    slot.colors = slot.colors[..0]
+    slab_release(&slot.colors_slab)
   }
-  arena_owner.release(slot.arena)
-  slot.arena = nil
-  allocation_record(app, "document", #sizeof(buffer.Document) + 64, slot.arena_born, true)
   slot.document = nil
-  slot.colors = slot.colors[..0]
+  slab_release(&slot.doc_slab)
+  allocation_record(app, "document", #sizeof(buffer.Document) + 64, slot.arena_born, true)
   slot.arena_born = 0
 }
 

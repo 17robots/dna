@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix='dna-host-environment-') as directory:
     stage = Path(directory)
     host = stage / 'host'
     host.mkdir()
-    for module in ("owned_arena", "cstring"):
+    for module in ("cstring",):
         shutil.copytree(ROOT / "src" / module, stage / module)
     (host / 'host.dyn').write_text((ROOT / 'src/host/host.dyn').read_text())
     adapter = (ROOT / 'src/host/windows.dyn').read_text()
@@ -167,7 +167,7 @@ fn main() {''']
 # Keep target-selected imports honest as well as the mocked Windows behavior.
 with tempfile.TemporaryDirectory(prefix='dna-host-targets-') as directory:
     stage = Path(directory)
-    for module in ('host', 'owned_arena', 'cstring'):
+    for module in ('host', 'cstring'):
         shutil.copytree(ROOT / 'src' / module, stage / module)
     (stage / 'main.dyn').write_text('use host "./host"\nfn main() { storage: [32]u8\n _ = host.environment("PATH", storage[..]) catch storage[..0] }\n')
     for target in ('x86_64-macos', 'aarch64-macos', 'x86_64-windows', 'aarch64-windows'):

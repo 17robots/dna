@@ -93,10 +93,11 @@ pub fn known(stamp:Stamp) bool { return stamp.mode != 0 }
 pub fn stamp_values(stamp:Stamp) [6]u64 { return [stamp.inode, stamp.size, 0, 0, 0, 0] }
 pub fn forget_stamp(file:*State) { _ = file }
 '''
-BASE = '''use mem "./owned_arena"
-use "./buffer"
+BASE = '''use "./buffer"
 use "./files"
-use arena_owner "./owned_arena"
+struct RegionSlab { mem: region }
+fn slab_release(slab: *RegionSlab) { dropped := #take(&slab.mem)
+ _ = dropped }
 #link("c")
 extern fn puts "puts"(message:*const u8) i32
 probe_filetypes:usize=0
@@ -114,7 +115,7 @@ probe_visible:usize=0
 struct SyntaxPoint { row, column: u32 }
 struct SyntaxEdit { start_byte, old_end_byte, new_end_byte: u32, start_point, old_end_point, new_end_point: SyntaxPoint }
 struct SyntaxStream { context:rawptr,read:fn(rawptr,u32,*u32)*const u8,done:fn(rawptr),length,low,high:u32,revision,document_revision:u64 }
-struct SyntaxSnapshot { next:*SyntaxSnapshot,arena:*mem.Arena,text:buffer.TextSnapshot }
+struct SyntaxSnapshot { next:*SyntaxSnapshot,slab:RegionSlab,text:buffer.TextSnapshot }
 syntax_snapshots:*SyntaxSnapshot=nil
 fn syntax_snapshot_read(context:rawptr,byte:u32,length:*u32) *const u8 { return nil }
 fn syntax_snapshot_done(context:rawptr) {}
@@ -203,7 +204,6 @@ with tempfile.TemporaryDirectory(prefix='dna-worksets-') as temporary:
     (directory/'buffer').mkdir(); (directory/'buffer/buffer.dyn').write_text(patched(patched(BUFFER, '} for', '}\n for'), '} return', '}\n return'))
     (directory/'files').mkdir(); (directory/'files/files.dyn').write_text(FILES)
     (directory/'platform').mkdir(); (directory/'platform/platform.dyn').write_text(SYNTHETIC_PLATFORM)
-    shutil.copytree(args.source_root/'owned_arena',directory/'owned_arena')
     (directory/'settings').mkdir(); (directory/'settings/settings.dyn').write_text('pub fn trim(value:str) str {return value}')
     source = BASE + '\nuse "./platform"\nuse "./settings"\nuse "std/os/linux/sys"\n'
     source += functions(args.source_root/'disk.dyn', ['disk_dirty_slot', 'disk_register', 'disk_process', 'disk_tick'])
@@ -225,12 +225,11 @@ fn probe_number(value:usize) {
   _=sys.syscall3(sys.Write,1,&bytes[at],32-at)
 }
 fn main() {
-  owner:=arena_owner.create(8388608)
-  defer arena_owner.release(owner)
-  app:=mem.push<App>(owner)
-  slots:=mem.push_array<Slot>(owner,80)
-  docs:=mem.push_array<buffer.Document>(owner,80)
-  pointers:=mem.push_array<*Slot>(owner,80)
+  region {
+  app:=#alloc(App)
+  slots:=#alloc([]Slot,80)
+  docs:=#alloc([]buffer.Document,80)
+  pointers:=#alloc([]*Slot,80)
   colors: [32]u8
   app.recovery.ready=true
   app.config.syntax_enabled=true
@@ -368,7 +367,7 @@ fn main() {
       if slots[79].syntax_owner!=nil {#panic("parser owner untracked")}
     }
 '''
-    source += '\n  }\n}\n' 
+    source += '\n  }\n  }\n}\n' 
     source = source.replace('} for', '}\n for').replace('} return', '}\n return').replace('+=1 return', '+=1\n return')
     (directory/'main.dyn').write_text(source)
     binary=directory/'probe'

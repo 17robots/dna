@@ -26,7 +26,7 @@ stage.mkdir(parents=True, exist_ok=True)
 direct = suite in ('host', 'filesystem')
 build_source = ROOT / 'tests' / suite if direct else stage
 if not direct:
-    modules = () if suite in ('threads', 'bulk_memory') else ('owned_arena', 'cstring', 'host', 'filesystem', 'files', 'buffer')
+    modules = () if suite in ('threads', 'bulk_memory') else ('cstring', 'host', 'filesystem', 'files', 'buffer')
     for module in modules:
         shutil.copytree(ROOT / 'src' / module, stage / module, dirs_exist_ok=True)
     fixture = ROOT / 'tests/clone_save/native.dyn' if suite == 'clone' else ROOT / 'tests' / suite / 'main.dyn'

@@ -5,13 +5,12 @@ struct ProjectReplaceState {
 }
 
 struct ReplaceFile { path: [4096]u8, length: usize, before, after: []u8, count, slot: usize, enabled: bool }
-struct ReplacePlan { arena: *mem.Arena, files: []ReplaceFile, count, total: usize }
+struct ReplacePlan { slab: RegionSlab, files: []ReplaceFile, count, total: usize }
 
 fn replace_release(app: *App) {
   if app.replacement.plan.files.len != 0 {
-    arena_owner.release(app.replacement.plan.arena)
-    app.replacement.plan.arena = nil
     app.replacement.plan.files = app.replacement.plan.files[..0]
+    slab_release(&app.replacement.plan.slab)
   }
   app.replacement.plan.count = 0
 }
@@ -75,13 +74,12 @@ fn replace_prepare(app: *App, replacement: []const u8) {
     }
     arena_bytes += need_sizes[fi] + 16 + after_cap
   }
-  allocated := arena_owner.create(arena_bytes)
-  host.small_pages(allocated.data)
   plan := &app.replacement.plan
-  plan.arena = allocated
-  allocated = nil
+  plan.slab.mem = region(limit: arena_bytes, small_pages: true)
   plan.total = 0
-  plan.files = mem.push_array<ReplaceFile>(plan.arena, 16)
+  in plan.slab.mem {
+    plan.files = #alloc([]ReplaceFile, 16)
+  }
   compiled := pattern.open_lines(app.project_find.query[..app.project_find.query_length])
   defer pattern.close(&compiled)
   for index in 0..app.project_find.count {
@@ -129,13 +127,14 @@ fn replace_prepare(app: *App, replacement: []const u8) {
           notice(app, "A result file cannot be read as editable text.")
           return
         }
-        if mem.arena_room(plan.arena) < read.len {
-          notice(app, "A result file grew since search. Search again.")
-          return
+        in plan.slab.mem {
+          storage := #try_alloc([]u8, read.len) catch {
+            notice(app, "A result file grew since search. Search again.")
+            return
+          }
+          _ = slice.copy(storage, read)
+          plan.files[file_index].before = storage[..read.len]
         }
-        storage := mem.push_bytes(plan.arena, read.len)
-        _ = slice.copy(storage, read)
-        new_item.before = storage[..read.len]
       }
       file_hits: usize = 1
       for fi in 0..need_files {
@@ -148,11 +147,12 @@ fn replace_prepare(app: *App, replacement: []const u8) {
       if after_cap > buffer.Capacity + 1 {
         after_cap = buffer.Capacity + 1
       }
-      if mem.arena_room(plan.arena) < after_cap {
-        notice(app, "A result file grew since search. Search again.")
-        return
+      in plan.slab.mem {
+        plan.files[file_index].after = #try_alloc([]u8, after_cap) catch {
+          notice(app, "A result file grew since search. Search again.")
+          return
+        }
       }
-      new_item.after = mem.push_bytes(plan.arena, after_cap)
       plan.count += 1
     }
     item := &plan.files[file_index]
@@ -300,44 +300,46 @@ fn draw_replace_preview(renderer: rawptr, app: *App, typography: *Typography, wi
   ui_panel_begin(ui, typography)
   line := typography.line
   plan := &app.replacement.plan
-  title := mem.push_bytes(ui.frame_arena, 8192)
-  used: usize = 0
-  add_text(title, &used, "Literal replacement preview: ")
-  add_text(title, &used, app.project_find.query[..app.project_find.query_length])
-  add_text(title, &used, " -> ")
-  add_text(title, &used, app.replacement.text[..app.replacement.text_length])
-  rows := ui_sheet_rows(typography, height, status)
-  opening := app.view.animation.panel != .ReplacePreview
-  list := ui_sheet_begin(app, ui, typography, "replace preview", width, height, status, title[..used])
-  if app.prompt_state.selected >= plan.count && plan.count > 0 {
-    app.prompt_state.selected = plan.count - 1
-  }
-  ui_list_scroll(app, ui, list, plan.count, app.prompt_state.selected, line * #cast(f32, rows), opening, true)
-  window := ui_list_window(ui, list, plan.count, line * #cast(f32, rows))
-  ui_push(ui, list)
-  ui_spacer(ui, "above", #cast(f32, window.first) * line)
-  label := mem.push_bytes(ui.frame_arena, 8192)
-  for index in window.first..window.last {
-    item := &plan.files[index]
-    length: usize = 0
-    if item.enabled {
-      add_text(label[..], &length, "[x] ")
-    } else {
-      add_text(label[..], &length, "[ ] ")
+  region {
+    title := #alloc([]u8, 8192)
+    used: usize = 0
+    add_text(title, &used, "Literal replacement preview: ")
+    add_text(title, &used, app.project_find.query[..app.project_find.query_length])
+    add_text(title, &used, " -> ")
+    add_text(title, &used, app.replacement.text[..app.replacement.text_length])
+    rows := ui_sheet_rows(typography, height, status)
+    opening := app.view.animation.panel != .ReplacePreview
+    list := ui_sheet_begin(app, ui, typography, "replace preview", width, height, status, title[..used])
+    if app.prompt_state.selected >= plan.count && plan.count > 0 {
+      app.prompt_state.selected = plan.count - 1
     }
-    add_number(label[..], &length, item.count)
-    add_text(label[..], &length, " matches  ")
-    add_text(label[..], &length, item.path[..item.length])
-    row := ui_make(ui, ui_hash_number(ui.boxes[list].key, index), UiText | UiHover | UiClickable)
-    ui_text_set(ui, row, label[..length])
-    ui.boxes[row].value = index
-    ui_size(ui, row, UiAxisX, .Percent, 1.0, 1.0)
-    ui_size(ui, row, UiAxisY, .Pixels, line / typography.scale, 1.0)
-    ui_animate(app, ui, row, index == app.prompt_state.selected)
+    ui_list_scroll(app, ui, list, plan.count, app.prompt_state.selected, line * #cast(f32, rows), opening, true)
+    window := ui_list_window(ui, list, plan.count, line * #cast(f32, rows))
+    ui_push(ui, list)
+    ui_spacer(ui, "above", #cast(f32, window.first) * line)
+    label := #alloc([]u8, 8192)
+    for index in window.first..window.last {
+      item := &plan.files[index]
+      length: usize = 0
+      if item.enabled {
+        add_text(label[..], &length, "[x] ")
+      } else {
+        add_text(label[..], &length, "[ ] ")
+      }
+      add_number(label[..], &length, item.count)
+      add_text(label[..], &length, " matches  ")
+      add_text(label[..], &length, item.path[..item.length])
+      row := ui_make(ui, ui_hash_number(ui.boxes[list].key, index), UiText | UiHover | UiClickable)
+      ui_text_set(ui, row, label[..length])
+      ui.boxes[row].value = index
+      ui_size(ui, row, UiAxisX, .Percent, 1.0, 1.0)
+      ui_size(ui, row, UiAxisY, .Pixels, line / typography.scale, 1.0)
+      ui_animate(app, ui, row, index == app.prompt_state.selected)
+    }
+    ui_spacer(ui, "below", #cast(f32, (plan.count - window.last)) * line)
+    ui_pop(ui)
+    ui_sheet_end(ui, "space toggles file • enter applies selected (not disk) • esc cancels • arrows choose")
   }
-  ui_spacer(ui, "below", #cast(f32, (plan.count - window.last)) * line)
-  ui_pop(ui)
-  ui_sheet_end(ui, "space toggles file • enter applies selected (not disk) • esc cancels • arrows choose")
   ui_layout(ui)
   ui_render(renderer, ui, typography, width, height)
 }

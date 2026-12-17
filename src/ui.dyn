@@ -76,9 +76,10 @@ struct UiSharedRegion {
 struct UiState {
   // The shared cache owns keyed boxes, frame text and geometry. Indexed
   // records retain application colors, values and custom animation only.
-  cache_arena: *mem.Arena,
+  cache: RegionSlab,
   shared_owner: *UiSharedRegion,
-  frame_arena: *mem.Arena,
+  frame_slab: RegionSlab,
+  frame_ready: bool,
   free_slots: []usize,
   free_count: usize,
   high_water: usize,
@@ -155,10 +156,9 @@ fn ui_release(ui: *UiState) {
     }
     ui.shared_owner = nil
   }
-  mem.arena_release(ui.frame_arena)
-  ui.frame_arena = nil
-  mem.arena_release(ui.cache_arena)
-  ui.cache_arena = nil
+  slab_release(&ui.frame_slab)
+  ui.frame_ready = false
+  slab_release(&ui.cache)
   empty_boxes: []UiBox
   empty_free: []usize
   ui.boxes = empty_boxes
@@ -186,23 +186,23 @@ fn ui_begin(ui: *UiState, typography: *const Typography) {
   ui.scale = typography.scale
   ui.cell = typography.cell
   ui.line = typography.line
-  if ui.cache_arena == nil {
-    ui.cache_arena = mem.arena_alloc(204800)
-    host.small_pages(ui.cache_arena.data)
-    ui.boxes = mem.push_array<UiBox>(ui.cache_arena, UiCapacity)
-    ui.free_slots = mem.push_array<usize>(ui.cache_arena, UiCapacity)
-  }
-  if ui.frame_arena == nil {
-    ui.frame_arena = mem.arena_alloc(65536)
-  }
-  if ui.shared_owner == nil {
-    ui.shared_owner = mem.push<UiSharedRegion>(ui.cache_arena)
+  if ui.boxes.len == 0 {
+    ui.cache.mem = region(block: 204800, small_pages: true)
+    in ui.cache.mem {
+      ui.boxes = #alloc([]UiBox, UiCapacity)
+      ui.free_slots = #alloc([]usize, UiCapacity)
+      ui.shared_owner = #alloc(UiSharedRegion)
+    }
     owner := ui.shared_owner
     in owner.mem {
       owner.state = box_ui.push_state(ui_shared_measure, ui, ui.line)
     }
   }
-  mem.arena_reset(ui.frame_arena)
+  if !ui.frame_ready {
+    ui.frame_slab.mem = region(block: 65536)
+    ui.frame_ready = true
+  }
+  #clear(&ui.frame_slab.mem)
   box_ui.begin(ui.shared_owner.state, box_ui.Input{}, UiCanvasExtent, UiCanvasExtent, 0.0)
   // DNA clips each panel independently and renders into the actual viewport.
   ui.shared_owner.state.root.flags = 0
@@ -321,9 +321,11 @@ fn ui_size(ui: *UiState, index: usize, axis: usize, kind: UiSizeKind, value: f32
   ui.boxes[index].size[axis] = UiSize{ kind: kind, value: value, strictness: strictness }
 }
 fn ui_text_set(ui: *UiState, index: usize, text: []const u8) {
-  copied := mem.push_bytes(ui.frame_arena, text.len)
-  _ = slice.copy(copied, text)
-  ui.boxes[index].shared.text = copied
+  in ui.frame_slab.mem {
+    copied := #alloc([]u8, text.len)
+    _ = slice.copy(copied, text)
+    ui.boxes[index].shared.text = copied
+  }
 }
 fn ui_text_of(ui: *const UiState, index: usize) []const u8 {
   return ui.boxes[index].shared.text
