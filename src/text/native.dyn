@@ -41,9 +41,10 @@ struct FontFileStore { mem: region, bytes: []const u8 }
 struct FontGlyphCache { mem: region, pages: [256]*NativeGlyphPage }
 struct FontMeasureCache { mem: region, text: []const u8 }
 struct NativeLayoutStore { payload: region, spare: region, layout: text_layout.Layout }
-struct NativeOwner { mem: region }
+struct NativeFontOwner { mem: region, font: *NativeFont }
+struct NativeTextOwner { mem: region, text: *NativeText }
 struct NativeFont {
-  owner: *NativeOwner,
+  owner: *NativeFontOwner,
   file_store: *FontFileStore,
   mapping: []const u8,
   face: font_api.Face,
@@ -69,7 +70,7 @@ struct NativeFont {
   measure_valid: bool,
 }
 struct NativeText {
-  owner: *NativeOwner,
+  owner: *NativeTextOwner,
   store: *NativeLayoutStore,
   font: *NativeFont,
   renderer: rawptr,
@@ -77,6 +78,8 @@ struct NativeText {
   fallback_count: usize,
   fallback_revisions: [16]u64,
   wrap: i32,
+  simple_ltr: bool,
+  ltr_single_line: bool,
   red: u8, green: u8, blue: u8, alpha: u8,
 }
 struct NativeLibraries {
@@ -89,9 +92,21 @@ struct NativeLibraries {
   hb_font_get_face: fn(rawptr) rawptr,
   hb_ot_collect_lookups: fn(rawptr, u32, *const u32, *const u32, *const u32, rawptr),
   hb_ot_collect_glyphs: fn(rawptr, u32, u32, rawptr, rawptr, rawptr, rawptr),
+  hb_ot_find_script: fn(rawptr, u32, u32, *u32) i32,
+  hb_ot_lang_req_feature: fn(rawptr, u32, u32, u32, *u32) i32,
+  hb_ot_lang_feature_indexes: fn(rawptr, u32, u32, u32, u32, *u32, *u32) u32,
+  hb_ot_lang_feature_tags: fn(rawptr, u32, u32, u32, u32, *u32, *u32) u32,
+  hb_ot_feature_lookups: fn(rawptr, u32, u32, u32, *u32, *u32) u32,
+  hb_ot_glyph_class: fn(rawptr, u32) i32,
+  hb_ot_would_sub: fn(rawptr, u32, *const u32, u32, i32) i32,
   hb_set_create: fn() rawptr,
   hb_set_destroy: fn(rawptr),
+  hb_set_add: fn(rawptr, u32),
+  hb_set_clear: fn(rawptr),
   hb_set_has: fn(rawptr, u32) i32,
+  hb_set_is_empty: fn(rawptr) i32,
+  hb_set_intersect: fn(rawptr, rawptr),
+  hb_set_union: fn(rawptr, rawptr),
   hb_set_next: fn(rawptr, *u32) i32,
   fonts: usize,
   closing: bool,
@@ -148,9 +163,21 @@ pub fn init() bool {
     hb_font_get_face: #cast(fn(rawptr) rawptr, dynlib.symbol(hb_handle, "hb_font_get_face") catch nil),
     hb_ot_collect_lookups: #cast(fn(rawptr, u32, *const u32, *const u32, *const u32, rawptr), dynlib.symbol(hb_handle, "hb_ot_layout_collect_lookups") catch nil),
     hb_ot_collect_glyphs: #cast(fn(rawptr, u32, u32, rawptr, rawptr, rawptr, rawptr), dynlib.symbol(hb_handle, "hb_ot_layout_lookup_collect_glyphs") catch nil),
+    hb_ot_find_script: #cast(fn(rawptr, u32, u32, *u32) i32, dynlib.symbol(hb_handle, "hb_ot_layout_table_find_script") catch nil),
+    hb_ot_lang_req_feature: #cast(fn(rawptr, u32, u32, u32, *u32) i32, dynlib.symbol(hb_handle, "hb_ot_layout_language_get_required_feature_index") catch nil),
+    hb_ot_lang_feature_indexes: #cast(fn(rawptr, u32, u32, u32, u32, *u32, *u32) u32, dynlib.symbol(hb_handle, "hb_ot_layout_language_get_feature_indexes") catch nil),
+    hb_ot_lang_feature_tags: #cast(fn(rawptr, u32, u32, u32, u32, *u32, *u32) u32, dynlib.symbol(hb_handle, "hb_ot_layout_language_get_feature_tags") catch nil),
+    hb_ot_feature_lookups: #cast(fn(rawptr, u32, u32, u32, *u32, *u32) u32, dynlib.symbol(hb_handle, "hb_ot_layout_feature_get_lookups") catch nil),
+    hb_ot_glyph_class: #cast(fn(rawptr, u32) i32, dynlib.symbol(hb_handle, "hb_ot_layout_get_glyph_class") catch nil),
+    hb_ot_would_sub: #cast(fn(rawptr, u32, *const u32, u32, i32) i32, dynlib.symbol(hb_handle, "hb_ot_layout_lookup_would_substitute") catch nil),
     hb_set_create: #cast(fn() rawptr, dynlib.symbol(hb_handle, "hb_set_create") catch nil),
     hb_set_destroy: #cast(fn(rawptr), dynlib.symbol(hb_handle, "hb_set_destroy") catch nil),
+    hb_set_add: #cast(fn(rawptr, u32), dynlib.symbol(hb_handle, "hb_set_add") catch nil),
+    hb_set_clear: #cast(fn(rawptr), dynlib.symbol(hb_handle, "hb_set_clear") catch nil),
     hb_set_has: #cast(fn(rawptr, u32) i32, dynlib.symbol(hb_handle, "hb_set_has") catch nil),
+    hb_set_is_empty: #cast(fn(rawptr) i32, dynlib.symbol(hb_handle, "hb_set_is_empty") catch nil),
+    hb_set_intersect: #cast(fn(rawptr, rawptr), dynlib.symbol(hb_handle, "hb_set_intersect") catch nil),
+    hb_set_union: #cast(fn(rawptr, rawptr), dynlib.symbol(hb_handle, "hb_set_union") catch nil),
     hb_set_next: #cast(fn(rawptr, *u32) i32, dynlib.symbol(hb_handle, "hb_set_next") catch nil),
   }
   return true
@@ -277,7 +304,8 @@ fn ttf_open(path: *const u8, points: f32) rawptr {
   font: *NativeFont = nil
   in owner {
     font = #alloc(NativeFont)
-    font.owner = #alloc(NativeOwner)
+    font.owner = #alloc(NativeFontOwner)
+    font.owner.font = font
     font.file_store = #alloc(FontFileStore)
     font.glyph_cache = #alloc(FontGlyphCache)
     font.measure_cache = #alloc(FontMeasureCache)
@@ -313,9 +341,7 @@ fn ttf_open(path: *const u8, points: f32) rawptr {
   if font.mapping.len != 0 {
     opened = open_font_contents(font, font.mapping)
   } else {
-    in font.file_store.mem {
-      opened = open_font_contents(font, font.file_store.bytes)
-    }
+    opened = open_font_file_store(font)
   }
   if !opened {
     native_font_release(font)
@@ -326,6 +352,11 @@ fn ttf_open(path: *const u8, points: f32) rawptr {
     return nil
   }
   return #cast(rawptr, font)
+}
+fn open_font_file_store(font: *NativeFont) bool {
+  in font.file_store.mem {
+    return open_font_contents(font, font.file_store.bytes)
+  }
 }
 fn open_font_contents(font: *NativeFont, contents: []const u8) bool {
   face_ok := true
@@ -428,6 +459,30 @@ fn ttf_line_skip(handle: rawptr, pixels: i32) {
     font.revision += 1
   }
 }
+fn native_default_feature_kind(tag: u32, has_ascii_mark: bool) u8 {
+  // Returns 0 = ignore, 1 = standard default feature, 2 = ccmp.
+  if tag == 0x63636d70 { return 2 } // ccmp
+  if tag == 0x63616c74 || tag == 0x636c6967 || tag == 0x6c696761 || tag == 0x726c6967 || tag == 0x6c6f636c || tag == 0x6b65726e || tag == 0x64697374 || tag == 0x63757273 || tag == 0x72636c74 || tag == 0x7276726e {
+    return 1
+  }
+  if has_ascii_mark && (tag == 0x6d61726b || tag == 0x6d6b6d6b || tag == 0x6162766d || tag == 0x626c776d) {
+    return 1
+  }
+  return 0
+}
+fn native_collect_feature_lookups(face: rawptr, table: u32, feature_index: u32, dest: rawptr) {
+  start: u32 = 0
+  for {
+    buf: [64]u32
+    count: u32 = 64
+    _ = native_libraries.hb_ot_feature_lookups(face, table, feature_index, start, &count, &buf[0])
+    for j in 0..count {
+      native_libraries.hb_set_add(dest, buf[j])
+    }
+    if count < 64 { break }
+    start += count
+  }
+}
 fn native_ascii_prepare(font: *NativeFont) {
   font.ascii_ready = false
   font.ascii_complex = [0, 0]
@@ -450,7 +505,7 @@ fn native_ascii_prepare(font: *NativeFont) {
     }
     region scratch(shape_buf[..]) {
       shaped := hb.shape(&native_libraries.hb, font.shaped, ch[..], hb.LeftToRight, features[..]) catch empty_glyphs
-      if shaped.len != 1 {
+      if shaped.len != 1 || shaped[0].x_advance <= 0 {
         font.ascii_complex[code >> 6] |= (#cast(u64, 1) << #cast(u64, code & 63))
       } else {
         g := shaped[0]
@@ -464,39 +519,183 @@ fn native_ascii_prepare(font: *NativeFont) {
     }
   }
   // Mark any ASCII glyph participating in a default-enabled GSUB or GPOS lookup
-  // as complex so ligatures and kerning pairs route through HarfBuzz, without
-  // disabling the fast path due to optional stylistic sets (ss01-ss20, aalt, etc.).
+  // that can fire on pure printable ASCII, so ligatures and kerning route
+  // through HarfBuzz while mark-attachment and non-ASCII ccmp rules stay fast.
   glyphs := native_libraries.hb_set_create()
   if glyphs == nil { return }
   defer native_libraries.hb_set_destroy(glyphs)
-  default_features: [16]u32 = [
-    0x63616c74, // calt
-    0x636c6967, // clig
-    0x6c696761, // liga
-    0x726c6967, // rlig
-    0x63636d70, // ccmp
-    0x6c6f636c, // locl
-    0x6b65726e, // kern
-    0x6d61726b, // mark
-    0x6d6b6d6b, // mkmk
-    0x64697374, // dist
-    0x6162766d, // abvm
-    0x626c776d, // blwm
-    0x63757273, // curs
-    0x72636c74, // rclt
-    0x7276726e, // rvrn
-    0,
-  ]
-  tags: [2]u32 = [0x47535542, 0x47504f53] // GSUB, GPOS
-  for tag in tags {
-    lookups := native_libraries.hb_set_create()
-    if lookups == nil { return }
-    native_libraries.hb_ot_collect_lookups(face, tag, nil, nil, &default_features[0], lookups)
-    idx: u32 = 4294967295
-    for native_libraries.hb_set_next(lookups, &idx) != 0 {
-      native_libraries.hb_ot_collect_glyphs(face, tag, idx, glyphs, glyphs, glyphs, nil)
+  precise := native_libraries.hb_ot_find_script != nil && native_libraries.hb_ot_lang_req_feature != nil && native_libraries.hb_ot_lang_feature_indexes != nil && native_libraries.hb_ot_lang_feature_tags != nil && native_libraries.hb_ot_feature_lookups != nil && native_libraries.hb_ot_glyph_class != nil && native_libraries.hb_ot_would_sub != nil && native_libraries.hb_set_add != nil && native_libraries.hb_set_clear != nil && native_libraries.hb_set_is_empty != nil && native_libraries.hb_set_intersect != nil && native_libraries.hb_set_union != nil
+  if precise {
+    ascii_set := native_libraries.hb_set_create()
+    bef := native_libraries.hb_set_create()
+    inp := native_libraries.hb_set_create()
+    aft := native_libraries.hb_set_create()
+    if ascii_set == nil || bef == nil || inp == nil || aft == nil {
+      if ascii_set != nil { native_libraries.hb_set_destroy(ascii_set) }
+      if bef != nil { native_libraries.hb_set_destroy(bef) }
+      if inp != nil { native_libraries.hb_set_destroy(inp) }
+      if aft != nil { native_libraries.hb_set_destroy(aft) }
+      return
     }
-    native_libraries.hb_set_destroy(lookups)
+    defer native_libraries.hb_set_destroy(ascii_set)
+    defer native_libraries.hb_set_destroy(bef)
+    defer native_libraries.hb_set_destroy(inp)
+    defer native_libraries.hb_set_destroy(aft)
+    has_ascii_mark := false
+    for code in 32..=126 {
+      if (font.ascii_complex[code >> 6] & (#cast(u64, 1) << #cast(u64, code & 63))) != 0 { continue }
+      gid := font.ascii_glyphs[code - 32].id
+      native_libraries.hb_set_add(ascii_set, gid)
+      if native_libraries.hb_ot_glyph_class(face, gid) == 3 {
+        has_ascii_mark = true
+      }
+    }
+    tags: [2]u32 = [0x47535542, 0x47504f53] // GSUB, GPOS
+    scripts: [2]u32 = [0x44464c54, 0x6c61746e] // DFLT, latn
+    for tag in tags {
+      lookups := native_libraries.hb_set_create()
+      ccmp_lookups := native_libraries.hb_set_create()
+      if lookups == nil || ccmp_lookups == nil {
+        if lookups != nil { native_libraries.hb_set_destroy(lookups) }
+        if ccmp_lookups != nil { native_libraries.hb_set_destroy(ccmp_lookups) }
+        return
+      }
+      for script in scripts {
+        si: u32 = 0
+        if native_libraries.hb_ot_find_script(face, tag, script, &si) == 0 { continue }
+        req_idx: u32 = 65535
+        if native_libraries.hb_ot_lang_req_feature(face, tag, si, 65535, &req_idx) != 0 {
+          native_collect_feature_lookups(face, tag, req_idx, lookups)
+        }
+        start: u32 = 0
+        for {
+          fidxs: [64]u32
+          ftags: [64]u32
+          fcnt: u32 = 64
+          tcnt: u32 = 64
+          _ = native_libraries.hb_ot_lang_feature_indexes(face, tag, si, 65535, start, &fcnt, &fidxs[0])
+          _ = native_libraries.hb_ot_lang_feature_tags(face, tag, si, 65535, start, &tcnt, &ftags[0])
+          limit := fcnt
+          if tcnt < limit {
+            limit = tcnt
+          }
+          for k in 0..limit {
+            kind := native_default_feature_kind(ftags[k], has_ascii_mark)
+            if kind == 1 {
+              native_collect_feature_lookups(face, tag, fidxs[k], lookups)
+            } else if kind == 2 {
+              native_collect_feature_lookups(face, tag, fidxs[k], ccmp_lookups)
+            }
+          }
+          if fcnt < 64 { break }
+          start += fcnt
+        }
+      }
+      idx: u32 = 4294967295
+      for native_libraries.hb_set_next(lookups, &idx) != 0 {
+        native_libraries.hb_set_clear(bef)
+        native_libraries.hb_set_clear(inp)
+        native_libraries.hb_set_clear(aft)
+        native_libraries.hb_ot_collect_glyphs(face, tag, idx, bef, inp, aft, nil)
+        bef_ok := native_libraries.hb_set_is_empty(bef) != 0
+        if !bef_ok {
+          native_libraries.hb_set_intersect(bef, ascii_set)
+          bef_ok = native_libraries.hb_set_is_empty(bef) == 0
+        }
+        aft_ok := native_libraries.hb_set_is_empty(aft) != 0
+        if !aft_ok {
+          native_libraries.hb_set_intersect(aft, ascii_set)
+          aft_ok = native_libraries.hb_set_is_empty(aft) == 0
+        }
+        native_libraries.hb_set_intersect(inp, ascii_set)
+        if bef_ok && aft_ok && native_libraries.hb_set_is_empty(inp) == 0 {
+          native_libraries.hb_set_union(glyphs, bef)
+          native_libraries.hb_set_union(glyphs, inp)
+          native_libraries.hb_set_union(glyphs, aft)
+        }
+      }
+      idx = 4294967295
+      for native_libraries.hb_set_next(ccmp_lookups, &idx) != 0 {
+        native_libraries.hb_set_clear(bef)
+        native_libraries.hb_set_clear(inp)
+        native_libraries.hb_set_clear(aft)
+        native_libraries.hb_ot_collect_glyphs(face, tag, idx, bef, inp, aft, nil)
+        bef_empty := native_libraries.hb_set_is_empty(bef) != 0
+        aft_empty := native_libraries.hb_set_is_empty(aft) != 0
+        bef_ok := bef_empty
+        if !bef_ok {
+          native_libraries.hb_set_intersect(bef, ascii_set)
+          bef_ok = native_libraries.hb_set_is_empty(bef) == 0
+        }
+        aft_ok := aft_empty
+        if !aft_ok {
+          native_libraries.hb_set_intersect(aft, ascii_set)
+          aft_ok = native_libraries.hb_set_is_empty(aft) == 0
+        }
+        native_libraries.hb_set_intersect(inp, ascii_set)
+        if !bef_ok || !aft_ok || native_libraries.hb_set_is_empty(inp) != 0 { continue }
+        if tag == 0x47535542 && bef_empty && aft_empty {
+          cand: [95]u32
+          nc: usize = 0
+          g: u32 = 4294967295
+          for native_libraries.hb_set_next(inp, &g) != 0 && nc < 95 {
+            cand[nc] = g
+            nc += 1
+          }
+          hit := false
+          for i in 0..nc {
+            if native_libraries.hb_ot_would_sub(face, idx, &cand[i], 1, 1) != 0 {
+              hit = true
+              break
+            }
+            for j in 0..nc {
+              pair: [2]u32 = [cand[i], cand[j]]
+              if native_libraries.hb_ot_would_sub(face, idx, &pair[0], 2, 1) != 0 {
+                hit = true
+                break
+              }
+            }
+            if hit { break }
+          }
+          if !hit { continue }
+        }
+        native_libraries.hb_set_union(glyphs, bef)
+        native_libraries.hb_set_union(glyphs, inp)
+        native_libraries.hb_set_union(glyphs, aft)
+      }
+      native_libraries.hb_set_destroy(lookups)
+      native_libraries.hb_set_destroy(ccmp_lookups)
+    }
+  } else {
+    default_features: [16]u32 = [
+      0x63616c74, // calt
+      0x636c6967, // clig
+      0x6c696761, // liga
+      0x726c6967, // rlig
+      0x63636d70, // ccmp
+      0x6c6f636c, // locl
+      0x6b65726e, // kern
+      0x6d61726b, // mark
+      0x6d6b6d6b, // mkmk
+      0x64697374, // dist
+      0x6162766d, // abvm
+      0x626c776d, // blwm
+      0x63757273, // curs
+      0x72636c74, // rclt
+      0x7276726e, // rvrn
+      0,
+    ]
+    tags: [2]u32 = [0x47535542, 0x47504f53] // GSUB, GPOS
+    for tag in tags {
+      lookups := native_libraries.hb_set_create()
+      if lookups == nil { return }
+      native_libraries.hb_ot_collect_lookups(face, tag, nil, nil, &default_features[0], lookups)
+      idx: u32 = 4294967295
+      for native_libraries.hb_set_next(lookups, &idx) != 0 {
+        native_libraries.hb_ot_collect_glyphs(face, tag, idx, glyphs, glyphs, glyphs, nil)
+      }
+      native_libraries.hb_set_destroy(lookups)
+    }
   }
   for code in 32..=126 {
     if (font.ascii_complex[code >> 6] & (#cast(u64, 1) << #cast(u64, code & 63))) != 0 { continue }
@@ -571,8 +770,8 @@ fn native_draw_glyph(font: *NativeFont, index: u16, renderer: rawptr, gx, gy: f3
   page_index := #cast(usize, index) >> 8
   offset := #cast(usize, index) & 255
   cache := font.glyph_cache
-  in cache.mem {
-    if cache.pages[page_index] == nil || cache.pages[page_index].values[offset] == nil {
+  if cache.pages[page_index] == nil || cache.pages[page_index].values[offset] == nil {
+    in cache.mem {
       bitmap := native_raster(font, index) catch { return false }
       if cache.pages[page_index] == nil {
         cache.pages[page_index] = #alloc(NativeGlyphPage)
@@ -584,11 +783,11 @@ fn native_draw_glyph(font: *NativeFont, index: u16, renderer: rawptr, gx, gy: f3
       }
       cache.pages[page_index].values[offset] = #alloc(NativeGlyph{ key: native_glyph_serial, bitmap: bitmap })
     }
-    entry := cache.pages[page_index].values[offset]
-    value := entry.bitmap
-    if value.width == 0 || value.height == 0 { return true }
-    return platform.native_text_cached_bitmap(renderer, entry.key, &value.pixels[0], #cast(i32, value.width), #cast(i32, value.height), gx + #cast(f32, value.x_offset), gy + #cast(f32, value.y_offset), red, green, blue, alpha)
   }
+  w := cache.pages[page_index].values[offset].bitmap.width
+  h := cache.pages[page_index].values[offset].bitmap.height
+  if w == 0 || h == 0 { return true }
+  return platform.native_text_cached_bitmap(renderer, cache.pages[page_index].values[offset].key, &cache.pages[page_index].values[offset].bitmap.pixels[0], #cast(i32, w), #cast(i32, h), gx + #cast(f32, cache.pages[page_index].values[offset].bitmap.x_offset), gy + #cast(f32, cache.pages[page_index].values[offset].bitmap.y_offset), red, green, blue, alpha)
 }
 fn native_ascii_eligible(font: *const NativeFont, text: []const u8, wrap: i32) bool {
   if wrap > 0 || !font.ascii_ready { return false }
@@ -698,6 +897,8 @@ fn native_update(text: *NativeText, font: *NativeFont, source: []const u8, wrap:
     if !ok { return false }
     text.font = font
     text.wrap = wrap
+    text.simple_ltr = true
+    text.ltr_single_line = true
     text.revision = font.revision
     text.fallback_count = font.fallback_count
     for i in 0..font.fallback_count {
@@ -726,6 +927,25 @@ fn native_update(text: *NativeText, font: *NativeFont, source: []const u8, wrap:
   _ = old
   text.font = font
   text.wrap = wrap
+  text.simple_ltr = ascii_fast
+  ltr_single := store.layout.lines.len > 0 && store.layout.line_height > 0
+  if ltr_single {
+    for li in 0..store.layout.lines.len {
+      if store.layout.lines[li].rtl {
+        ltr_single = false
+        break
+      }
+    }
+  }
+  if ltr_single {
+    for i in 0..store.layout.glyphs.len {
+      if store.layout.glyphs[i].rtl {
+        ltr_single = false
+        break
+      }
+    }
+  }
+  text.ltr_single_line = ltr_single
   text.revision = font.revision
   text.fallback_count = font.fallback_count
   for i in 0..font.fallback_count {
@@ -750,20 +970,32 @@ fn ttf_measure(handle: rawptr, bytes: *const u8, length: usize, width: *i32, hei
     }
   }
   cache := font.measure_cache
-  if !current || !byte_ops.equal(cache.text, #slice(bytes, length)) {
+  source := #slice(bytes, length)
+  if !current || !byte_ops.equal(cache.text, source) {
     font.measure_valid = false
-    region scratch {
-      built := native_build(font, #slice(bytes, length), 0) catch {
-        return false
+    if length <= 128 {
+      meas_buf: [16384]u8
+      region scratch(meas_buf[..]) {
+        built := native_build(font, source, 0) catch {
+          return false
+        }
+        font.measure_width = #cast(i32, math.ceil(built.width))
+        font.measure_height = #cast(i32, math.ceil(built.height))
       }
-      font.measure_width = #cast(i32, math.ceil(built.width))
-      font.measure_height = #cast(i32, math.ceil(built.height))
+    } else {
+      region scratch {
+        built := native_build(font, source, 0) catch {
+          return false
+        }
+        font.measure_width = #cast(i32, math.ceil(built.width))
+        font.measure_height = #cast(i32, math.ceil(built.height))
+      }
     }
     cache.text = ""
     #clear(&cache.mem)
     if length <= 4096 {
       in cache.mem {
-        cache.text = #clone(#slice(bytes, length))
+        cache.text = #clone(source)
       }
       font.measure_revision = font.revision
       font.measure_fallback_count = font.fallback_count
@@ -799,7 +1031,8 @@ fn native_create(engine: rawptr, handle: rawptr, bytes: *const u8, length: usize
   text: *NativeText = nil
   in owner {
     text = #alloc(NativeText)
-    text.owner = #alloc(NativeOwner)
+    text.owner = #alloc(NativeTextOwner)
+    text.owner.text = text
     text.store = #alloc(NativeLayoutStore)
   }
   text.owner.mem = #take(&owner)
@@ -920,6 +1153,27 @@ fn ttf_substring(handle: rawptr, offset: i32, output: *Substring) bool {
   if at > store.layout.text.len {
     at = store.layout.text.len
   }
+  if text.simple_ltr && store.layout.lines.len == 1 {
+    if at < store.layout.glyphs.len {
+      gx := store.layout.glyphs[at].x
+      gadv := store.layout.glyphs[at].advance
+      left := #cast(i32, math.floor(gx + 0.5))
+      right := #cast(i32, math.floor(gx + gadv + 0.5))
+      flags: u32 = 4
+      if at == 0 {
+        flags |= 256 | 512
+      }
+      output.* = Substring{ offset: #cast(i32, at), length: 1, line: 0, cluster: #cast(i32, at), x: left, y: 0, width: right - left, height: store.layout.line_height, flags: flags }
+      return true
+    }
+    x := #cast(i32, math.floor(store.layout.width + 0.5))
+    flags: u32 = 4 | 1024 | 2048
+    if at == 0 {
+      flags |= 256 | 512
+    }
+    output.* = Substring{ offset: #cast(i32, at), length: 0, line: 0, cluster: 0, x: x, y: 0, width: 0, height: store.layout.line_height, flags: flags }
+    return true
+  }
   hit := text_layout.cluster_at(&store.layout, at) catch { return false }
   return native_hit(text, hit, output)
 }
@@ -1032,14 +1286,119 @@ fn ttf_selection(handle: rawptr, start, end: usize, callback: fn(rawptr, *const 
   if handle == nil || callback == nil || start > end || end > 2147483647 { return false }
   text := #cast(*NativeText, handle)
   if !native_current(text) { return false }
-  if text.store.layout.lines.len <= 16 && text.store.layout.glyphs.len <= 128 {
+  store := text.store
+  if text.simple_ltr && store.layout.lines.len == 1 {
+    if end > store.layout.text.len { return false }
+    if start == end { return true }
+    left_x := store.layout.glyphs[start].x
+    right_x := store.layout.glyphs[end - 1].x + store.layout.glyphs[end - 1].advance
+    rect := text_layout.SelectionRect{
+      line: 0,
+      start: start,
+      end: end,
+      x: left_x,
+      y: 0.0,
+      width: right_x - left_x,
+      height: store.layout.line_height,
+    }
+    sub := Substring{}
+    if !native_selection_rect(&rect, &sub) { return false }
+    if sub.width > 0 && sub.height > 0 && !callback(data, &sub) { return false }
+    return true
+  }
+  if text.ltr_single_line && store.layout.lines.len > 0 {
+    text_len := store.layout.text.len
+    if end > text_len { return false }
+    if (start < text_len && (store.layout.text[start] & 0xc0) == 0x80) || (end < text_len && (store.layout.text[end] & 0xc0) == 0x80) {
+      return false
+    }
+    if start == end { return true }
+    line_h := store.layout.line_height
+    rects: [8]Substring
+    rect_count: usize = 0
+    overflow := false
+    for line_index in 0..store.layout.lines.len {
+      line_y := store.layout.lines[line_index].y
+      i := store.layout.lines[line_index].glyph_start
+      limit := i + store.layout.lines[line_index].glyph_count
+      pending := text_layout.SelectionRect{}
+      active := false
+      for i < limit {
+        gs := store.layout.glyphs[i].start
+        ge := store.layout.glyphs[i].end
+        gx := store.layout.glyphs[i].x
+        gadv := store.layout.glyphs[i].advance
+        left := math.min(gx, gx + gadv)
+        right := math.max(gx, gx + gadv)
+        next := i + 1
+        for next < limit && store.layout.glyphs[next].start == gs && store.layout.glyphs[next].end == ge {
+          ox := store.layout.glyphs[next].x
+          oadv := store.layout.glyphs[next].advance
+          left = math.min(left, math.min(ox, ox + oadv))
+          right = math.max(right, math.max(ox, ox + oadv))
+          next += 1
+        }
+        if right > left {
+          if gs < end && ge > start {
+            if active && left <= pending.x + pending.width {
+              edge := math.max(pending.x + pending.width, right)
+              pending.x = math.min(pending.x, left)
+              pending.width = edge - pending.x
+              if gs < pending.start {
+                pending.start = gs
+              }
+              if ge > pending.end {
+                pending.end = ge
+              }
+            } else {
+              if active {
+                if rect_count >= 8 {
+                  overflow = true
+                  break
+                }
+                if !native_selection_rect(&pending, &rects[rect_count]) { return false }
+                rect_count += 1
+              }
+              pending = text_layout.SelectionRect{ line: line_index, start: gs, end: ge, x: left, y: line_y, width: right - left, height: line_h }
+              active = true
+            }
+          } else if active {
+            if rect_count >= 8 {
+              overflow = true
+              break
+            }
+            if !native_selection_rect(&pending, &rects[rect_count]) { return false }
+            rect_count += 1
+            active = false
+          }
+        }
+        i = next
+      }
+      if overflow { break }
+      if active {
+        if rect_count >= 8 {
+          overflow = true
+          break
+        }
+        if !native_selection_rect(&pending, &rects[rect_count]) { return false }
+        rect_count += 1
+      }
+    }
+    if !overflow {
+      for r in 0..rect_count {
+        if rects[r].width > 0 && rects[r].height > 0 && !callback(data, &rects[r]) { return false }
+      }
+      return true
+    }
+  }
+  if store.layout.lines.len <= 16 && store.layout.glyphs.len <= 128 {
     sel_buf: [4096]u8
     region scratch(sel_buf[..]) {
-      return ttf_selection_emit(&text.store.layout, start, end, callback, data)
+      return ttf_selection_emit(&store.layout, start, end, callback, data)
     }
   }
   region {
-    return ttf_selection_emit(&text.store.layout, start, end, callback, data)
+    return ttf_selection_emit(&store.layout, start, end, callback, data)
   }
 }
 // Glyph coverage is blended linearly in sRGB, which thins antialiased edges,

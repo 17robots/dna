@@ -80,6 +80,10 @@ struct UiState {
   shared_owner: *UiSharedRegion,
   frame_slab: RegionSlab,
   frame_ready: bool,
+  frame_slab_used: bool,
+  scratch: []u8,
+  frame_text: []u8,
+  frame_text_used: usize,
   free_slots: []usize,
   free_count: usize,
   high_water: usize,
@@ -158,11 +162,16 @@ fn ui_release(ui: *UiState) {
   }
   slab_release(&ui.frame_slab)
   ui.frame_ready = false
+  ui.frame_slab_used = false
   slab_release(&ui.cache)
   empty_boxes: []UiBox
   empty_free: []usize
+  empty_bytes: []u8
   ui.boxes = empty_boxes
   ui.free_slots = empty_free
+  ui.scratch = empty_bytes
+  ui.frame_text = empty_bytes
+  ui.frame_text_used = 0
   ui.root = 0
   ui.depth = 0
   ui.frame = 0
@@ -187,22 +196,24 @@ fn ui_begin(ui: *UiState, typography: *const Typography) {
   ui.cell = typography.cell
   ui.line = typography.line
   if ui.boxes.len == 0 {
-    ui.cache.mem = region(block: 204800, small_pages: true)
+    ui.cache.mem = region(block: 294912, small_pages: true)
     in ui.cache.mem {
       ui.boxes = #alloc([]UiBox, UiCapacity)
       ui.free_slots = #alloc([]usize, UiCapacity)
       ui.shared_owner = #alloc(UiSharedRegion)
+      ui.scratch = #alloc([]u8, 16384)
+      ui.frame_text = #alloc([]u8, 65536)
     }
     owner := ui.shared_owner
     in owner.mem {
       owner.state = box_ui.push_state(ui_shared_measure, ui, ui.line)
     }
   }
-  if !ui.frame_ready {
-    ui.frame_slab.mem = region(block: 65536)
-    ui.frame_ready = true
+  ui.frame_text_used = 0
+  if ui.frame_slab_used {
+    #clear(&ui.frame_slab.mem)
+    ui.frame_slab_used = false
   }
-  #clear(&ui.frame_slab.mem)
   box_ui.begin(ui.shared_owner.state, box_ui.Input{}, UiCanvasExtent, UiCanvasExtent, 0.0)
   // DNA clips each panel independently and renders into the actual viewport.
   ui.shared_owner.state.root.flags = 0
@@ -321,6 +332,23 @@ fn ui_size(ui: *UiState, index: usize, axis: usize, kind: UiSizeKind, value: f32
   ui.boxes[index].size[axis] = UiSize{ kind: kind, value: value, strictness: strictness }
 }
 fn ui_text_set(ui: *UiState, index: usize, text: []const u8) {
+  if text.len == 0 {
+    ui.boxes[index].shared.text = ""
+    return
+  }
+  if text.len <= ui.frame_text.len - ui.frame_text_used {
+    start := ui.frame_text_used
+    ui.frame_text_used = start + text.len
+    copied := ui.frame_text[start..start + text.len]
+    _ = slice.copy(copied, text)
+    ui.boxes[index].shared.text = copied
+    return
+  }
+  if !ui.frame_ready {
+    ui.frame_slab.mem = region(block: 65536)
+    ui.frame_ready = true
+  }
+  ui.frame_slab_used = true
   in ui.frame_slab.mem {
     copied := #alloc([]u8, text.len)
     _ = slice.copy(copied, text)

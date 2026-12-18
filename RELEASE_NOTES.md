@@ -1,3 +1,26 @@
+# DNA 0.1.0-preview.46
+
+Experimental preview built with the published Dyn **0.1.0-preview.83** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.46`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 45
+
+- **Dyn preview 83 & `kit v0.11.5`:** Pinned Dyn `0.1.0-preview.83` (verified
+  platform checksums in `mise.toml` and `DYN_VERSION` in
+  `.github/workflows/site.yml`) and updated `kit` to `v0.11.5` in `dyn.dcf` /
+  `dyn.lock`.
+- **Warm frame memory & CPU frame time optimization:** Reused text/font regions
+  across native frames and resolved all `dyn vet` warnings across `src`,
+  `packaging/linux_launcher`, and `site`, cutting warm 90-frame allocations by
+  ~94% and 1920px p95 CPU frame time by ~16–21%.
+
+## Verification
+
+- `dyn vet src`, `dyn vet packaging/linux_launcher`, `dyn vet site`,
+  `just check-targets`, and `just test`: pass with Dyn `0.1.0-preview.83`.
+
 # DNA 0.1.0-preview.45
 
 Experimental preview built with the published Dyn **0.1.0-preview.80** compiler,
