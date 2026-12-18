@@ -1,3 +1,29 @@
+# DNA 0.1.0-preview.45
+
+Experimental preview built with the published Dyn **0.1.0-preview.80** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.45`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 44
+
+- **Dyn preview 80 & `kit v0.11.4`:** Pinned Dyn `0.1.0-preview.80` (verified
+  platform checksums in `mise.toml` and `DYN_VERSION` in
+  `.github/workflows/site.yml`), updated `kit` to `v0.11.4` in `dyn.dcf` /
+  `dyn.lock`, and updated build/implementation/install documentation.
+- **Zero actionable `dyn vet` findings under preview 80:** Replaced O(N²)
+  `LD_LIBRARY_PATH` string concatenation in `packaging/linux_launcher/main.dyn`
+  with `strings.Builder` (`dyn vet packaging/linux_launcher` and `dyn vet site`
+  report `0` warnings; `dyn vet src` reports only the 7 intentional region-owner
+  wrapper structs).
+
+## Verification
+
+- `just fmt-check`, `dyn vet src`, `dyn vet packaging/linux_launcher`,
+  `dyn vet site`, `just check-targets` (all 12 targets), `python3 tests/site.py`,
+  `just test`, `just smoke`, and `python3 tests/package.py`: pass with Dyn
+  `0.1.0-preview.80`.
+
 # DNA 0.1.0-preview.44
 
 Experimental preview built with the published Dyn **0.1.0-preview.79** compiler,
