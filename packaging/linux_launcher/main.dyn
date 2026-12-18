@@ -1,0 +1,344 @@
+#target(kernel: linux)
+
+use "core/bytes"
+use "core/slice"
+use "heap/strings"
+use "std/fs"
+use "std/os/linux/sys"
+
+struct CStrPtr {
+  value: *u8,
+}
+
+const CacheMagicNew: []const u8 = "glibc-ld.so.cache1.1"
+const CacheMagicOld: []const u8 = "ld.so-1.7.0"
+const CacheHeaderNewSize: usize = 48
+const CacheEntryNewSize: usize = 24
+// FLAG_ELF_LIBC6 (0x0003) | FLAG_X8664_LIB64 (0x0300)
+const FlagLibc6X8664: u32 = 0x0303
+
+fn read_u32_le(data: []const u8, offset: usize) u32 {
+  return #cast(u32, data[offset]) | (#cast(u32, data[offset + 1]) << 8) | (#cast(u32, data[offset + 2]) << 16) | (#cast(u32, data[offset + 3]) << 24)
+}
+
+struct LdCache {
+  bytes: []const u8,
+  base: usize,
+  nlibs: usize,
+  valid: bool,
+}
+
+fn parse_ld_cache(data: []const u8) LdCache {
+  base: usize = 0
+  if data.len >= CacheHeaderNewSize && bytes.equal(data[..CacheMagicNew.len], CacheMagicNew) {
+    base = 0
+  } else if data.len >= 16 && bytes.equal(data[..CacheMagicOld.len], CacheMagicOld) {
+    old_nlibs := #cast(usize, read_u32_le(data, 12))
+    old_end := 16 + old_nlibs * 12
+    aligned := (old_end + 7) & ~#cast(usize, 7)
+    if aligned + CacheHeaderNewSize <= data.len && bytes.equal(data[aligned..aligned + CacheMagicNew.len], CacheMagicNew) {
+      base = aligned
+    } else {
+      return .{}
+    }
+  } else {
+    return .{}
+  }
+  nlibs := #cast(usize, read_u32_le(data, base + 20))
+  table_end := base + CacheHeaderNewSize + nlibs * CacheEntryNewSize
+  if table_end > data.len { return .{} }
+  return .{ bytes: data, base: base, nlibs: nlibs, valid: true }
+}
+
+fn cache_has_soname(cache: *const LdCache, soname: []const u8) bool {
+  if !cache.valid || soname.len == 0 { return false }
+  data := cache.bytes
+  entries_start := cache.base + CacheHeaderNewSize
+  for i in 0..cache.nlibs {
+    ent := entries_start + i * CacheEntryNewSize
+    flags := read_u32_le(data, ent)
+    if (flags & 0xffff) != FlagLibc6X8664 { continue }
+    key := cache.base + read_u32_le(data, ent + 4)
+    if key + soname.len < data.len && data[key + soname.len] == 0 && bytes.equal(data[key..key + soname.len], soname) {
+      return true
+    }
+  }
+  return false
+}
+
+fn host_dir_has_soname(soname: str) bool in region {
+  dirs: [4]str = [
+    "/usr/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/lib/x86_64-linux-gnu",
+    "/lib64",
+  ]
+  for dir in dirs {
+    if fs.exists(strings.format("{}/{}", dir, soname)) { return true }
+  }
+  return false
+}
+
+fn dir_name(path: str) str {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      return if i == 0 { "/" } else { path[..i] }
+    }
+  }
+  return "."
+}
+
+fn is_dir(path: str) bool {
+  meta := fs.metadata(path) catch { return false }
+  return fs.is_directory(meta)
+}
+
+fn split_nul(raw: []const u8) [][]const u8 in region {
+  count: usize = 0
+  i: usize = 0
+  for i < raw.len {
+    if raw[i] == 0 {
+      count += 1
+    }
+    i += 1
+  }
+  if raw.len > 0 && raw[raw.len - 1] != 0 {
+    count += 1
+  }
+  parts := #alloc([][]const u8, count)
+  start: usize = 0
+  at: usize = 0
+  i = 0
+  for i < raw.len {
+    if raw[i] == 0 {
+      parts[at] = raw[start..i]
+      at += 1
+      start = i + 1
+    }
+    i += 1
+  }
+  if start < raw.len && at < count {
+    parts[at] = raw[start..]
+  }
+  return parts
+}
+
+fn env_key_matches(entry: []const u8, key: []const u8) bool {
+  return entry.len > key.len && entry[key.len] == '=' && bytes.equal(entry[..key.len], key)
+}
+
+fn env_lookup(entries: [][]const u8, key: []const u8) str {
+  for entry in entries {
+    if env_key_matches(entry, key) { return #cast(str, entry[key.len + 1..]) }
+  }
+  return ""
+}
+
+fn env_is_set(entries: [][]const u8, key: []const u8) bool {
+  for entry in entries {
+    if env_key_matches(entry, key) { return true }
+  }
+  return false
+}
+
+fn path_contains_entry(path_val: str, dir: str) bool {
+  if path_val.len == 0 || dir.len == 0 { return false }
+  start: usize = 0
+  for i in 0..path_val.len {
+    if path_val[i] == ':' {
+      if bytes.equal(path_val[start..i], dir) { return true }
+      start = i + 1
+    }
+  }
+  return bytes.equal(path_val[start..], dir)
+}
+
+fn path_contains_prefix(path_val: str, prefix: str) bool {
+  if path_val.len == 0 || prefix.len == 0 { return false }
+  start: usize = 0
+  for i in 0..path_val.len {
+    if path_val[i] == ':' {
+      seg := path_val[start..i]
+      if seg.len >= prefix.len && bytes.equal(seg[..prefix.len], prefix) { return true }
+      start = i + 1
+    }
+  }
+  seg := path_val[start..]
+  return seg.len >= prefix.len && bytes.equal(seg[..prefix.len], prefix)
+}
+
+fn make_cstr(text: []const u8) *u8 in region {
+  buf := #alloc([]u8, text.len + 1)
+  if text.len > 0 {
+    _ = slice.copy(buf[..text.len], text)
+  }
+  buf[text.len] = 0
+  return &buf[0]
+}
+
+fn sort_names(names: []str) {
+  if names.len < 2 { return }
+  for i in 1..names.len {
+    key := names[i]
+    j := i
+    for j > 0 && bytes.compare(names[j - 1], key) > 0 {
+      names[j] = names[j - 1]
+      j -= 1
+    }
+    names[j] = key
+  }
+}
+
+fn write_stderr(msg: []const u8) {
+  if msg.len == 0 { return }
+  _ = sys.syscall3(sys.Write, 2, &msg[0], msg.len)
+}
+
+fn fail_exit(msg: str) {
+  write_stderr(msg)
+  _ = sys.syscall1(sys.ExitGroup, 127)
+}
+
+fn main() {
+  region work {
+    exe := fs.read_link("/proc/self/exe") catch {
+      fail_exit("dna: failed to resolve /proc/self/exe\n")
+      return
+    }
+    root := dir_name(strings.strip_suffix(exe, " (deleted)"))
+
+    cmdline_raw := fs.read_all("/proc/self/cmdline", 4 * 1024 * 1024) catch {
+      fail_exit("dna: failed to read /proc/self/cmdline\n")
+      return
+    }
+    environ_raw := fs.read_all("/proc/self/environ", 4 * 1024 * 1024) catch {
+      fail_exit("dna: failed to read /proc/self/environ\n")
+      return
+    }
+    argv_in := split_nul(cmdline_raw)
+    env_in := split_nul(environ_raw)
+
+    // Display and GL libraries come from the host so they match its graphics
+    // driver; lib/host/<soname> is added only for sonames the host lacks.
+    cache_override := env_is_set(env_in, "DNA_LD_SO_CACHE")
+    cache_path := if cache_override { env_lookup(env_in, "DNA_LD_SO_CACHE") } else { "/etc/ld.so.cache" }
+    cache: LdCache
+    cache_mapped: []const u8
+    has_cache_map := false
+    if cache_path.len > 0 {
+      file := fs.open(cache_path) catch fs.File{}
+      if fs.is_open(&file) {
+        defer fs.close(&file)
+        mapped := fs.map(&file) catch cache_mapped
+        if mapped.len > 0 {
+          cache_mapped = mapped
+          has_cache_map = true
+          cache = parse_ld_cache(mapped)
+        }
+      }
+    }
+
+    host_dir := strings.format("{}/lib/host", root)
+    ld_path := strings.format("{}/lib", root)
+    empty_entries: []fs.DirectoryEntry
+    entries := fs.list(host_dir) catch empty_entries
+    if entries.len > 0 {
+      names: [..]str
+      #reserve(&names, entries.len)
+      for entry in entries {
+        dir_ok := entry.kind == .Directory
+        if entry.kind == .Unknown || entry.kind == .Symlink {
+          dir_ok = is_dir(strings.format("{}/{}", host_dir, entry.name))
+        }
+        if dir_ok {
+          #push(&names, entry.name)
+        }
+      }
+      sort_names(names[..])
+      for soname in names {
+        host_has := if cache.valid {
+          cache_has_soname(&cache, soname)
+        } else if cache_override {
+          false
+        } else {
+          host_dir_has_soname(soname)
+        }
+        if !host_has {
+          ld_path = strings.format("{}:{}/{}", ld_path, host_dir, soname)
+        }
+      }
+    }
+    if has_cache_map {
+      fs.unmap(&cache_mapped)
+    }
+
+    old_ld := env_lookup(env_in, "LD_LIBRARY_PATH")
+    if old_ld.len > 0 {
+      ld_path = strings.format("{}:{}", ld_path, old_ld)
+    }
+
+    // Desktop launchers do not source shell startup files; include mise shims and
+    // ~/.local/bin when present so language servers and formatters (dyn, dcf, etc.)
+    // are found on PATH.
+    path_val := env_lookup(env_in, "PATH")
+    path_changed := false
+    home := env_lookup(env_in, "HOME")
+    if home.len > 0 {
+      mise_root := env_lookup(env_in, "MISE_DATA_DIR")
+      if mise_root.len == 0 {
+        xdg_data := env_lookup(env_in, "XDG_DATA_HOME")
+        data_dir := if xdg_data.len > 0 { xdg_data } else { strings.format("{}/.local/share", home) }
+        mise_root = strings.format("{}/mise", data_dir)
+      }
+      mise_installs := strings.format("{}/installs/", mise_root)
+      extras: [2]str = [
+        strings.format("{}/.local/bin", home),
+        strings.format("{}/shims", mise_root),
+      ]
+      for extra_bin in extras {
+        if !is_dir(extra_bin) { continue }
+        if path_contains_entry(path_val, extra_bin) { continue }
+        if path_contains_prefix(path_val, mise_installs) {
+          path_val = if path_val.len > 0 { strings.format("{}:{}", path_val, extra_bin) } else { extra_bin }
+        } else {
+          path_val = if path_val.len > 0 { strings.format("{}:{}", extra_bin, path_val) } else { extra_bin }
+        }
+        path_changed = true
+      }
+    }
+
+    wayland := env_lookup(env_in, "WAYLAND_DISPLAY")
+    target := if wayland.len > 0 {
+      strings.format("{}/bin/dna-wayland", root)
+    } else {
+      strings.format("{}/bin/dna-x11", root)
+    }
+
+    argc: usize = if argv_in.len > 0 { argv_in.len } else { 1 }
+    argv_ptrs := #alloc([]CStrPtr, argc + 1)
+    target_cstr := make_cstr(target)
+    argv_ptrs[0] = CStrPtr{ value: target_cstr }
+    for i in 1..argc {
+      argv_ptrs[i] = CStrPtr{ value: make_cstr(argv_in[i]) }
+    }
+    argv_ptrs[argc] = CStrPtr{ value: nil }
+
+    env_ptrs: [..]CStrPtr
+    #reserve(&env_ptrs, env_in.len + 3)
+    for entry in env_in {
+      if env_key_matches(entry, "LD_LIBRARY_PATH") { continue }
+      if path_changed && env_key_matches(entry, "PATH") { continue }
+      #push(&env_ptrs, CStrPtr{ value: make_cstr(entry) })
+    }
+    #push(&env_ptrs, CStrPtr{ value: make_cstr(strings.format("LD_LIBRARY_PATH={}", ld_path)) })
+    if path_changed {
+      #push(&env_ptrs, CStrPtr{ value: make_cstr(strings.format("PATH={}", path_val)) })
+    }
+    #push(&env_ptrs, CStrPtr{ value: nil })
+
+    _ = sys.syscall3(sys.Execve, target_cstr, &argv_ptrs[0], &env_ptrs[0])
+    fail_exit(strings.format("dna: failed to exec {}\n", target))
+  }
+}

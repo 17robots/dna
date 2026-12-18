@@ -86,13 +86,36 @@ with tempfile.TemporaryDirectory(prefix='dna-clean-package-') as temporary:
         used = loaded_wayland_client(host_env)
         assert str(package) not in used, used
         print('PASS launcher uses the host libwayland-client:', used)
-    fake = directory/'no-ldconfig'
-    fake.mkdir()
-    (fake/'ldconfig').write_text('#!/bin/sh\nexit 0\n')
-    (fake/'ldconfig').chmod(0o755)
-    used = loaded_wayland_client(dict(host_env, PATH=f'{fake}:{host_env["PATH"]}'))
+    used = loaded_wayland_client(dict(host_env, DNA_LD_SO_CACHE='/dev/null'))
     assert used.startswith(str(package/'lib/host')), used
     print('PASS launcher falls back to lib/host without host display libraries')
+    # Verify launcher symlink resolution and desktop PATH enrichment (~/.local/bin, mise shims).
+    symlink = directory/'dna-symlink'
+    symlink.symlink_to(package/'dna')
+    sym_out = subprocess.check_output([str(symlink), '--version'], cwd=directory, env=host_env, text=True, timeout=15)
+    assert sym_out.startswith('dna '), sym_out
+    probe_pkg = directory/'launcher-path-probe'
+    (probe_pkg/'bin').mkdir(parents=True)
+    (probe_pkg/'lib').mkdir()
+    shutil.copy2(package/'dna', probe_pkg/'dna')
+    (probe_pkg/'bin/dna-x11').write_text('#!/bin/sh\nprintf "%s\\n" "$PATH"\n')
+    (probe_pkg/'bin/dna-x11').chmod(0o755)
+    probe_home = directory/'probe-home'
+    local_bin = probe_home/'.local/bin'
+    mise_shims = probe_home/'.local/share/mise/shims'
+    local_bin.mkdir(parents=True)
+    mise_shims.mkdir(parents=True)
+    probe_env = dict(host_env, HOME=str(probe_home), PATH='/usr/bin:/bin')
+    probe_env.pop('WAYLAND_DISPLAY', None)
+    probe_env.pop('MISE_DATA_DIR', None)
+    probe_env.pop('XDG_DATA_HOME', None)
+    seen = subprocess.check_output([str(probe_pkg/'dna')], cwd=directory, env=probe_env, text=True, timeout=15).strip().split(os.pathsep)
+    assert seen[:2] == [str(mise_shims), str(local_bin)], seen
+    installs = str(probe_home/'.local/share/mise/installs/dyn/1/bin')
+    seen2 = subprocess.check_output([str(probe_pkg/'dna')], cwd=directory,
+                                    env=dict(probe_env, PATH=f'{installs}:/usr/bin:/bin'), text=True, timeout=15).strip().split(os.pathsep)
+    assert seen2[0] == installs and seen2[-2:] == [str(local_bin), str(mise_shims)], seen2
+    print('PASS launcher resolves symlinks and updates PATH for ~/.local/bin and mise shims')
     subprocess.run(['python3', str(ROOT/'tests/version.py'), '--binary', str(package/'dna'),
                     '--binary', str(package/'bin/dna-wayland'), '--binary', str(package/'bin/dna-x11')],
                    env=host_env, check=True, timeout=30)

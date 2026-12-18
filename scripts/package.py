@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,50 +196,17 @@ system-wide by extracting or running this archive.
         inventory.append(record)
     common=Path('/usr/share/licenses/common')
     if common.is_dir():shutil.copytree(common,tree/'licenses/common',dirs_exist_ok=True)
-    # This entrypoint works from any cwd and does not require a Dyn SDK.
-    launcher='''#!/bin/sh
-set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-# Display and GL libraries come from the host so they match its graphics
-# driver; lib/host/<soname> is used only for sonames the host does not have.
-cache=
-for ldconfig in "$(command -v ldconfig || true)" /sbin/ldconfig /usr/sbin/ldconfig; do
-    if [ -n "$ldconfig" ] && [ -x "$ldconfig" ] && cache=$("$ldconfig" -p); then
-        break
-    fi
-    cache=
-done
-tab=$(printf '\\t')
-path="$root/lib"
-for fallback in "$root"/lib/host/*; do
-    [ -d "$fallback" ] || continue
-    case "$cache" in
-        *"$tab${fallback##*/} (libc6,x86-64"*) ;;
-        *) path="$path:$fallback" ;;
-    esac
-done
-export LD_LIBRARY_PATH="$path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Desktop launchers do not source shell startup files; include mise shims and
-# ~/.local/bin when present so language servers and formatters (dyn, dcf, etc.)
-# are found on PATH.
-if [ -n "${HOME:-}" ]; then
-    mise_root="${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}"
-    for extra_bin in "$HOME/.local/bin" "$mise_root/shims"; do
-        [ -d "$extra_bin" ] || continue
-        case ":${PATH:-}:" in
-            *":$extra_bin:"*) ;;
-            *":$mise_root/installs/"*) PATH="${PATH:+$PATH:}$extra_bin" ;;
-            *) PATH="$extra_bin${PATH:+:$PATH}" ;;
-        esac
-    done
-    export PATH
-fi
-if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    exec "$root/bin/dna-wayland" "$@"
-fi
-exec "$root/bin/dna-x11" "$@"
-'''
-    (tree/'dna').write_text(launcher);(tree/'dna').chmod(0o755)
+    # Native static Dyn launcher: reads /etc/ld.so.cache directly (no shell or
+    # ldconfig fork), configures LD_LIBRARY_PATH and PATH, and execve's the
+    # Wayland or X11 binary. Works from any cwd and requires no Dyn SDK.
+    launcher_out = Path(temporary)/'dna-launcher'
+    subprocess.run(
+        [sys.executable, str(ROOT/'scripts/compile.py'), os.environ.get('DYN', 'dyn'),
+         'build', str(ROOT/'packaging/linux_launcher'), '--release', '--output', str(launcher_out)],
+        check=True,
+    )
+    shutil.copy2(launcher_out, tree/'dna')
+    (tree/'dna').chmod(0o755)
     symbols=''.join(subprocess.check_output(['readelf','--version-info',str(binary)],text=True) for binary in [tree/'bin/dna-wayland',tree/'bin/dna-x11',tree/'bin/dna-language',*sorted(path for path in (tree/'lib').rglob('*') if path.is_file())])
     glibc=max(set(re.findall(r'GLIBC_([0-9]+(?:\.[0-9]+)+)',symbols)),key=lambda v:tuple(map(int,v.split('.'))))
     metadata={'dna':VERSION,'minimum_glibc':glibc,'format':1,'target':'linux-x86_64','dyn':subprocess.check_output([os.environ.get('DYN','dyn'),'--version'],text=True).strip(),'libraries':inventory,'runtime_requirements':['glibc compatible with this build','installed monospace font','Linux desktop display/backend and graphics-driver libraries'],'scope':'Local preview; no publication performed.'}

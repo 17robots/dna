@@ -1,3 +1,41 @@
+# DNA 0.1.0-preview.44
+
+Experimental preview built with the published Dyn **0.1.0-preview.79** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.44`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 43
+
+- **~24–30× faster Linux package startup via native static Dyn launcher (`packaging/linux_launcher/main.dyn`, `scripts/package.py`):**
+  Replaced the POSIX `/bin/sh` wrapper (which forked `ldconfig -p` and scanned
+  ~3,000 lines with a shell `case` loop on every launch) with a tiny statically
+  linked pure-Dyn launcher binary (`0` dynamic library dependencies, bit-for-bit
+  deterministic builds) that mmaps `/etc/ld.so.cache` directly (supporting both
+  `glibc-ld.so.cache1.1` and compat `ld.so-1.7.0` formats with exact
+  `libc6,x86-64` flag matching, plus standard 64-bit directory fallback if the
+  cache is absent), preserves `~/.local/bin` and `mise` shim `PATH` setup,
+  resolves symlinks via `/proc/self/exe`, and `execve`s `bin/dna-wayland` or
+  `bin/dna-x11`. Cuts packaged `dna --version` startup from **`~17.8 ms` to
+  `~0.60–0.75 ms`** (`~0.2 ms` overhead over direct ELF execution).
+- **Cleaned up actionable `dyn vet src` findings (`12 → 10`):**
+  Pre-reserved `su_env()` list capacity with `#reserve(&list, keys.len)` in
+  `src/self_update.dyn`, removed the redundant `#cast(u32, byte)` in
+  `src/macros.dyn`, and audited all remaining region-wrapper structs and
+  `completion_words.dyn` list allocations (confirmed intentional).
+- **Expanded packaging verification (`tests/package.py`):** Added launcher
+  symlink resolution and `~/.local/bin` + `mise` shim `PATH` ordering checks
+  alongside deterministic archive, `lib/host` fallback (`DNA_LD_SO_CACHE`), and
+  mount-isolated relocation tests.
+
+## Verification
+
+- `just fmt-check`, `dyn vet src`, `dyn vet packaging/linux_launcher`,
+  `just check-targets` (all 12 targets), `python3 tests/site.py`, `just smoke`
+  (including `tests/ux_adjustments.py` and all unit suites),
+  `tests/buffer_performance.py`, all 10 Dyn test suites under `--check-memory`
+  and `--race`, and `python3 tests/package.py`: pass with Dyn `0.1.0-preview.79`.
+
 # DNA 0.1.0-preview.43
 
 Experimental preview built with the published Dyn **0.1.0-preview.79** compiler,
