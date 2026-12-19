@@ -134,6 +134,10 @@ fn slot_syntax_snapshot_release(slot: *Slot) {
     buffer.snapshot_release(&slot.syntax_last_snapshot)
     slot.syntax_last_snapshot_valid = false
   }
+  if slot.syntax_pending_snapshot_valid {
+    buffer.snapshot_release(&slot.syntax_pending_snapshot)
+    slot.syntax_pending_snapshot_valid = false
+  }
 }
 fn slot_syntax_release(slot: *Slot) {
   syntax_untrack(slot)
@@ -339,6 +343,27 @@ fn syntax_snapshot_boundary(snapshot: *const buffer.TextSnapshot, offset: usize)
 fn syntax_window_tick(slot: *Slot) bool {
   doc := slot.document
   if doc.length > 4294967294 { return false }
+  updated := false
+  // Poll completed streamed colors first so rapid typing promotes the just-parsed
+  // snapshot into syntax_last_snapshot before submitting the next incremental edit.
+  if slot.syntax_window_tag != 0 && slot.syntax_shown_tag != slot.syntax_window_tag {
+    window_len := slot.syntax_window_high - slot.syntax_window_low
+    if syntax_colors_ensure(slot, window_len + 1) && syntax_colors(slot.syntax, &slot.colors[0], #cast(u32, window_len), slot.syntax_window_tag) != 0 {
+      slot.syntax_shown_low = slot.syntax_window_low
+      slot.syntax_shown_high = slot.syntax_window_high
+      slot.syntax_shown_tag = slot.syntax_window_tag
+      slot.syntax_revision = slot.syntax_window_revision
+      if slot.syntax_pending_snapshot_valid && slot.syntax_pending_snapshot.revision == slot.syntax_window_revision {
+        if slot.syntax_last_snapshot_valid {
+          buffer.snapshot_release(&slot.syntax_last_snapshot)
+        }
+        slot.syntax_last_snapshot = #take(&slot.syntax_pending_snapshot)
+        slot.syntax_last_snapshot_valid = true
+        slot.syntax_pending_snapshot_valid = false
+      }
+      updated = true
+    }
+  }
   if syntax_window_needed(slot) || syntax_stream_needed(slot.syntax, slot.syntax_window_tag) != 0 {
     low: usize = 0
     high := slot.syntax_view_high + SyntaxMargin
@@ -407,28 +432,42 @@ fn syntax_window_tick(slot: *Slot) bool {
     }
     source.next = syntax_snapshots
     syntax_snapshots = source
+    if slot.syntax_pending_snapshot_valid {
+      buffer.snapshot_release(&slot.syntax_pending_snapshot)
+    }
+    slot.syntax_pending_snapshot = buffer.snapshot_take(doc)
+    slot.syntax_pending_snapshot_valid = true
     slot.syntax_window_tag = tag
     slot.syntax_window_low = low
     slot.syntax_window_high = high
     slot.syntax_window_revision = doc.revision
   }
   // Older colors stay drawn while a moved window parses at the same revision.
-  if slot.syntax_shown_tag == slot.syntax_window_tag { return false }
+  if slot.syntax_shown_tag == slot.syntax_window_tag { return updated }
   window_len := slot.syntax_window_high - slot.syntax_window_low
-  if !syntax_colors_ensure(slot, window_len + 1) { return false }
+  if !syntax_colors_ensure(slot, window_len + 1) { return updated }
   if syntax_colors(slot.syntax, &slot.colors[0], #cast(u32, window_len), slot.syntax_window_tag) != 0 {
     slot.syntax_shown_low = slot.syntax_window_low
     slot.syntax_shown_high = slot.syntax_window_high
     slot.syntax_shown_tag = slot.syntax_window_tag
     slot.syntax_revision = slot.syntax_window_revision
-    if slot.syntax_window_revision == doc.revision && (!slot.syntax_last_snapshot_valid || slot.syntax_last_snapshot.revision != doc.revision) {
-      slot_syntax_snapshot_release(slot)
+    if slot.syntax_pending_snapshot_valid && slot.syntax_pending_snapshot.revision == slot.syntax_window_revision {
+      if slot.syntax_last_snapshot_valid {
+        buffer.snapshot_release(&slot.syntax_last_snapshot)
+      }
+      slot.syntax_last_snapshot = #take(&slot.syntax_pending_snapshot)
+      slot.syntax_last_snapshot_valid = true
+      slot.syntax_pending_snapshot_valid = false
+    } else if slot.syntax_window_revision == doc.revision && (!slot.syntax_last_snapshot_valid || slot.syntax_last_snapshot.revision != doc.revision) {
+      if slot.syntax_last_snapshot_valid {
+        buffer.snapshot_release(&slot.syntax_last_snapshot)
+      }
       slot.syntax_last_snapshot = buffer.snapshot_take(doc)
       slot.syntax_last_snapshot_valid = true
     }
     return true
   }
-  return false
+  return updated
 }
 // Copy the document's chunks straight into the parser's buffer.
 fn syntax_copy(syntax: rawptr, doc: *const buffer.Document, change: *const SyntaxChange) {

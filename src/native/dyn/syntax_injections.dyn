@@ -8,6 +8,15 @@
 
 const InjectCacheLimit: usize = 4
 const InjectRegionMaxBytes: usize = 262144
+const InjectBlockCacheLimit: usize = 16
+const InjectBlockCacheMaxBytes: usize = 65536
+
+struct InjectBlockCache {
+  lang_hash: u64,
+  text_hash: u64,
+  length: usize,
+  colors: []u8,
+}
 
 struct InjectGrammar {
   name: [65]u8,
@@ -23,6 +32,16 @@ struct InjectGrammar {
 struct InjectCache {
   entries: [4]InjectGrammar,
   count: usize,
+  blocks: [16]InjectBlockCache,
+  block_next: usize,
+}
+
+fn inject_hash_bytes(bytes: []const u8) u64 {
+  h: u64 = 14695981039346656037
+  for b in bytes {
+    h = #wrapping((h ^ #cast(u64, b)) * 1099511628211)
+  }
+  return h
 }
 
 struct InjectSlice {
@@ -52,6 +71,11 @@ fn inject_cache_release(cache: *InjectCache) {
       _ = syntax_dlclose(entry.library)
     }
   }
+  for i in 0..InjectBlockCacheLimit {
+    syntax_buffer_free(cache.blocks[i].colors)
+    cache.blocks[i] = InjectBlockCache{}
+  }
+  cache.block_next = 0
   cache.count = 0
 }
 
@@ -211,9 +235,25 @@ fn inject_load_grammar(worker: *SyntaxWorker, cache: *InjectCache, lang: []const
 fn inject_highlight_region(worker: *SyntaxWorker, cache: *InjectCache, lang: []const u8, text: []const u8, start: usize, end: usize, deadline: *SyntaxDeadline, output: *u8) {
   if end <= start || end - start > InjectRegionMaxBytes || end > text.len { return }
   if syntax_cooperate(deadline) { return }
+  region_size := end - start
+  painted := #slice(output, text.len)
+  lang_h: u64 = 0
+  text_h: u64 = 0
+  cacheable := region_size <= InjectBlockCacheMaxBytes
+  if cacheable {
+    lang_h = inject_hash_bytes(lang)
+    text_h = inject_hash_bytes(text[start..end])
+    for i in 0..InjectBlockCacheLimit {
+      slot := &cache.blocks[i]
+      if slot.length == region_size && slot.lang_hash == lang_h && slot.text_hash == text_h && slot.colors.len >= region_size {
+        _ = copy(&painted[start], &slot.colors[0], region_size)
+        return
+      }
+    }
+  }
   grammar := inject_load_grammar(worker, cache, lang)
   if grammar == nil { return }
-  region_len := #cast(u32, end - start)
+  region_len := #cast(u32, region_size)
   slice_region := InjectSlice{ data: &text[start], length: region_len }
   source := SyntaxSource{ payload: #cast(rawptr, &slice_region), read: inject_read }
   parse_opts := SyntaxParseOptions{ payload: #cast(rawptr, deadline), progress: syntax_progress }
@@ -229,12 +269,17 @@ fn inject_highlight_region(worker: *SyntaxWorker, cache: *InjectCache, lang: []c
   if cursor == nil { return }
   defer syntax_cursor_delete(cursor)
   pred_src := PredicateSource{ context: #cast(rawptr, &text[start]), length: region_len, range: pred_contiguous }
-  painted := #slice(output, text.len)
   // Clear outer host color (e.g. markdown markup.raw string style) before painting injected tokens.
-  _ = syntax_fill(&painted[start], 0, end - start)
+  _ = syntax_fill(&painted[start], 0, region_size)
   match := TsMatch{}
   capture: u32 = 0
-  for !syntax_cooperate(deadline) && syntax_cursor_next(cursor, &match, &capture) {
+  completed := true
+  for {
+    if syntax_cooperate(deadline) {
+      completed = false
+      break
+    }
+    if !syntax_cursor_next(cursor, &match, &capture) { break }
     if !predicates_pass_source(grammar.predicates, &match, &pred_src) { continue }
     entry := #slice(match.captures, match.capture_count)[capture]
     color: i32 = 0
@@ -249,6 +294,18 @@ fn inject_highlight_region(worker: *SyntaxWorker, cache: *InjectCache, lang: []c
     }
     if s < e {
       _ = syntax_fill(&painted[start + s], color, e - s)
+    }
+  }
+  if completed && cacheable && !syntax_cursor_exceeded(cursor) {
+    slot := &cache.blocks[cache.block_next]
+    cache.block_next = (cache.block_next + 1) % InjectBlockCacheLimit
+    if syntax_reserve(&slot.colors, region_size) {
+      _ = copy(&slot.colors[0], &painted[start], region_size)
+      slot.lang_hash = lang_h
+      slot.text_hash = text_h
+      slot.length = region_size
+    } else {
+      slot.length = 0
     }
   }
 }

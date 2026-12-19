@@ -1,0 +1,235 @@
+// Remembers the most recently used picker (query, cursor, selection, kind)
+// so Space ' / :last-picker can reopen it without losing place.
+enum LastPickerKind {
+  None,
+  ProjectSearch,
+  Files,
+  Buffers,
+  Lsp,
+  Diagnostics,
+  Jumps,
+  VcsStatus,
+  Themes,
+  Layouts,
+  Settings,
+  Recovery,
+  TaskOutput,
+  Languages,
+  Fonts,
+}
+
+struct LastPickerState {
+  kind: LastPickerKind,
+  query: [4096]u8,
+  query_length: usize,
+  cursor_from_end: usize,
+  selected: usize,
+  chosen: bool,
+  lsp_kind: LspRequest,
+}
+
+fn last_picker_open_kind(app: *const App) LastPickerKind {
+  if app.resource_state.fonts { return .Fonts }
+  case app.resource_state.kind {
+    .None => { return .Files }
+    .Themes => { return .Themes }
+    .Layouts => { return .Layouts }
+    .Settings => { return .Settings }
+    .Recovery => { return .Recovery }
+    .TaskOutput => { return .TaskOutput }
+    .Languages => { return .Languages }
+    .VcsStatus => { return .VcsStatus }
+    .Diagnostics => { return .Diagnostics }
+    .Jumps => { return .Jumps }
+  }
+}
+
+fn last_picker_snapshot(app: *App) {
+  case app.prompt_state.panel {
+    .ProjectSearch => {
+      app.last_picker.kind = .ProjectSearch
+    }
+    .Buffers => {
+      app.last_picker.kind = .Buffers
+      app.last_picker.query_length = copy_text(app.last_picker.query[..], app.prompt_state.text[..app.prompt_state.length])
+      app.last_picker.cursor_from_end = app.prompt_state.cursor_from_end
+      app.last_picker.selected = app.prompt_state.selected
+      app.last_picker.chosen = false
+    }
+    .Open => {
+      app.last_picker.kind = last_picker_open_kind(app)
+      app.last_picker.query_length = copy_text(app.last_picker.query[..], app.prompt_state.text[..app.prompt_state.length])
+      app.last_picker.cursor_from_end = app.prompt_state.cursor_from_end
+      app.last_picker.selected = app.completion.selected
+      app.last_picker.chosen = app.completion.chosen
+    }
+    .LspResults => {
+      if !lsp_picker_active(app) { return }
+      app.last_picker.kind = .Lsp
+      app.last_picker.lsp_kind = app.lsp.results.kind
+      app.last_picker.selected = app.prompt_state.selected
+      app.last_picker.chosen = false
+      app.last_picker.cursor_from_end = 0
+      if app.lsp.results.kind == .DocumentSymbol || app.lsp.results.kind == .WorkspaceSymbol {
+        app.last_picker.query_length = copy_text(app.last_picker.query[..], app.lsp.symbol_query[..app.lsp.symbol_query_length])
+      } else {
+        app.last_picker.query_length = 0
+        app.last_picker.query[0] = 0
+      }
+    }
+    _ => {}
+  }
+}
+
+fn last_picker_restore_open_prompt(app: *App) {
+  app.prompt_state.length = copy_text(app.prompt_state.text[..], app.last_picker.query[..app.last_picker.query_length])
+  cursor := app.last_picker.cursor_from_end
+  if cursor > app.prompt_state.length {
+    cursor = app.prompt_state.length
+  }
+  app.prompt_state.cursor_from_end = cursor
+  completion_refresh(app)
+  if app.completion.count > 0 {
+    selected := app.last_picker.selected
+    if selected >= app.completion.count {
+      selected = app.completion.count - 1
+    }
+    app.completion.selected = selected
+    app.completion.chosen = app.last_picker.chosen
+  } else {
+    app.completion.selected = 0
+    app.completion.chosen = false
+  }
+  app.picker_state.preview.ready = false
+}
+
+fn last_picker_resume(app: *App) {
+  case app.last_picker.kind {
+    .None => {
+      status_note(app, "No previous picker to resume.")
+    }
+    .ProjectSearch => {
+      project_search_resume(app)
+    }
+    .Files => {
+      app.resource_state.kind = .None
+      app.resource_state.fonts = false
+      panel(app, .Open)
+      last_picker_restore_open_prompt(app)
+    }
+    .Buffers => {
+      panel(app, .Buffers)
+      app.prompt_state.length = copy_text(app.prompt_state.text[..], app.last_picker.query[..app.last_picker.query_length])
+      cursor := app.last_picker.cursor_from_end
+      if cursor > app.prompt_state.length {
+        cursor = app.prompt_state.length
+      }
+      app.prompt_state.cursor_from_end = cursor
+      buffer_matches(app)
+      if app.prompt_state.match_count > 0 {
+        selected := app.last_picker.selected
+        if selected >= app.prompt_state.match_count {
+          selected = app.prompt_state.match_count - 1
+        }
+        app.prompt_state.selected = selected
+      } else {
+        app.prompt_state.selected = 0
+      }
+      app.picker_state.preview.ready = false
+    }
+    .Lsp => {
+      state := &app.lsp.results
+      saved_kind := app.last_picker.lsp_kind
+      if state.owned && state.kind == saved_kind && (state.count > 0 || state.symbol_count > 0) {
+        if saved_kind == .DocumentSymbol || saved_kind == .WorkspaceSymbol {
+          app.lsp.symbol_query_length = copy_text(app.lsp.symbol_query[..], app.last_picker.query[..app.last_picker.query_length])
+          lsp_symbols_filter(app)
+        }
+        app.prompt_state.panel = .LspResults
+        if state.count > 0 {
+          selected := app.last_picker.selected
+          if selected >= state.count {
+            selected = state.count - 1
+          }
+          app.prompt_state.selected = selected
+        } else {
+          app.prompt_state.selected = 0
+        }
+        app.picker_state.preview.ready = false
+      } else if saved_kind == .DocumentSymbol || saved_kind == .WorkspaceSymbol {
+        app.lsp.symbol_query_length = copy_text(app.lsp.symbol_query[..], app.last_picker.query[..app.last_picker.query_length])
+        app.lsp.symbol_requery = false
+        if saved_kind == .WorkspaceSymbol {
+          lsp_request(app, .WorkspaceSymbol, app.lsp.symbol_query[..app.lsp.symbol_query_length])
+        } else {
+          lsp_request(app, .DocumentSymbol, "")
+        }
+      } else {
+        status_note(app, "Previous LSP results were cleared; request again.")
+      }
+    }
+    .Diagnostics => {
+      diagnostics_picker_open(app)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .Diagnostics {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .Jumps => {
+      jumps_picker_open(app)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .Jumps {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .VcsStatus => {
+      vcs_status_open(app)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .VcsStatus {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .Themes => {
+      resource_picker(app, .Themes)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .Themes {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .Layouts => {
+      resource_picker(app, .Layouts)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .Layouts {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .Settings => {
+      resource_picker(app, .Settings)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .Settings {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .Recovery => {
+      resource_picker(app, .Recovery)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .Recovery {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .TaskOutput => {
+      task_picker(app)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .TaskOutput {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .Languages => {
+      language_manager_open(app)
+      if app.prompt_state.panel == .Open && app.resource_state.kind == .Languages {
+        if app.last_picker.query_length > 0 {
+          app.language_manager.searching = true
+        }
+        last_picker_restore_open_prompt(app)
+      }
+    }
+    .Fonts => {
+      font_picker(app)
+      if app.prompt_state.panel == .Open && app.resource_state.fonts {
+        last_picker_restore_open_prompt(app)
+      }
+    }
+  }
+}

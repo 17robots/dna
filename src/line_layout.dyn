@@ -97,15 +97,26 @@ fn line_layout_update(typography: *Typography, arranged: *LineLayout, doc: *cons
 fn line_layout_update_ex(typography: *Typography, arranged: *LineLayout, doc: *const buffer.Document, identity: u64, viewport: TextViewport, folds: *const FoldState, wrap_width: i32) usize {
   fsig := fold_signature(folds)
   wkey := line_window_key(doc)
-  if arranged.document == doc && arranged.identity == identity && arranged.start == viewport.start && arranged.end == viewport.end && arranged.line == typography.line && arranged.window == wkey && arranged.wrap_width == wrap_width && arranged.fold_sig == fsig {
-    arranged.viewport_y = viewport.y
-    if arranged.revision == doc.revision { return 0 }
-    changed := buffer.changes_since(doc, arranged.revision)
-    // The journal's common prefix proves every edit was strictly after these
-    // complete visible lines. Boundary edits and missing history rebuild.
-    if changed.found && changed.low > arranged.end {
-      arranged.revision = doc.revision
-      return 0
+  same_context := arranged.document == doc && arranged.identity == identity && arranged.line == typography.line && arranged.window == wkey && arranged.wrap_width == wrap_width && arranged.fold_sig == fsig
+  edit_found := false
+  edit_low: usize = 0
+  if same_context {
+    if arranged.start == viewport.start && arranged.end == viewport.end {
+      arranged.viewport_y = viewport.y
+      if arranged.revision == doc.revision { return 0 }
+      edit_span := buffer.changes_since(doc, arranged.revision)
+      edit_found = edit_span.found
+      edit_low = edit_span.low
+      // The journal's common prefix proves every edit was strictly after these
+      // complete visible lines. Boundary edits and missing history rebuild.
+      if edit_found && edit_low > arranged.end {
+        arranged.revision = doc.revision
+        return 0
+      }
+    } else if arranged.revision != doc.revision {
+      edit_span := buffer.changes_since(doc, arranged.revision)
+      edit_found = edit_span.found
+      edit_low = edit_span.low
     }
   }
   arranged.builds += 1
@@ -134,12 +145,14 @@ fn line_layout_update_ex(typography: *Typography, arranged: *LineLayout, doc: *c
   prev_first := arranged.first_row
   prev_count := arranged.count
   prev_rows: [256]usize
+  prev_origins: [256]usize
   for i in 0..prev_count {
     prev_rows[i] = arranged.rows[i]
+    prev_origins[i] = arranged.origins[i]
   }
   // Compute each visible line's origin and range once, then reuse already-shaped
   // text objects (checking the row's shifted prior slot first for O(1) hits while
-  // scrolling or typing).
+  // scrolling or typing, and skipping buffer.range+hash for rows proven unchanged).
   for index in 0..count {
     row := arranged.doc_rows[index]
     low := row_lows[index]
@@ -157,15 +170,29 @@ fn line_layout_update_ex(typography: *Typography, arranged: *LineLayout, doc: *c
     end := line_draw_end(doc, origin, high)
     arranged.origins[index] = origin
     row_ends[index] = end
+    prior := LineSlots
+    prior_idx := LineSlots
+    if !has_folds && row >= prev_first && row - prev_first < prev_count {
+      prior_idx = row - prev_first
+      prior = prev_rows[prior_idx]
+    } else if index < prev_count {
+      prior_idx = index
+      prior = prev_rows[index]
+    }
+    // Fast path: when the edit occurred strictly after this row (and same origin/len),
+    // skip flattening & hashing the line bytes altogether.
+    if same_context && edit_found && !has_folds && end < edit_low && prior < arranged.allocated && prior_idx < prev_count && prev_origins[prior_idx] == origin {
+      candidate := &arranged.lines[prior]
+      if candidate.text != nil && !candidate.used && candidate.length == end - origin && candidate.wrap == wrap_width {
+        candidate.used = true
+        hashes[index] = candidate.hash
+        arranged.rows[index] = prior
+        continue
+      }
+    }
     bytes := buffer.range(doc, origin, end)
     h := line_hash(bytes)
     hashes[index] = h
-    prior := LineSlots
-    if !has_folds && row >= prev_first && row - prev_first < prev_count {
-      prior = prev_rows[row - prev_first]
-    } else if index < prev_count {
-      prior = prev_rows[index]
-    }
     arranged.rows[index] = LineSlots
     if prior < arranged.allocated && line_slot_claim(arranged, prior, h, bytes.len, wrap_width) {
       arranged.rows[index] = prior

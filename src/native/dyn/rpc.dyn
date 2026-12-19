@@ -8,8 +8,10 @@ struct RpcTransport {
   incoming: *u8,
   queue: *u8,
   log: [4096]u8,
+  incoming_head: usize,
   used: usize,
   capacity: usize,
+  queue_capacity: usize,
   sent: usize,
   pending: usize,
   // The frame at the front of incoming, until take: its header and body sizes.
@@ -65,27 +67,47 @@ fn rpc_compact(state: *RpcTransport) usize {
   state.sent = 0
   return remaining
 }
-// Grows the incoming buffer toward limit and reads once: the bytes read,
-// 0 when the read would block, or -1 after marking the transport failed.
+// Grows the incoming buffer geometrically toward limit and reads once: the
+// bytes read, 0 when the read would block, or -1 after marking failed.
 fn rpc_receive(state: *RpcTransport, limit: usize) isize {
-  need := state.used + 65536
-  if need > limit {
-    need = limit
+  unread := state.used - state.incoming_head
+  if unread == 0 {
+    state.incoming_head = 0
+    state.used = 0
+  } else if state.incoming_head > 0 && state.used + 65536 > state.capacity {
+    _ = proc_move(state.incoming, &#slice(state.incoming, state.capacity)[state.incoming_head], unread)
+    state.incoming_head = 0
+    state.used = unread
   }
-  if need == state.used {
+  if state.used >= limit {
     state.failed = true
     return -1
   }
-  if need > state.capacity {
-    bytes := proc_realloc(state.incoming, need)
+  min_need := state.used + 65536
+  if min_need > limit {
+    min_need = limit
+  }
+  if min_need > state.capacity {
+    next_cap := state.capacity * 2
+    if next_cap < min_need {
+      next_cap = min_need
+    }
+    if next_cap > limit {
+      next_cap = limit
+    }
+    bytes := proc_realloc(state.incoming, next_cap)
     if bytes == nil {
       state.failed = true
       return -1
     }
     state.incoming = bytes
-    state.capacity = need
+    state.capacity = next_cap
   }
-  received := proc_read(state.child.output, &#slice(state.incoming, state.capacity)[state.used], need - state.used)
+  avail := state.capacity - state.used
+  if avail > limit - state.used {
+    avail = limit - state.used
+  }
+  received := proc_read(state.child.output, &#slice(state.incoming, state.capacity)[state.used], avail)
   if received > 0 {
     state.used += #cast(usize, received)
     return received
@@ -136,13 +158,24 @@ pub fn dna_rpc_send_begin(state: *RpcTransport, capacity: usize) *u8 {
   }
   if state.pending - state.sent > RpcOutgoingLimit + 8192 - capacity - 64 { return nil }
   remaining := rpc_compact(state)
-  queue := proc_realloc(state.queue, remaining + capacity + 64)
-  if queue == nil { return nil }
-  state.queue = queue
+  need := remaining + capacity + 64
+  if need > state.queue_capacity {
+    next_cap := state.queue_capacity * 2
+    if next_cap < need {
+      next_cap = need
+    }
+    if next_cap > RpcOutgoingLimit + 8192 {
+      next_cap = RpcOutgoingLimit + 8192
+    }
+    queue := proc_realloc(state.queue, next_cap)
+    if queue == nil { return nil }
+    state.queue = queue
+    state.queue_capacity = next_cap
+  }
   state.building = true
   state.build_later = false
   state.build_capacity = capacity
-  return &#slice(queue, remaining + capacity + 64)[remaining + 64]
+  return &#slice(state.queue, state.queue_capacity)[remaining + 64]
 }
 pub fn dna_rpc_send_abort(state: *RpcTransport) {
   if state != nil {
@@ -200,7 +233,12 @@ pub fn dna_rpc_send_park(state: *RpcTransport) i32 {
 pub fn dna_rpc_send_finish(state: *RpcTransport, length: usize) i32 {
   if state == nil || !state.parked || state.building { return 0 }
   state.parked = false
-  if state.failed || length == 0 || length > state.parked_capacity { return 0 }
+  if state.failed || length == 0 || length > state.parked_capacity {
+    if !state.failed && state.later_length > 0 {
+      dna_watch(state.child.input, 1)
+    }
+    return 0
+  }
   state.build_later = false
   state.build_capacity = state.parked_capacity
   rpc_commit(state, length)
@@ -218,8 +256,9 @@ pub fn dna_rpc_send(state: *RpcTransport, bytes: *const u8, length: usize) i32 {
 // take cannot return), fails the transport.
 fn rpc_parse(state: *RpcTransport) bool {
   if state.body > 0 { return true }
-  if state.used == 0 { return false }
-  frame := jsonrpc.decode(&state.decoder, #slice(state.incoming, state.used)) catch {
+  unread := state.used - state.incoming_head
+  if unread == 0 { return false }
+  frame := jsonrpc.decode(&state.decoder, #slice(state.incoming, state.capacity)[state.incoming_head..state.used]) catch {
     state.failed = true
     return false
   }
@@ -238,6 +277,7 @@ fn rpc_flush(state: *RpcTransport) {
     if state.parked || state.later_length == 0 || (state.building && state.build_later) { return }
     rec_free(#cast(rawptr, state.queue))
     state.queue = state.later
+    state.queue_capacity = state.later_length
     state.sent = 0
     state.pending = state.later_length
     state.later = nil
@@ -254,8 +294,12 @@ fn rpc_flush(state: *RpcTransport) {
     state.failed = true
   }
   if state.sent == state.pending && !state.parked && !state.building {
-    rec_free(#cast(rawptr, state.queue))
-    state.queue = nil
+    // Retain small queue buffers across sends; release oversized ones.
+    if state.queue_capacity > 262144 {
+      rec_free(#cast(rawptr, state.queue))
+      state.queue = nil
+      state.queue_capacity = 0
+    }
     state.sent = 0
     state.pending = 0
   }
@@ -292,20 +336,22 @@ pub fn dna_rpc_size(state: *RpcTransport) isize {
   return 0
 }
 pub fn dna_rpc_take(state: *RpcTransport, output: *u8, capacity: usize) isize {
-  if state == nil || output == nil || state.body == 0 || state.used < state.header + state.body || capacity <= state.body {
+  unread := if state != nil { state.used - state.incoming_head } else { 0 }
+  if state == nil || output == nil || state.body == 0 || unread < state.header + state.body || capacity <= state.body {
     return -1
   }
   length := state.body
   total := state.header + length
-  _ = copy(output, &#slice(state.incoming, state.capacity)[state.header], length)
+  _ = copy(output, &#slice(state.incoming, state.capacity)[state.incoming_head + state.header], length)
   #slice(output, capacity)[length] = 0
-  if state.used > total {
-    _ = proc_move(state.incoming, &#slice(state.incoming, state.capacity)[total], state.used - total)
+  state.incoming_head += total
+  if state.incoming_head == state.used {
+    state.incoming_head = 0
+    state.used = 0
   }
-  state.used -= total
   state.header = 0
   state.body = 0
-  if state.used > 0 {
+  if state.used > state.incoming_head {
     dna_notify()
   }
   return #cast(isize, length)

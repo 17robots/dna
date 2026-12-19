@@ -225,6 +225,41 @@ fn search_literal_match(scan: *SearchScan, bytes: *const u8, length: usize, star
   }
   return nil
 }
+fn search_valid_utf8(bytes: *const u8, length: usize) bool {
+  raw := #slice(bytes, length)
+  i: usize = 0
+  for i < length {
+    b := raw[i]
+    if b < 0x80 {
+      i += 1
+      continue
+    }
+    if b >= 0xC2 && b <= 0xDF {
+      if i + 1 >= length || (raw[i + 1] & 0xC0) != 0x80 { return false }
+      i += 2
+    } else if b >= 0xE0 && b <= 0xEF {
+      if i + 2 >= length { return false }
+      b1 := raw[i + 1]
+      b2 := raw[i + 2]
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+      if b == 0xE0 && b1 < 0xA0 { return false }
+      if b == 0xED && b1 >= 0xA0 { return false }
+      i += 3
+    } else if b >= 0xF0 && b <= 0xF4 {
+      if i + 3 >= length { return false }
+      b1 := raw[i + 1]
+      b2 := raw[i + 2]
+      b3 := raw[i + 3]
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
+      if b == 0xF0 && b1 < 0x90 { return false }
+      if b == 0xF4 && b1 >= 0x90 { return false }
+      i += 4
+    } else {
+      return false
+    }
+  }
+  return true
+}
 fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8) {
   fd := install_openat(parent, leaf, 655360 | 2048, 0)
   if fd < 0 {
@@ -232,7 +267,7 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     return
   }
   stat := InstallStat{}
-  if install_fstat(fd, &stat) != 0 || (stat.mode & 61440) != 32768 || stat.size > 268435455 {
+  if install_fstat(fd, &stat) != 0 || (stat.mode & 61440) != 32768 || stat.size < 0 || stat.size > 268435455 {
     _ = rec_close(fd)
     scan.partial = true
     return
@@ -297,6 +332,7 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
     }
     count := proc_read_raw(fd, &#slice(bytes, room)[length], chunk)
     if count < 0 {
+      if rec_errno().* == 4 { continue }
       scan.partial = true
       _ = rec_close(fd)
       return
@@ -340,21 +376,15 @@ fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8)
       found := search_literal_match(scan, bytes, length, at)
       if found == nil { break }
       if match_options == 0 {
-        // First match in this file validates full-subject UTF-8 via PCRE2.
-        result := search_match(scan.code, bytes, length, at, 0, scan.data, scan.context)
-        if result == -1 { break }
-        if result < 0 {
+        // Validate UTF-8 once on the first hit in this file without invoking PCRE2.
+        if !search_valid_utf8(bytes, length) {
           scan.partial = true
           break
         }
-        match_options = 1073741824 // PCRE2_NO_UTF_CHECK
-        matched := #slice(search_range(scan.data), 2)
-        range[0] = matched[0]
-        range[1] = matched[1]
-      } else {
-        range[0] = #cast(usize, found) - #cast(usize, bytes)
-        range[1] = range[0] + scan.literal_length
+        match_options = 1073741824
       }
+      range[0] = #cast(usize, found) - #cast(usize, bytes)
+      range[1] = range[0] + scan.literal_length
     } else {
       result := search_match(scan.code, bytes, length, at, match_options, scan.data, scan.context)
       if result == -1 { break }
@@ -616,22 +646,30 @@ fn search_worker(opaque: rawptr) i32 {
     deadline := time.deadline_after(5 * time.Second)
     scan.deadline = deadline.at
     scan.deadline_valid = true
-    scan.code = search_compile(&query[0], #cast(usize, -1), 1704964, &error, &offset, nil)
-    if scan.code != nil {
-      _ = search_jit(scan.code, 1)
-    }
     status: i32 = 0
-    if query[0] != 0 && scan.code == nil {
-      status = 2
+    if query[0] != 0 && !scan.literal {
+      scan.code = search_compile(&query[0], #cast(usize, -1), 1704964, &error, &offset, nil)
+      if scan.code != nil {
+        _ = search_jit(scan.code, 1)
+      } else {
+        status = 2
+      }
     }
-    if query[0] != 0 && scan.code != nil {
-      scan.data = search_data(scan.code, nil)
-      scan.context = search_context(nil)
-      if scan.data != nil && scan.context != nil {
-        _ = search_match_limit(scan.context, 10000)
-        _ = search_depth_limit(scan.context, 128)
-        _ = search_heap_limit(scan.context, 4096)
-        _ = search_set_callout(scan.context, search_callout, #cast(rawptr, &scan))
+    if query[0] != 0 && (scan.literal || scan.code != nil) {
+      ready := true
+      if !scan.literal {
+        scan.data = search_data(scan.code, nil)
+        scan.context = search_context(nil)
+        if scan.data != nil && scan.context != nil {
+          _ = search_match_limit(scan.context, 10000)
+          _ = search_depth_limit(scan.context, 128)
+          _ = search_heap_limit(scan.context, 4096)
+          _ = search_set_callout(scan.context, search_callout, #cast(rawptr, &scan))
+        } else {
+          ready = false
+        }
+      }
+      if ready {
         fd := rec_open(&root[0], 589824, 0)
         if fd >= 0 {
           search_walk(&scan, fd, "", 0)
@@ -653,9 +691,15 @@ fn search_worker(opaque: rawptr) i32 {
         status = 3
       }
     }
-    search_context_free(scan.context)
-    search_data_free(scan.data)
-    search_code_free(scan.code)
+    if scan.context != nil {
+      search_context_free(scan.context)
+    }
+    if scan.data != nil {
+      search_data_free(scan.data)
+    }
+    if scan.code != nil {
+      search_code_free(scan.code)
+    }
     dna_mutex_lock(search.lock)
     if completed == atomic.load_u64(&search.generation, atomic.SeqCst) {
       search.status = status

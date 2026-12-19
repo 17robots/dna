@@ -182,6 +182,19 @@ fn search_active_pattern(app: *App, output: []u8, regex: *VimRegex) []const u8 {
   return search_query(app, raw, output, regex)
 }
 
+struct SearchHighlightCache {
+  doc_id: usize,
+  revision: u64,
+  start: usize,
+  end: usize,
+  query_hash: u64,
+  query_len: usize,
+  count: usize,
+  starts: [256]usize,
+  ends: [256]usize,
+}
+search_hl_cache: SearchHighlightCache
+
 fn draw_search_highlights(renderer: rawptr, app: *App, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x: f32, y: f32, scroll_x: f32, scroll_y: f32, right: f32) {
   if doc == nil || viewport.end <= viewport.start { return }
   if app.prompt_state.panel != .Search && !app.search_state.highlight_active { return }
@@ -193,33 +206,49 @@ fn draw_search_highlights(renderer: rawptr, app: *App, doc: *const buffer.Docume
   regex := VimRegex{}
   typed := search_active_pattern(app, query_buf[..], &regex)
   if typed.len == 0 || regex.filter_count > 0 { return }
-  local_compiled := pattern.Pattern{}
-  use_local := false
-  compiled_ptr := search_highlight_cache(app, typed, &local_compiled, &use_local)
-  defer {
-    if use_local {
-      pattern.close(&local_compiled)
-    }
-  }
-  if !compiled_ptr.valid { return }
   span_len := viewport.end - viewport.start
   if span_len > 262144 { return }
-  window_text := buffer.range(doc, viewport.start, viewport.end)
-  at: usize = 0
-  drawn: usize = 0
-  for at < window_text.len && drawn < 256 {
-    found := pattern.find_checked(compiled_ptr, window_text, at)
-    if found.error || !found.found { break }
-    if found.end > found.start {
-      draw_search_match_range(renderer, doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, viewport.start + found.start, viewport.start + found.end)
-      drawn += 1
+  doc_id := #cast(usize, doc)
+  qh := line_hash(typed)
+  if search_hl_cache.doc_id != doc_id || search_hl_cache.revision != doc.revision || search_hl_cache.start != viewport.start || search_hl_cache.end != viewport.end || search_hl_cache.query_hash != qh || search_hl_cache.query_len != typed.len {
+    local_compiled := pattern.Pattern{}
+    use_local := false
+    compiled_ptr := search_highlight_cache(app, typed, &local_compiled, &use_local)
+    defer {
+      if use_local {
+        pattern.close(&local_compiled)
+      }
     }
-    if found.end > at {
-      at = found.end
-    } else {
-      if found.end >= window_text.len { break }
-      at = buffer.next(doc, viewport.start + found.end) - viewport.start
+    search_hl_cache.doc_id = doc_id
+    search_hl_cache.revision = doc.revision
+    search_hl_cache.start = viewport.start
+    search_hl_cache.end = viewport.end
+    search_hl_cache.query_hash = qh
+    search_hl_cache.query_len = typed.len
+    search_hl_cache.count = 0
+    if compiled_ptr.valid {
+      window_text := buffer.range(doc, viewport.start, viewport.end)
+      at: usize = 0
+      for at < window_text.len && search_hl_cache.count < 256 {
+        found := pattern.find_checked(compiled_ptr, window_text, at)
+        if found.error || !found.found { break }
+        if found.end > found.start {
+          idx := search_hl_cache.count
+          search_hl_cache.starts[idx] = viewport.start + found.start
+          search_hl_cache.ends[idx] = viewport.start + found.end
+          search_hl_cache.count += 1
+        }
+        if found.end > at {
+          at = found.end
+        } else {
+          if found.end >= window_text.len { break }
+          at = buffer.next(doc, viewport.start + found.end) - viewport.start
+        }
+      }
     }
+  }
+  for idx in 0..search_hl_cache.count {
+    draw_search_match_range(renderer, doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, search_hl_cache.starts[idx], search_hl_cache.ends[idx])
   }
 }
 
@@ -280,6 +309,47 @@ fn search_base(doc: *const buffer.Document, selection: buffer.Selection, backwar
   }
   return base
 }
+fn search_last_in_span(doc: *const buffer.Document, compiled: *pattern.Pattern, low: usize, high: usize, strict_before: usize) pattern.Match {
+  // Walk backward in 1 MiB line-aligned windows so backward search finds nearby
+  // matches without scanning from byte 0 across multi-megabyte documents.
+  window_size: usize = 1048576
+  win_end := high
+  for win_end > low {
+    win_start := if win_end - low > window_size { win_end - window_size } else { low }
+    if win_start > low {
+      win_start = buffer.line_start(doc, win_start)
+      if win_start < low {
+        win_start = low
+      }
+    }
+    text := buffer.range(doc, win_start, win_end)
+    last := pattern.Match{}
+    at: usize = 0
+    for at <= text.len {
+      found := pattern.find_checked(compiled, text, at)
+      if found.error { return found }
+      if !found.found { break }
+      abs_start := win_start + found.start
+      abs_end := win_start + found.end
+      if abs_start < strict_before {
+        last = pattern.Match{ found: true, start: abs_start, end: abs_end }
+      } else {
+        break
+      }
+      if found.end > at {
+        at = found.end
+      } else {
+        if found.end >= text.len { break }
+        at = buffer.next(doc, win_start + found.end) - win_start
+      }
+    }
+    if last.found { return last }
+    if win_start == low { break }
+    win_end = win_start
+  }
+  return pattern.Match{}
+}
+
 fn search_step(doc: *const buffer.Document, compiled: *pattern.Pattern, selection: buffer.Selection, backwards: bool) pattern.Match {
   base := search_base(doc, selection, backwards)
   if !backwards {
@@ -288,8 +358,12 @@ fn search_step(doc: *const buffer.Document, compiled: *pattern.Pattern, selectio
     if result.found || result.error { return result }
     return pattern.find_document(compiled, doc, 0)
   }
-  // Scan forward to the last match before the cursor. Positions strictly
-  // advance, so the scan is linear and needs no attempt cap.
+  if doc.length > 262144 {
+    before := search_last_in_span(doc, compiled, 0, base, base)
+    if before.found || before.error { return before }
+    return search_last_in_span(doc, compiled, base, doc.length, doc.length + 1)
+  }
+  // Small files: single forward scan from 0 preserves cross-line regexes spanning arbitrary bounds.
   previous := pattern.Match{}
   wrapped := pattern.Match{}
   at: usize = 0

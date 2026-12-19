@@ -22,6 +22,12 @@ struct ProjectSearchState {
   query_length: usize,
   preview_line: usize,
   preview_first_line: usize,
+  has_history: bool,
+  cancelled: bool,
+  prompt: [4096]u8,
+  prompt_length: usize,
+  cursor_from_end: usize,
+  selected: usize,
 }
 
 // Owns one cancellable search worker. Results describe saved files, never dirty
@@ -42,9 +48,80 @@ fn project_search_open(app: *App) {
     notice(app, "Cannot allocate project search worker.")
     return
   }
+  // Starting a fresh empty search clears the worker's cached results; if the
+  // user cancels before typing anything, resuming must re-submit the saved query.
+  if app.project_find.has_history {
+    app.project_find.cancelled = true
+  }
   panel(app, .ProjectSearch)
   app.project_find.root_length = copy_text(app.project_find.root[..], app.workspace.project[..app.workspace.project_length])
   project_search_refresh(app)
+}
+fn project_search_snapshot(app: *App, cancelled: bool) {
+  if app.prompt_state.length > 0 || !app.project_find.has_history {
+    app.project_find.prompt_length = copy_text(app.project_find.prompt[..], app.prompt_state.text[..app.prompt_state.length])
+    app.project_find.cursor_from_end = app.prompt_state.cursor_from_end
+    app.project_find.selected = app.prompt_state.selected
+    app.project_find.has_history = true
+    app.project_find.cancelled = cancelled
+  }
+  app.last_picker.kind = .ProjectSearch
+}
+fn project_search_resume(app: *App) {
+  if !app.project_find.has_history {
+    status_note(app, "No previous project search to resume.")
+    return
+  }
+  needs_resubmit := app.project_find.cancelled
+  if app.project_find.worker == nil {
+    app.project_find.worker = project_search_create()
+    if app.project_find.worker == nil {
+      notice(app, "Cannot allocate project search worker.")
+      return
+    }
+    needs_resubmit = true
+  }
+  if app.project_find.root_length == 0 {
+    app.project_find.root_length = copy_text(app.project_find.root[..], app.workspace.project[..app.workspace.project_length])
+  }
+  saved_selected := app.project_find.selected
+  saved_cursor := app.project_find.cursor_from_end
+  panel(app, .ProjectSearch)
+  app.prompt_state.length = copy_text(app.prompt_state.text[..], app.project_find.prompt[..app.project_find.prompt_length])
+  if saved_cursor > app.prompt_state.length {
+    saved_cursor = app.prompt_state.length
+  }
+  app.prompt_state.cursor_from_end = saved_cursor
+  app.project_find.preview_line = 0
+  app.picker_state.preview.ready = false
+  app.last_picker.kind = .ProjectSearch
+  if needs_resubmit {
+    app.project_find.cancelled = false
+    app.project_find.query_length = project_search_format_query(app.prompt_state.text[..app.prompt_state.length], app.project_find.query[..])
+    app.project_find.count = 0
+    app.project_find.status = .Searching
+    app.project_find.pending_submit = false
+    app.project_find.submit_due = 0
+    project_search_submit(app.project_find.worker, &app.project_find.root[0], #cast(cstr, &app.project_find.query[0]))
+    if app.prompt_state.length == 0 {
+      status: i32 = 0
+      app.project_find.count = project_search_count(app.project_find.worker, &status)
+      app.project_find.status = project_find_status(status)
+    }
+    return
+  }
+  status: i32 = 0
+  count := project_search_count(app.project_find.worker, &status)
+  app.project_find.count = count
+  app.project_find.status = project_find_status(status)
+  if count > 0 {
+    if saved_selected >= count {
+      saved_selected = count - 1
+    }
+    app.prompt_state.selected = saved_selected
+  } else {
+    app.prompt_state.selected = 0
+  }
 }
 // Ripgrep-style smartcase: lowercase queries search case-insensitively via
 // `(?i)`; queries with any uppercase letter or explicit `(?` stay exact.
@@ -102,16 +179,20 @@ fn project_search_tick(app: *App) bool {
   return changed && app.prompt_state.panel == .ProjectSearch
 }
 fn project_search_close(app: *App) {
+  was_pending := app.project_find.pending_submit
   app.project_find.pending_submit = false
   app.project_find.submit_due = 0
+  running := false
   if app.project_find.worker != nil {
     status: i32 = 0
     _ = project_search_count(app.project_find.worker, &status)
-    // Completed results remain available to replacement after Escape.
+    // Completed results remain available to replacement and resume after Escape.
     if status == 1 {
+      running = true
       project_search_submit(app.project_find.worker, &app.project_find.root[0], "")
     }
   }
+  project_search_snapshot(app, was_pending || running)
   app.prompt_state.panel = .None
 }
 fn project_search_accept(app: *App) {
@@ -120,6 +201,7 @@ fn project_search_accept(app: *App) {
     project_search_close(app)
     return
   }
+  project_search_snapshot(app, app.project_find.pending_submit)
   path: [4096]u8
   length := copy_text(path[..], app.project_find.root[..app.project_find.root_length])
   relative_length := c.string_length(&hit.path[0], 4096)
@@ -282,14 +364,12 @@ fn draw_project_search(renderer: rawptr, app: *App, typography: *Typography, wid
   }
   slide := animated_value(app, &ui.sheet_open, 0.0, app.config.popup_animation_ms, false)
   _ = ui_frame(ui, "project search", platform.Rect{ x: rect.x, y: rect.y + slide, width: rect.width, height: rect.height }, padding, padding, scale)
-  region {
-    head := #alloc([]u8, 8192)
-    length: usize = 0
-    add_text(head, &length, "project search (smartcase) > ")
-    prompt_render_text(&app.prompt_state, head, &length)
-    title := ui_label(ui, "header", head[..length], 0)
-    ui_size(ui, title, UiAxisX, .Percent, 1.0, 0.0)
-  }
+  head: [8192]u8
+  head_length: usize = 0
+  add_text(head[..], &head_length, "project search (smartcase) > ")
+  prompt_render_text(&app.prompt_state, head[..], &head_length)
+  title := ui_label(ui, "header", head[..head_length], 0)
+  ui_size(ui, title, UiAxisX, .Percent, 1.0, 0.0)
   ui_spacer(ui, "gap", line)
   body := ui_make(ui, ui_key(ui, "body"), 0)
   ui.boxes[body].axis = UiAxisX
@@ -308,26 +388,24 @@ fn draw_project_search(renderer: rawptr, app: *App, typography: *Typography, wid
   window := ui_list_window(ui, list, count, line * #cast(f32, rows))
   ui_push(ui, list)
   ui_spacer(ui, "above", #cast(f32, window.first) * line)
-  region {
-    label := #alloc([]u8, 8192)
-    for index in window.first..window.last {
-      hit := ProjectHit{}
-      if project_search_row(app.project_find.worker, index, &hit) == 0 { break }
-      used: usize = 0
-      add_text(label[..], &used, hit.path[..c.string_length(&hit.path[0], 4096)])
-      add_text(label[..], &used, ":")
-      add_number(label[..], &used, hit.line)
-      add_text(label[..], &used, ":")
-      add_number(label[..], &used, hit.column)
-      add_text(label[..], &used, "  ")
-      add_text(label[..], &used, hit.text[..c.string_length(&hit.text[0], 256)])
-      row := ui_make(ui, ui_hash_number(ui.boxes[list].key, index), UiClickable | UiHover | UiText)
-      ui_text_set(ui, row, label[..used])
-      ui.boxes[row].value = index
-      ui_size(ui, row, UiAxisX, .Percent, 1.0, 1.0)
-      ui_size(ui, row, UiAxisY, .Pixels, line / scale, 1.0)
-      ui_animate(app, ui, row, index == selected)
-    }
+  label: [8192]u8
+  for index in window.first..window.last {
+    hit := ProjectHit{}
+    if project_search_row(app.project_find.worker, index, &hit) == 0 { break }
+    used: usize = 0
+    add_text(label[..], &used, hit.path[..c.string_length(&hit.path[0], 4096)])
+    add_text(label[..], &used, ":")
+    add_number(label[..], &used, hit.line)
+    add_text(label[..], &used, ":")
+    add_number(label[..], &used, hit.column)
+    add_text(label[..], &used, "  ")
+    add_text(label[..], &used, hit.text[..c.string_length(&hit.text[0], 256)])
+    row := ui_make(ui, ui_hash_number(ui.boxes[list].key, index), UiClickable | UiHover | UiText)
+    ui_text_set(ui, row, label[..used])
+    ui.boxes[row].value = index
+    ui_size(ui, row, UiAxisX, .Percent, 1.0, 1.0)
+    ui_size(ui, row, UiAxisY, .Pixels, line / scale, 1.0)
+    ui_animate(app, ui, row, index == selected)
   }
   ui_spacer(ui, "below", #cast(f32, (count - window.last)) * line)
   ui_pop(ui)

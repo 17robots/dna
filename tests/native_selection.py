@@ -44,6 +44,7 @@ SUBSTRING='pub struct Substring {flags:u32,offset:i32,length:i32,line:i32,cluste
 PLATFORM=r'''pub fn native_color(renderer:rawptr,r,g,b,a:u8)bool{return renderer!=nil}
 pub fn native_fill(renderer:rawptr,x,y,w,h:f32)bool{return renderer!=nil}
 pub fn native_text_cached_bitmap(renderer:rawptr,key:u64,pixels:*const u8,width,height:i32,x,y:f32,r,g,b,a:u8)bool{return renderer!=nil}
+pub fn native_text_clip_x(renderer:rawptr,left:*f32,right:*f32)bool{return false}
 '''
 NATIVE=r'''fn check(ok:bool){if !ok{#panic("native selection adapter")}}
 struct Captured {regions:[64]Substring,count:usize,stop:bool}

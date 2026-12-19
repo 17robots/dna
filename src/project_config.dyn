@@ -52,18 +52,9 @@ fn project_config_find(app: *App) {
     if directory > 0 {
       directory -= 1
     }
-    if directory == 0 && state.root[0] == '/' && state.root_length > 1 {
-      root_names: [2][]const u8 = ["/dna.dcf", "/dna.toml"]
-      for root_file in root_names {
-        if buffer.equal(root_file, app.configuration.path[..app.configuration.path_length]) {
-          return
-        }
-        root_info := files.metadata(root_file) catch fs.Metadata{}
-        if (root_info.mode & 61440) == 32768 {
-          state.path_length = copy_text(state.path[..], root_file)
-          return
-        }
-      }
+    if directory == 0 { return }
+    // Never walk into shared world-writable roots like /tmp or /var/tmp.
+    if buffer.equal(state.root[..directory], "/tmp") || buffer.equal(state.root[..directory], "/var/tmp") {
       return
     }
   }
@@ -94,8 +85,16 @@ fn trust_digest(text: []const u8, output: []u8) []const u8 {
   }
   return output[..64]
 }
+fn trust_path_safe(path: []const u8) bool {
+  if path.len == 0 { return false }
+  for byte in path {
+    if byte < 32 || byte == 127 { return false }
+  }
+  return true
+}
 // Trust lines are "<sha256> <path>"; the newest line for a path wins.
 fn trust_check(app: *App, path: []const u8, text: []const u8) bool {
+  if !trust_path_safe(path) { return false }
   store_storage: [4096]u8
   store := trust_store_path(store_storage[..])
   if store.len == 0 { return false }
@@ -130,6 +129,10 @@ fn trust_project(app: *App, typography: *Typography) {
     return
   }
   path := state.path[..state.path_length]
+  if !trust_path_safe(path) {
+    notice(app, "Cannot trust a project path containing control characters.")
+    return
+  }
   label: str = "dna.toml"
   if settings.is_dcf_path(#cast(str, path)) {
     label = "dna.dcf"
@@ -158,6 +161,7 @@ fn trust_project(app: *App, typography: *Typography) {
     notice(app, "Cannot create the trust store directory.")
     return
   }
+  dna_fs.make_private_directory(directories[..parent - 1]) catch {}
   line: [4200]u8
   used: usize = 0
   digest_storage: [64]u8
@@ -165,11 +169,18 @@ fn trust_project(app: *App, typography: *Typography) {
   add_text(line[..], &used, " ")
   add_text(line[..], &used, path)
   add_text(line[..], &used, "\n")
+  // Refuse to follow a symlink at the trust store path.
+  store_info := fs.link_metadata(#cast(str, store)) catch fs.Metadata{}
+  if (store_info.mode & 61440) == 40960 {
+    notice(app, "Refusing to write trust store through a symlink.")
+    return
+  }
   opened := fs.append(#cast(str, store)) catch {
     notice(app, "Cannot write the trust store.")
     return
   }
   defer fs.close(&opened)
+  fs.set_permissions(&opened, 384) catch {}
   fs.write(&opened, line[..used]) catch {
     notice(app, "Cannot write the trust store.")
     return

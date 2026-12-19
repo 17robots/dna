@@ -693,6 +693,11 @@ fn git_tick(app: *App) bool {
     }
   }
   now := platform.ticks()
+  // Deduplicate .git/HEAD stat+read checks per unique git_dir within a single tick.
+  checked_hashes: [16]u64
+  checked_lens: [16]usize
+  checked_sigs: [16]u64
+  checked_count: usize = 0
   for slot in app.documents.slots {
     doc := slot.document
     if doc == nil || slot.terminal.handle != nil { continue }
@@ -700,13 +705,21 @@ fn git_tick(app: *App) bool {
     if path.len == 0 { continue }
     if slot.git == nil {
       if slot.git_outside { continue }
-      if !git_in_repo(path) {
+      found_dir: [4096]u8
+      found_vcs := VcsKind.None
+      found_len := git_find_dir(path, found_dir[..], &found_vcs)
+      if found_len == 0 {
         slot.git_outside = true
         continue
       }
       slot.git = git_diff_create()
+      if slot.git != nil {
+        slot.git.git_dir_length = copy_text(slot.git.git_dir[..], found_dir[..found_len])
+        slot.git.vcs = found_vcs
+      }
     }
     diff := slot.git
+    if diff == nil { continue }
     if diff.action_job != nil {
       astatus := job_status(diff.action_job)
       if astatus != 1 {
@@ -761,7 +774,9 @@ fn git_tick(app: *App) bool {
       changed = true
     }
     if !fetching && !buffer.equal(diff.path[..diff.path_length], path) {
-      diff.git_dir_length = git_find_dir(path, diff.git_dir[..], &diff.vcs)
+      if diff.git_dir_length == 0 {
+        diff.git_dir_length = git_find_dir(path, diff.git_dir[..], &diff.vcs)
+      }
       if diff.git_dir_length == 0 {
         git_release(slot)
         slot.git_outside = true
@@ -781,7 +796,26 @@ fn git_tick(app: *App) bool {
     }
     if !fetching && diff.git_dir_length > 0 && now >= diff.head_checked + 1500 {
       diff.head_checked = now
-      sig := git_head_signature(diff)
+      dir_slice := diff.git_dir[..diff.git_dir_length]
+      dir_h := line_hash(dir_slice)
+      sig: u64 = 0
+      found_cached := false
+      for ci in 0..checked_count {
+        if checked_hashes[ci] == dir_h && checked_lens[ci] == dir_slice.len {
+          sig = checked_sigs[ci]
+          found_cached = true
+          break
+        }
+      }
+      if !found_cached {
+        sig = git_head_signature(diff)
+        if checked_count < 16 {
+          checked_hashes[checked_count] = dir_h
+          checked_lens[checked_count] = dir_slice.len
+          checked_sigs[checked_count] = sig
+          checked_count += 1
+        }
+      }
       if sig != diff.head_sig {
         diff.head_sig = sig
         diff.hunk_count = 0

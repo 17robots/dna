@@ -12,21 +12,52 @@ struct MapSignalAction { handler: fn(i32, rawptr, rawptr), mask: [16]u64, flags:
 extern fn map_sigaction "sigaction"(number: i32, action: *const MapSignalAction, old: rawptr) i32
 extern fn map_signal "signal"(number: i32, handler: rawptr) rawptr
 extern fn map_raise "raise"(number: i32) i32
-struct MapRange { base, length: atomic.AtomicU64 }
+extern fn map_sysconf "sysconf"(name: i32) i64
+struct MapRange { seq, base, length: atomic.AtomicU64 }
 const MapSlots: usize = 256
-const MapPage: u64 = 4096
 
 map_ranges: [256]MapRange
+map_page_size: atomic.AtomicU64
+
+fn map_page() u64 {
+  cached := atomic.load_u64(&map_page_size, atomic.Acquire)
+  if cached != 0 { return cached }
+  // _SC_PAGESIZE = 30 on Linux x86_64 and aarch64.
+  size := map_sysconf(30)
+  page: u64 = 4096
+  if size >= 4096 && (size & (size - 1)) == 0 {
+    page = #cast(u64, size)
+  }
+  atomic.store_u64(&map_page_size, page, atomic.Release)
+  return page
+}
 
 fn map_bus(number: i32, information: rawptr, context: rawptr) {
   // siginfo_t.si_addr sits at offset 16 on Linux x86_64 and aarch64.
   address := #cast(*u64, #cast(usize, information) + 16).*
+  page_size := atomic.load_u64(&map_page_size, atomic.Acquire)
+  if page_size == 0 {
+    page_size = 4096
+  }
   for index in 0..MapSlots {
-    base := atomic.load_u64(&map_ranges[index].base, atomic.SeqCst)
-    length := atomic.load_u64(&map_ranges[index].length, atomic.SeqCst)
-    if length == 0 || address < base || address >= base + length { continue }
-    page := address & ~(MapPage - 1)
-    end := (base + length + MapPage - 1) & ~(MapPage - 1)
+    // Seqlock snapshot: retry if a writer is mutating this slot concurrently.
+    base: u64 = 0
+    length: u64 = 0
+    stable := false
+    for _ in 0..16 {
+      seq1 := atomic.load_u64(&map_ranges[index].seq, atomic.Acquire)
+      if (seq1 & 1) != 0 { continue }
+      base = atomic.load_u64(&map_ranges[index].base, atomic.Acquire)
+      length = atomic.load_u64(&map_ranges[index].length, atomic.Acquire)
+      seq2 := atomic.load_u64(&map_ranges[index].seq, atomic.Acquire)
+      if seq1 == seq2 {
+        stable = true
+        break
+      }
+    }
+    if !stable || length == 0 || address < base || address >= base + length { continue }
+    page := address & ~(page_size - 1)
+    end := (base + length + page_size - 1) & ~(page_size - 1)
     // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, PROT_READ.
     result := sys.syscall6(sys.Mmap, page, end - page, 1, 50, -1, 0)
     if result >= 0 { return }
@@ -40,6 +71,7 @@ fn map_bus(number: i32, information: rawptr, context: rawptr) {
 // Own SIGBUS. Called again after every terminal enter installs the session's
 // crash handlers, so the guard always runs first.
 fn map_guard_install() {
+  _ = map_page()
   // SA_SIGINFO | SA_NODEFER, so a second fault during recovery is reported.
   action := MapSignalAction{ handler: map_bus, flags: 1073741828 }
   _ = map_sigaction(7, &action, nil)
@@ -52,12 +84,26 @@ pub fn dna_map_file(fd: isize, length: u64) *u8 {
   if length == 0 { return nil }
   map_guard_install()
   for index in 0..MapSlots {
-    if atomic.load_u64(&map_ranges[index].length, atomic.SeqCst) != 0 { continue }
+    seq := atomic.load_u64(&map_ranges[index].seq, atomic.Acquire)
+    if (seq & 1) != 0 || atomic.load_u64(&map_ranges[index].length, atomic.Acquire) != 0 { continue }
+    // Atomically claim the slot by bumping seq to odd.
+    if !atomic.compare_exchange_u64(&map_ranges[index].seq, seq, seq + 1, atomic.AcqRel) {
+      continue
+    }
+    // Re-check length now that we own the slot exclusively.
+    if atomic.load_u64(&map_ranges[index].length, atomic.Acquire) != 0 {
+      atomic.store_u64(&map_ranges[index].seq, seq + 2, atomic.Release)
+      continue
+    }
     // PROT_READ, MAP_PRIVATE.
     result := sys.syscall6(sys.Mmap, 0, length, 1, 2, fd, 0)
-    if result < 0 { return nil }
-    atomic.store_u64(&map_ranges[index].base, #cast(u64, result), atomic.SeqCst)
-    atomic.store_u64(&map_ranges[index].length, length, atomic.SeqCst)
+    if result < 0 {
+      atomic.store_u64(&map_ranges[index].seq, seq + 2, atomic.Release)
+      return nil
+    }
+    atomic.store_u64(&map_ranges[index].base, #cast(u64, result), atomic.Release)
+    atomic.store_u64(&map_ranges[index].length, length, atomic.Release)
+    atomic.store_u64(&map_ranges[index].seq, seq + 2, atomic.Release)
     return #cast(*u8, result)
   }
   return nil
@@ -66,9 +112,17 @@ pub fn dna_map_file(fd: isize, length: u64) *u8 {
 pub fn dna_unmap_file(bytes: *u8, length: u64) {
   base := #cast(u64, #cast(usize, bytes))
   for index in 0..MapSlots {
-    if atomic.load_u64(&map_ranges[index].base, atomic.SeqCst) == base && atomic.load_u64(&map_ranges[index].length, atomic.SeqCst) == length {
-      atomic.store_u64(&map_ranges[index].length, 0, atomic.SeqCst)
-      break
+    seq := atomic.load_u64(&map_ranges[index].seq, atomic.Acquire)
+    if (seq & 1) != 0 { continue }
+    if atomic.load_u64(&map_ranges[index].base, atomic.Acquire) == base && atomic.load_u64(&map_ranges[index].length, atomic.Acquire) == length {
+      if atomic.compare_exchange_u64(&map_ranges[index].seq, seq, seq + 1, atomic.AcqRel) {
+        if atomic.load_u64(&map_ranges[index].base, atomic.Acquire) == base && atomic.load_u64(&map_ranges[index].length, atomic.Acquire) == length {
+          atomic.store_u64(&map_ranges[index].length, 0, atomic.Release)
+          atomic.store_u64(&map_ranges[index].seq, seq + 2, atomic.Release)
+          break
+        }
+        atomic.store_u64(&map_ranges[index].seq, seq + 2, atomic.Release)
+      }
     }
   }
   _ = sys.syscall2(sys.Munmap, base, length)

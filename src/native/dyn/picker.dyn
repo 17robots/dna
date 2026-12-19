@@ -128,13 +128,17 @@ fn picker_bytes_equal(a: []const u8, b: []const u8) bool {
 fn picker_ignore_load_at(ignore_ptr: **PickerIgnore, dirfd: i32, raw_base: []const u8) {
   if dirfd < 0 { return }
   filename: cstr = ".gitignore"
-  fd := install_openat(dirfd, #cast(*const u8, filename), 0, 0)
+  // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK (657408): never block on a FIFO or follow symlinks.
+  fd := install_openat(dirfd, #cast(*const u8, filename), 657408, 0)
   if fd < 0 { return }
   defer _ = rec_close(fd)
+  stat := InstallStat{}
+  if install_fstat(fd, &stat) != 0 || (stat.mode & 61440) != 32768 { return }
   buf: [16384]u8
   total: usize = 0
   for total < buf.len {
     got := proc_read_raw(fd, &buf[total], buf.len - total)
+    if got < 0 && rec_errno().* == 4 { continue }
     if got <= 0 { break }
     total += #cast(usize, got)
   }
@@ -209,6 +213,37 @@ fn picker_ignore_load_at(ignore_ptr: **PickerIgnore, dirfd: i32, raw_base: []con
     ignore.used += plen
     ignore.count += 1
   }
+}
+fn picker_rule_applies_to_dir(ignore: *const PickerIgnore, rule: *const PickerIgnoreRule, dir_rel: []const u8) bool {
+  if rule.base_length == 0 { return true }
+  blen := #cast(usize, rule.base_length)
+  // dir_rel is either "" or ends with '/'. A rule at base "a/b" applies iff dir_rel starts with "a/b/".
+  if dir_rel.len <= blen || dir_rel[blen] != 47 { return false }
+  base := ignore.bytes[rule.base_offset..rule.base_offset + rule.base_length]
+  return picker_bytes_equal(dir_rel[..blen], base)
+}
+fn picker_ignored_active(ignore: *PickerIgnore, active: []const u16, rel: []const u8, name: []const u8, is_dir: bool) bool {
+  if ignore == nil || active.len == 0 { return false }
+  ignored := false
+  for rule_idx in active {
+    rule := &ignore.rules[#cast(usize, rule_idx)]
+    if rule.dir_only && !is_dir { continue }
+    sub_rel := rel
+    if rule.base_length > 0 {
+      sub_rel = rel[#cast(usize, rule.base_length) + 1..]
+    }
+    pat := ignore.bytes[rule.offset..rule.offset + rule.length]
+    matched := false
+    if rule.anchored || rule.has_slash {
+      matched = picker_glob_match_path(pat, sub_rel)
+    } else {
+      matched = picker_glob_match(pat, name)
+    }
+    if matched {
+      ignored = !rule.negated
+    }
+  }
+  return ignored
 }
 fn picker_ignored(ignore: *PickerIgnore, rel: []const u8, name: []const u8, is_dir: bool) bool {
   if ignore == nil || ignore.count == 0 { return false }
@@ -350,6 +385,18 @@ fn picker_directory(scan: *PickerScan, queue: *PickerQueue, path: *const u8, rel
   path_length := string_length(path)
   dir_fd := search_dirfd(directory)
   picker_ignore_load_at(&scan.ignore, dir_fd, #slice(relative, prefix_length))
+  // Pre-filter ignore rules that can apply to this directory once instead of per entry.
+  active_rules: [512]u16
+  active_count: usize = 0
+  if scan.ignore != nil && scan.ignore.count > 0 {
+    dir_rel := #slice(relative, prefix_length)
+    for ri in 0..scan.ignore.count {
+      if picker_rule_applies_to_dir(scan.ignore, &scan.ignore.rules[ri], dir_rel) {
+        active_rules[active_count] = #cast(u16, ri)
+        active_count += 1
+      }
+    }
+  }
   for !picker_cancelled(scan) && scan.visited < PickerVisitLimit {
     entry := install_readdir(directory)
     if entry == nil { return }
@@ -386,7 +433,7 @@ fn picker_directory(scan: *PickerScan, queue: *PickerQueue, path: *const u8, rel
         is_reg = true
       }
     }
-    if picker_ignored(scan.ignore, rel[..prefix_length + name_length], #slice(name, name_length), is_dir) {
+    if picker_ignored_active(scan.ignore, active_rules[..active_count], rel[..prefix_length + name_length], #slice(name, name_length), is_dir) {
       continue
     }
     if is_dir {
