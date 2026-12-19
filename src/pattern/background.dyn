@@ -32,15 +32,12 @@ fn task_release(pointer: rawptr, data: rawptr) {
   _ = data
 }
 
-struct TaskOwner {
-  mem: region,
-}
 struct TaskThread {
   mem: region,
   worker: *thread.Thread,
 }
 pub struct SearchTask {
-  owner: TaskOwner,
+  mem: region,
   thread: *TaskThread,
   snapshot: buffer.TextSnapshot,
   pattern: Pattern,
@@ -104,7 +101,7 @@ fn task_create(text: []const u8, document: *const buffer.Document) *SearchTask {
       task = #alloc(SearchTask)
       task.thread = #alloc(TaskThread)
     }
-    task.owner.mem = #take(&box)
+    task.mem = #take(&box)
     _ = slice.copy(task.pattern.literal[..text.len], text)
     task.pattern.literal_len = text.len
     task.pattern.valid = true
@@ -121,7 +118,7 @@ fn task_create(text: []const u8, document: *const buffer.Document) *SearchTask {
     heap = #alloc([]u8, TaskHeap)
     task.window = #alloc([]u8, SearchWindowLimit)
   }
-  task.owner.mem = #take(&box)
+  task.mem = #take(&box)
   task.heap = TaskHeapState{ bytes: &heap[0], capacity: TaskHeap }
   task.general = general_create(task_allocate, task_release, #cast(rawptr, &task.heap))
   if task.general == nil {
@@ -149,11 +146,10 @@ fn task_launch(task: *SearchTask) *SearchTask {
   if task.pattern.literal_len > 0 && task.pattern.code == nil {
     stack_size = LiteralTaskStack
   }
-  holder := task.thread
-  in holder.mem {
-    holder.worker = thread.spawn(task_run, task, thread.SpawnOptions{ stack_size: stack_size }) catch nil
+  in task.thread.mem {
+    task.thread.worker = thread.spawn(task_run, task, thread.SpawnOptions{ stack_size: stack_size }) catch nil
   }
-  if holder.worker == nil {
+  if task.thread.worker == nil {
     task_free(task)
     return nil
   }
@@ -205,13 +201,13 @@ fn task_free(task: *SearchTask) {
     general_free(task.general)
   }
   {
-    dropped := #take(&task.owner.mem)
+    dropped := #take(&task.mem)
     _ = dropped
   }
 }
-pattern_wake_fn: fn() = nil
+pattern_wake_fn: atomic.AtomicUsize
 pub fn set_wake(wake: fn()) {
-  pattern_wake_fn = wake
+  atomic.store_usize(&pattern_wake_fn, #cast(usize, wake), atomic.Release)
 }
 fn task_run(task: *SearchTask) {
   if task.mode == 0 {
@@ -220,8 +216,9 @@ fn task_run(task: *SearchTask) {
     task.status = task_ranges(task)
   }
   atomic.store_u32(&task.done, 1, atomic.SeqCst)
-  if pattern_wake_fn != nil {
-    pattern_wake_fn()
+  wake := #cast(fn(), atomic.load_usize(&pattern_wake_fn, atomic.Acquire))
+  if wake != nil {
+    wake()
   }
 }
 fn task_search(task: *SearchTask) Match {
@@ -323,9 +320,8 @@ fn task_find(task: *SearchTask, from: usize, limit: usize) Match {
     for high > at && high < length && (task.window[high - task.copied_low] & 192) == 128 {
       high -= 1
     }
-    text := task.window[low - task.copied_low..high - task.copied_low]
     if high == length {
-      found := find_options(&task.pattern, text, at - low, Checked)
+      found := find_options(&task.pattern, task.window[low - task.copied_low..high - task.copied_low], at - low, Checked)
       if found.found {
         found.start += low
         found.end += low
@@ -333,7 +329,7 @@ fn task_find(task: *SearchTask, from: usize, limit: usize) Match {
       }
       return found
     }
-    window := find_window_options(&task.pattern, text, at - low, Checked)
+    window := find_window_options(&task.pattern, task.window[low - task.copied_low..high - task.copied_low], at - low, Checked)
     if window.error { return .{ error: true } }
     if window.found {
       if low + window.start >= limit { return .{} }
