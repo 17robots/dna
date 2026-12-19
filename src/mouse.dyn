@@ -34,12 +34,40 @@ fn mouse_select(app: *App, typography: *Typography, x: f32, y: f32, dragging: bo
     scroll_x = app.view.animation.file.x.value
     scroll_y = app.view.animation.file.y.value
   }
+  if typography.line <= 0.0 { return }
   local_y := y - #cast(f32, active_rect.y) - margin + scroll_y
   if local_y < 0.0 {
     local_y = 0.0
   }
-  row := #cast(usize, (local_y / typography.line))
   doc := app.documents.current
+  slot := app.documents.slots[app.documents.active]
+  pane_text := current_pane_text(typography)
+  arranged := &pane_text.layout
+  row: usize = 0
+  row_local_y: f32 = typography.line * 0.5
+  matched_layout := false
+  if arranged.document == doc && arranged.count > 0 {
+    rel_y := local_y - arranged.viewport_y
+    if rel_y >= 0.0 {
+      for idx in 0..arranged.count {
+        ry := arranged.row_y[idx]
+        rh := arranged.row_heights[idx]
+        if rh <= 0.0 {
+          rh = typography.line
+        }
+        if rel_y >= ry && rel_y < ry + rh {
+          row = arranged.doc_rows[idx]
+          row_local_y = rel_y - ry
+          matched_layout = true
+          break
+        }
+      }
+    }
+  }
+  if !matched_layout {
+    visual_row := #cast(usize, (local_y / typography.line))
+    row = fold_visual_to_doc(slot.folds, visual_row, doc.line_count)
+  }
   if row >= doc.line_count {
     row = doc.line_count - 1
   }
@@ -80,15 +108,28 @@ fn mouse_select(app: *App, typography: *Typography, x: f32, y: f32, dragging: bo
   ending = line_draw_end(doc, beginning, ending)
   position := beginning
   if ending > beginning {
-    pane_text := current_pane_text(typography)
-    if !ttf.set(pane_text.caret, buffer.pointer(doc, beginning, ending), ending - beginning) {
-      #panic("mouse line")
-    }
-    // Hit-testing reuses the caret layout; drop its cached line identity.
-    pane_text.caret_document = nil
     hit := ttf.Substring{}
     local_x := x - #cast(f32, active_rect.x) - margin - gutter + scroll_x
-    if ttf.at_point(pane_text.caret, #cast(i32, local_x), #cast(i32, (typography.line * 0.5)), &hit) {
+    if app.config.soft_wrap {
+      local_x = x - #cast(f32, active_rect.x) - margin - gutter
+    }
+    hit_handle: rawptr = nil
+    if matched_layout {
+      lidx := layout_row_index(arranged, row)
+      if lidx != LineSlots && arranged.origins[lidx] == beginning {
+        hit_handle = arranged.lines[arranged.rows[lidx]].text
+      }
+    }
+    if hit_handle == nil {
+      _ = ttf.wrap(pane_text.caret, arranged.wrap_width)
+      if !ttf.set(pane_text.caret, buffer.pointer(doc, beginning, ending), ending - beginning) {
+        #panic("mouse line")
+      }
+      // Hit-testing reuses the caret layout; drop its cached line identity.
+      pane_text.caret_document = nil
+      hit_handle = pane_text.caret
+    }
+    if ttf.at_point(hit_handle, #cast(i32, local_x), #cast(i32, row_local_y), &hit) {
       offset := text_hit_offset(&hit, local_x)
       if offset > 0 {
         position += #cast(usize, offset)
@@ -136,6 +177,10 @@ fn mouse_event(renderer: rawptr, window: rawptr, app: *App, typography: *Typogra
     held = (movement.state & 1) != 0
     if (movement.state & 1) == 0 {
       app.pointer.dragging = false
+      if app.ui.split_drag != 0 {
+        app.ui.split_drag = 0
+        app.ui.redraw = true
+      }
     }
     x = movement.x
     y = movement.y
@@ -158,6 +203,12 @@ fn mouse_event(renderer: rawptr, window: rawptr, app: *App, typography: *Typogra
   }
   x *= #cast(f32, pixels_x) / #cast(f32, width)
   y *= #cast(f32, pixels_y) / #cast(f32, height)
+  // Clear active split drag on release even if an overlay opened mid-drag.
+  if released && app.ui.split_drag != 0 {
+    app.ui.split_drag = 0
+    app.ui.redraw = true
+    return
+  }
   // Grabbing a dock edge or a floating panel's header comes before the
   // panel's own handling.
   if place_drag_mouse(app, x, y, pixels_x, pixels_y, !dragging && !released, held) {
@@ -424,7 +475,7 @@ fn mouse_wheel(app: *App, typography: *Typography, event: *const platform.Event)
       steps = -steps
     }
     for steps > 0 {
-      explorer_key(app, nil, key, 0)
+      explorer_key(app, typography, key, 0)
       steps -= 1
     }
     return true

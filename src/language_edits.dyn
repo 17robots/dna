@@ -69,12 +69,31 @@ fn lsp_edits_files_ensure(plan: *LspEditPlan) bool {
   }
   return true
 }
+fn lsp_path_in_root(path: []const u8, root: []const u8) bool {
+  if path.len == 0 || root.len == 0 { return false }
+  root_len := root.len
+  for root_len > 1 && (root[root_len - 1] == '/' || root[root_len - 1] == '\\') {
+    root_len -= 1
+  }
+  if path.len < root_len { return false }
+  if !buffer.equal(path[..root_len], root[..root_len]) { return false }
+  if path.len == root_len { return true }
+  if root_len == 1 && (root[0] == '/' || root[0] == '\\') { return true }
+  return path[root_len] == '/' || path[root_len] == '\\'
+}
+
 fn lsp_edit_file(app: *App, uri: []const u8, edits: *const json.Value, version: *const json.Value) bool {
   plan := &app.lsp.edits
   if plan.count == 16 || !lsp_edits_files_ensure(plan) { return false }
   path: [4096]u8
-  decoded := lsp.path(uri, path[..])
+  raw_decoded := lsp.path(uri, path[..])
+  if raw_decoded.len == 0 { return false }
+  resolved_buf: [4096]u8
+  decoded := files.resolve(raw_decoded, resolved_buf[..])
   if decoded.len == 0 { return false }
+  server := &app.lsp.servers[app.lsp.results.server]
+  root := server.root[..server.root_length]
+  if root.len > 0 && !lsp_path_in_root(decoded, root) { return false }
   for index in 0..plan.count {
     if buffer.equal(plan.files[index].path[..plan.files[index].length], decoded) { return false }
   }
@@ -190,7 +209,18 @@ fn lsp_prepare_edit_mode(app: *App, edit: *const json.Value, direct: bool, comma
   lsp_preview_edits(app)
 }
 fn lsp_preview_edits(app: *App) {
-  app.prompt_state.message_length = copy_text(app.prompt_state.message[..], "Language edit preview — Enter applies to buffers; Escape cancels.\nFiles are not saved automatically. Undo each buffer with u.\n\n")
+  app.prompt_state.message_length = copy_text(app.prompt_state.message[..], "Language edit preview — Enter applies to buffers; Escape cancels.\nFiles are not saved automatically. Undo each buffer with u.\n")
+  // Always list every target path up front so diff truncation cannot hide files.
+  add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "Targets (")
+  add_number(app.prompt_state.message[..], &app.prompt_state.message_length, app.lsp.edits.count)
+  add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "):\n")
+  for index in 0..app.lsp.edits.count {
+    preview := &app.lsp.edits.files[index]
+    add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "  ")
+    add_text(app.prompt_state.message[..], &app.prompt_state.message_length, preview.path[..preview.length])
+    add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "\n")
+  }
+  add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "\n")
   for index in 0..app.lsp.edits.count {
     preview := &app.lsp.edits.files[index]
     add_text(app.prompt_state.message[..], &app.prompt_state.message_length, preview.path[..preview.length])
@@ -201,8 +231,8 @@ fn lsp_preview_edits(app: *App) {
     add_text(app.prompt_state.message[..], &app.prompt_state.message_length, " bytes\n")
     diff_preview(app.prompt_state.message[..], &app.prompt_state.message_length, preview.before, preview.after)
     add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "\n")
-    if app.prompt_state.message_length > 6500 && index < app.lsp.edits.count {
-      add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "Additional files omitted from this bounded preview. Cancel and request a smaller edit to inspect them.\n")
+    if app.prompt_state.message_length > 6500 && index + 1 < app.lsp.edits.count {
+      add_text(app.prompt_state.message[..], &app.prompt_state.message_length, "Additional file diffs omitted from this bounded preview. All target files are listed above.\n")
       break
     }
   }
@@ -251,6 +281,9 @@ fn lsp_apply(app: *App) {
       created_count += 1
       _ = buffer.load(app.documents.current, missing.before)
       _ = files.set_name(app.documents.file, missing.path[..missing.length])
+      info := files.metadata(missing.path[..missing.length]) catch fs.Metadata{}
+      files.adopt_stamp(&app.documents.slots[missing.slot].file, info)
+      document_lifecycle_changed(app, missing.slot)
     }
   }
   for index in 0..plan.count {
@@ -328,11 +361,10 @@ fn lsp_completion(app: *App, item: *const json.Value) {
         return
       }
       insertion_start = start.value
-      text := buffer.all(slot.document)
       add_text(message, &used, "{\"range\":{\"start\":")
-      lsp_position(message, &used, lsp.position(text, start.value))
+      lsp_position(message, &used, lsp_document_position(slot.document, start.value))
       add_text(message, &used, ",\"end\":")
-      lsp_position(message, &used, lsp.position(text, completion_shift(state, finish.value)))
+      lsp_position(message, &used, lsp_document_position(slot.document, completion_shift(state, finish.value)))
       add_text(message, &used, "},\"newText\":")
       add_text(message, &used, lsp_json_string(encoded, content))
       add_text(message, &used, "}")
@@ -352,9 +384,9 @@ fn lsp_completion(app: *App, item: *const json.Value) {
       }
       insertion_start = prefix
       add_text(message, &used, "{\"range\":{\"start\":")
-      lsp_position(message, &used, lsp.position(buffer.all(doc), prefix))
+      lsp_position(message, &used, lsp_document_position(doc, prefix))
       add_text(message, &used, ",\"end\":")
-      lsp_position(message, &used, lsp.position(buffer.all(doc), state.position))
+      lsp_position(message, &used, lsp_document_position(doc, state.position))
       add_text(message, &used, "},\"newText\":")
       add_text(message, &used, lsp_json_string(encoded, content))
       add_text(message, &used, "}")
@@ -390,7 +422,7 @@ fn lsp_completion(app: *App, item: *const json.Value) {
       extra_range := json.object_get(extra_edit, "range")
       extra_start := lsp_document_offset(slot.document, json.object_get(extra_range, "start"))
       extra_end := lsp_document_offset(slot.document, json.object_get(extra_range, "end"))
-      if extra_start.valid && extra_end.valid && extra_end.value <= insertion_start {
+      if extra_start.valid && extra_end.valid && extra_end.value <= insertion_start && !(extra_start.value == insertion_start && extra_end.value == insertion_start) {
         adjusted = adjusted - (extra_end.value - extra_start.value) + json_text(extra_edit, "newText").len
       }
       extra_edit = extra_edit.next
@@ -401,6 +433,9 @@ fn lsp_completion(app: *App, item: *const json.Value) {
   }
 }
 fn lsp_accept(app: *App) {
+  if lsp_picker_active(app) {
+    last_picker_snapshot(app)
+  }
   jump_push(app)
   state := &app.lsp.results
   if state.count == 0 {

@@ -26,6 +26,7 @@ extern fn copy "memcpy"(output:*u8, input:*const u8, size:usize) rawptr
 tty_input:i32=0
 tty_output:i32=1
 tty_wake_descriptor:i32=-1
+tty_wake_slot:atomic.AtomicU32
 tty_active:atomic.AtomicU32
 tty_resize_pending:atomic.AtomicU32
 fn tty_write_all(bytes:*const u8,length:usize) { _=rec_write(tty_output,bytes,length) }

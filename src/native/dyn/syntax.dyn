@@ -274,9 +274,10 @@ fn syntax_cooperate(deadline: *SyntaxDeadline) bool {
 fn syntax_read(context: rawptr, byte: u32, position: SyntaxPoint, length: *u32) *const u8 {
   input := #cast(*SyntaxInput, context)
   length.* = 0
-  if byte < input.length {
-    length.* = input.length - byte
+  if byte >= input.length || input.text.len == 0 {
+    return if input.text.len > 0 { &input.text[0] } else { nil }
   }
+  length.* = input.length - byte
   return &input.text[byte]
 }
 fn syntax_prefix(name: []const u8, prefix: []const u8) bool {
@@ -977,33 +978,37 @@ pub fn dna_syntax_object(worker: *SyntaxWorker, revision: u64, low: u32, high: u
   }
   if !sync.try_lock(#cast(*NativeMutex, worker.mutex)) { return 0 }
   ok := worker.ready && worker.finished == revision && high <= worker.tree_length
-  // On the contiguous path, populate text objects lazily on the first query for
-  // this revision instead of scanning the whole file on every keystroke.
-  if ok && worker.objects != nil && worker.published != nil && worker.objects_revision != revision {
+  none: [0]SyntaxRange
+  ranges: []SyntaxRange = none[..]
+  // On the contiguous path, run a byte-ranged query covering only [low, high+1)
+  // so Tree-sitter visits only enclosing AST ancestors in O(depth) instead of
+  // scanning the entire file synchronously on the UI thread.
+  if ok && worker.objects != nil && worker.published != nil && worker.published_text.len == worker.tree_length {
     if worker.tree_length == 0 {
-      worker.object_count = 0
-      worker.objects_revision = revision
-    } else if worker.published_text.len == worker.tree_length {
+      ok = false
+    } else {
       text := PredicateSource{ context: #cast(rawptr, &worker.published_text[0]), length: worker.tree_length, range: pred_contiguous }
-      deadline := SyntaxDeadline{ worker: worker, end: syntax_millis() + 100 }
+      deadline := SyntaxDeadline{ worker: worker, end: syntax_millis() + 50 }
+      q_high := high
+      if q_high < worker.tree_length {
+        q_high += 1
+      }
       obj_count: u32 = 0
-      if syntax_query_objects(worker, worker.published, &deadline, &text, 0, worker.tree_length, false, &worker.ranges, &obj_count) {
-        worker.object_count = obj_count
-        worker.objects_revision = revision
+      if syntax_query_objects(worker, worker.published, &deadline, &text, low, q_high, true, &worker.ranges, &obj_count) {
+        if obj_count > 0 {
+          ranges = #slice(#cast(*SyntaxRange, &worker.ranges[0]), obj_count)
+        }
       } else {
         ok = false
       }
     }
+  } else if ok && worker.object_count > 0 {
+    ranges = #slice(#cast(*SyntaxRange, &worker.ranges[0]), worker.object_count)
   }
   previous_start: u32 = 0
   previous_end: u32 = 0
   current_low := low
   current_high := high
-  none: [0]SyntaxRange
-  ranges: []SyntaxRange = none[..]
-  if worker.object_count > 0 {
-    ranges = #slice(#cast(*SyntaxRange, &worker.ranges[0]), worker.object_count)
-  }
   for step in 0..count {
     if !ok { break }
     found: i32 = -1

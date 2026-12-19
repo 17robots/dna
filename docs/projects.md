@@ -44,7 +44,11 @@ Applications emitting explicit truecolour RGB retain those colours.
 
 - **Global search:** `Space /` or `:search-global <regex>`. Type to restart the
   background search; arrows/Page Up/Page Down choose a result, Enter opens its
-  file and selects the match. Searches saved files under `:pwd`, with Unicode
+  file and selects the match. Press `Space '` (`:last-picker`) to reopen the
+  most recently used picker (project search, files, buffers, symbols,
+  diagnostics, jumps, changed files, or resource pickers) with its query and
+  selected row intact, or `:search-resume` to reopen the last project search
+  even after using another picker. Searches saved files under `:pwd`, with Unicode
   regex and multiline anchors. Locations use byte columns. Hidden entries,
   `build`, `target`, and `node_modules` are skipped; symlinks are not followed.
   Limits: 1,024 results, 20,000 entries, 16 levels, five seconds, and the editable

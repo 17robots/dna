@@ -232,7 +232,7 @@ with tempfile.TemporaryDirectory(prefix="dna-recovery-capture-") as temporary:
         shutil.copytree(ROOT / "src" / module, stage / module)
     for name, contents in {
         "files": '''use fs "std/fs"
-pub struct State {length:usize,stamp:fs.Metadata}
+pub struct State {length:usize,new_file:bool,stamp:fs.Metadata}
 pub fn saved_stamp(state:*const State) fs.Metadata {return state.stamp}
 pub fn known(stamp:fs.Metadata) bool {return stamp.mode != 0}
 pub fn name(state:*const State) []const u8 {return "/tmp/big.log"}

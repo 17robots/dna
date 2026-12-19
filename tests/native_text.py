@@ -174,6 +174,9 @@ pub fn native_fill(renderer:rawptr,x,y,w,h:f32) bool { return renderer!=nil }
 pub fn native_text_cached_bitmap(renderer:rawptr,key:u64,pixels:*const u8,width,height:i32,x,y:f32,r,g,b,a:u8) bool {
  return renderer!=nil && pixels!=nil && width>0 && height>0 && x==x && y==y && r==255 && g==255 && b==255 && a==255
 }
+pub fn native_text_clip_x(_renderer:rawptr,left:*f32,right:*f32) bool {
+ return false
+}
 '''
 font_candidates = [os.environ.get('DNA_FONT',''), '/usr/share/fonts/TTF/DejaVuSansMono.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf']
 font = next((Path(x) for x in font_candidates if x and Path(x).is_file()),None)

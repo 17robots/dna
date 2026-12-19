@@ -1,3 +1,52 @@
+# DNA 0.1.0-preview.47
+
+Experimental preview built with the published Dyn **0.1.0-preview.83** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.47`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 46
+
+- **Resume last picker (`Space '` / `:last-picker`) & `:search-resume`:**
+  Added Helix-compatible `Space '` (`:last-picker` / `:picker-resume`) in both
+  Helix and Vim keymaps to reopen the most recently used picker (project search,
+  files, buffers, LSP symbols/references/definitions, diagnostics, jump list,
+  VCS status, and resource pickers) with its raw query, caret, and selected row
+  intact. Project search resumes directly from cached worker hits with zero
+  re-scan, and `:search-resume` reopens the last project search even after using
+  other pickers.
+- **Security hardening:**
+  - Fixed swapped `ed25519.verify` arguments in self-update signature checking,
+    enforced fail-closed `.minisig` verification, exact tab-delimited `release:`
+    matching, HTTPS-only curl redirects, and pre-extraction tar safety checks;
+    stripped sensitive headers on cross-origin HTTP redirects and pinned minimum
+    TLS 1.2 in `deps/kit`.
+  - Made Linux Landlock plugin sandboxing fail-closed (`_exit(126)`), added
+    Landlock ABI v5/v6 flags, allowlisted child environment variables, and
+    closed inherited FDs `>= 3`.
+  - Restricted silent `workspace/applyEdit` auto-apply strictly to in-flight
+    user execute-command requests, enforced canonicalized `server.root`
+    containment on LSP edit targets, and gated `format_on_save`,
+    `default_servers`, `[languages.*] extensions`, and `mise exec` on workspace
+    trust.
+- **Bug fixes & Linux AArch64 ABI fixes:**
+  - Fixed crashes and data-loss issues across folded selection rendering,
+    `:d 0` underflow on line 1, `0x0` GUI minimize resize, explorer edit slab
+    cleanup, and recovery edge cases.
+  - Fixed Linux ARM64 ABI layouts (`epoll_event`, `struct stat`,
+    `O_NOFOLLOW`/`O_DIRECTORY`, and runtime page size).
+- **Performance improvements:**
+  - Optimized core buffer edits, dirty checks, bulk indentation, numeric jumps,
+    large-file paging/saving, and long Unicode line navigation: **14–50% faster**
+    core buffer operations (`bench-buffer`) and **~20–25% lower** end-to-end PTY
+    latency on 10 MiB files and long Unicode lines.
+
+## Verification
+
+- `just fmt-check`, `just check-targets` (all 12 targets), `just test`, and
+  `just smoke` (including full paired terminal benchmarks and TUI resume-picker
+  PTY checks).
+
 # DNA 0.1.0-preview.46
 
 Experimental preview built with the published Dyn **0.1.0-preview.83** compiler,

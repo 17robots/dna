@@ -12,15 +12,16 @@ extern fn notify_epoll_create "epoll_create1"(flags: i32) i32
 extern fn notify_eventfd "eventfd"(initial: u32, flags: i32) i32
 extern fn notify_epoll_ctl "epoll_ctl"(queue: i32, operation: i32, fd: i32, event: rawptr) i32
 extern fn notify_epoll_wait "epoll_wait"(queue: i32, events: rawptr, capacity: i32, timeout: i32) i32
+// epoll_event is packed (12 bytes, data at +4) on x86_64 and aligned (16 bytes, data at +8) on aarch64.
 fn notify_event(event: []u8, flags: u32, fd: i32) {
   descriptor := #cast(u32, fd)
   for index in 0..4 {
     event[index] = #cast(u8, (flags >> (#cast(u32, index) * 8)))
-    event[index + 4] = #cast(u8, (descriptor >> (#cast(u32, index) * 8)))
+    event[LinuxEpollDataOffset + index] = #cast(u8, (descriptor >> (#cast(u32, index) * 8)))
   }
 }
 fn notify_worker(unused: rawptr) i32 {
-  events: [384]u8
+  events: [512]u8
   for {
     count := notify_epoll_wait(notify_queue, #cast(rawptr, &events[0]), 32, -1)
     if count < 0 {
@@ -28,7 +29,7 @@ fn notify_worker(unused: rawptr) i32 {
       return 0
     }
     for index in 0..#cast(usize, count) {
-      at := index * 12 + 4
+      at := index * LinuxEpollSize + LinuxEpollDataOffset
       descriptor: u32 = 0
       for byte in 0..4 {
         descriptor |= #cast(u32, events[at + byte]) << (#cast(u32, byte) * 8)
@@ -57,9 +58,9 @@ pub fn dna_notify_start() i32 {
   notify_queue = notify_epoll_create(524288)
   notify_stop_fd = notify_eventfd(0, 524288)
   notify_raw_fd = notify_eventfd(0, 526336)
-  event: [12]u8
+  event: [16]u8
   notify_event(event[..], 1, notify_stop_fd)
-  raw_event: [12]u8
+  raw_event: [16]u8
   notify_event(raw_event[..], 1, notify_raw_fd)
   if notify_queue >= 0 && notify_stop_fd >= 0 && notify_raw_fd >= 0 && notify_epoll_ctl(notify_queue, 1, notify_stop_fd, #cast(rawptr, &event[0])) == 0 && notify_epoll_ctl(notify_queue, 1, notify_raw_fd, #cast(rawptr, &raw_event[0])) == 0 {
     atomic.store_u32(&notify_raw_slot, #cast(u32, notify_raw_fd + 1), atomic.SeqCst)
@@ -107,7 +108,7 @@ pub fn dna_watch(fd: i32, writing: i32) {
   if writing != 0 {
     flags = 1073741828
   }
-  event: [12]u8
+  event: [16]u8
   notify_event(event[..], flags, fd)
   if notify_epoll_ctl(notify_queue, 3, fd, #cast(rawptr, &event[0])) != 0 && rec_errno().* == 2 {
     _ = notify_epoll_ctl(notify_queue, 1, fd, #cast(rawptr, &event[0]))

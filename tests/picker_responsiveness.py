@@ -38,6 +38,7 @@ fn vcs_status_refresh(app:*App){}
 fn picker_target_refresh(app:*App){}
 fn font_refresh(app:*App){}
 fn picker_open_paths(app:*App,directory:[]const u8,out:[][]const u8)usize{return 0}
+fn line_hash(text:[]const u8)u64{h:u64=14695981039346656037;for b in text{h=(h^#cast(u64,b))*1099511628211};return h}
 fn lower(byte:u8)u8{return byte}
 fn contains(text:[]const u8,query:[]const u8)bool{if query.len>text.len{return false} for at in 0..(text.len-query.len+1){if buffer.equal(text[at..at+query.len],query){return true}}return false}
 fn copy_text(output:[]u8,text:[]const u8)usize{for at in 0..text.len{output[at]=text[at]}if text.len<output.len{output[text.len]=0}return text.len}

@@ -258,6 +258,18 @@ fn word_occurrence_paint(data: rawptr, rectangle: *const platform.Rect) bool {
   }
   return paint(data, tint) && platform.fill(data, rectangle)
 }
+struct WordHighlightCache {
+  doc_id: usize,
+  revision: u64,
+  start: usize,
+  end: usize,
+  w_start: usize,
+  w_len: usize,
+  count: usize,
+  starts: [64]usize,
+}
+word_hl_cache: WordHighlightCache
+
 // Subtly highlight other whole-word occurrences of the identifier under the
 // cursor within the visible viewport (bounded O(viewport), works without LSP).
 fn draw_word_highlights(renderer: rawptr, app: *App, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, head: usize) {
@@ -275,36 +287,50 @@ fn draw_word_highlights(renderer: rawptr, app: *App, doc: *const buffer.Document
   }
   w_len := w_end - w_start
   if w_len < 2 || w_len > 64 { return }
-  all_digits := true
-  word_buf: [64]u8
-  for i in 0..w_len {
-    b := buffer.byte_at(doc, w_start + i)
-    word_buf[i] = b
-    if b < '0' || b > '9' {
-      all_digits = false
+  if viewport.end - viewport.start > 131072 { return }
+  doc_id := #cast(usize, doc)
+  if word_hl_cache.doc_id != doc_id || word_hl_cache.revision != doc.revision || word_hl_cache.start != viewport.start || word_hl_cache.end != viewport.end || word_hl_cache.w_start != w_start || word_hl_cache.w_len != w_len {
+    word_hl_cache.doc_id = doc_id
+    word_hl_cache.revision = doc.revision
+    word_hl_cache.start = viewport.start
+    word_hl_cache.end = viewport.end
+    word_hl_cache.w_start = w_start
+    word_hl_cache.w_len = w_len
+    word_hl_cache.count = 0
+    all_digits := true
+    word_buf: [64]u8
+    for i in 0..w_len {
+      b := buffer.byte_at(doc, w_start + i)
+      word_buf[i] = b
+      if b < '0' || b > '9' {
+        all_digits = false
+      }
+    }
+    if !all_digits {
+      window_text := buffer.range(doc, viewport.start, viewport.end)
+      first := word_buf[0]
+      rel: usize = 0
+      for rel + w_len <= window_text.len && word_hl_cache.count < 64 {
+        hit := buffer.find_byte_in(window_text, rel, first)
+        if hit + w_len > window_text.len { break }
+        at := viewport.start + hit
+        left_ok := at == 0 || (hit > 0 && !word_byte(window_text[hit - 1])) || (hit == 0 && !word_byte(buffer.byte_at(doc, at - 1)))
+        right_ok := at + w_len >= doc.length || (hit + w_len < window_text.len && !word_byte(window_text[hit + w_len])) || (hit + w_len == window_text.len && !word_byte(buffer.byte_at(doc, at + w_len)))
+        if left_ok && right_ok && buffer.equal(window_text[hit..hit + w_len], word_buf[..w_len]) {
+          if at != w_start {
+            word_hl_cache.starts[word_hl_cache.count] = at
+            word_hl_cache.count += 1
+          }
+          rel = hit + w_len
+          continue
+        }
+        rel = hit + 1
+      }
     }
   }
-  if all_digits { return }
-  if viewport.end - viewport.start > 131072 { return }
-  window_text := buffer.range(doc, viewport.start, viewport.end)
-  first := word_buf[0]
-  rel: usize = 0
-  drawn: usize = 0
-  for rel + w_len <= window_text.len && drawn < 64 {
-    hit := buffer.find_byte_in(window_text, rel, first)
-    if hit + w_len > window_text.len { break }
-    at := viewport.start + hit
-    left_ok := at == 0 || (hit > 0 && !word_byte(window_text[hit - 1])) || (hit == 0 && !word_byte(buffer.byte_at(doc, at - 1)))
-    right_ok := at + w_len >= doc.length || (hit + w_len < window_text.len && !word_byte(window_text[hit + w_len])) || (hit + w_len == window_text.len && !word_byte(buffer.byte_at(doc, at + w_len)))
-    if left_ok && right_ok && buffer.equal(window_text[hit..hit + w_len], word_buf[..w_len]) {
-      if at != w_start {
-        _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, at, at + w_len, word_occurrence_paint, renderer)
-        drawn += 1
-      }
-      rel = hit + w_len
-      continue
-    }
-    rel = hit + 1
+  for idx in 0..word_hl_cache.count {
+    at := word_hl_cache.starts[idx]
+    _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, at, at + w_len, word_occurrence_paint, renderer)
   }
 }
 
@@ -479,23 +505,28 @@ fn draw_substitute_preview(renderer: rawptr, app: *App, doc: *const buffer.Docum
     line_low := buffer.row_start(doc, row)
     line_high := buffer.line_end(doc, line_low)
     if line_high <= line_low { continue }
+    line_text := buffer.range(doc, line_low, line_high)
     search_at := line_low
     for search_at < line_high && drawn < 64 {
-      m := pattern.find_document(compiled, doc, search_at)
-      if !m.found || m.start >= line_high { break }
-      m_end := m.end
+      m := pattern.find_checked(compiled, line_text, search_at - line_low)
+      if !m.found { break }
+      m_start := line_low + m.start
+      m_end := line_low + m.end
+      if m_start >= line_high { break }
       if m_end > line_high {
         m_end = line_high
       }
-      if m_end > m.start {
-        _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, m.start, m_end, substitute_preview_paint, renderer)
+      if m_end > m_start {
+        _ = selection_regions(doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, m_start, m_end, substitute_preview_paint, renderer)
         drawn += 1
       }
       if !spec.global { break }
       if m_end > search_at {
         search_at = m_end
       } else {
-        search_at += 1
+        next_at := buffer.next(doc, search_at)
+        if next_at <= search_at { break }
+        search_at = next_at
       }
     }
   }
@@ -525,8 +556,8 @@ fn draw_matching_brackets(renderer: rawptr, doc: *const buffer.Document, text: *
 }
 // Subtle 1px vertical indent guides in GUI mode at indent_width stops inside
 // leading whitespace on visible lines.
-fn draw_indent_guides(renderer: rawptr, app: *App, doc: *const buffer.Document, viewport: TextViewport, typography: *Typography, origin, top, scroll_x, scroll_y, right: f32) {
-  if platform.tui_active() || doc == nil || viewport.end <= viewport.start { return }
+fn draw_indent_guides(renderer: rawptr, app: *App, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, origin, top, scroll_x, scroll_y, right: f32) {
+  if platform.tui_active() || doc == nil || text == nil || text.count == 0 || viewport.end <= viewport.start { return }
   step := indent_width(app)
   if step == 0 || step > 16 { return }
   base := theme().background
@@ -541,9 +572,10 @@ fn draw_indent_guides(renderer: rawptr, app: *App, doc: *const buffer.Document, 
   if bar_width < 1.0 {
     bar_width = 1.0
   }
-  at := viewport.start
-  row: usize = 0
-  for at < viewport.end {
+  for idx in 0..text.count {
+    logical_row := text.doc_rows[idx]
+    if logical_row >= doc.line_count { break }
+    at := buffer.row_start(doc, logical_row)
     ending := buffer.line_end(doc, at)
     cols: usize = 0
     scan := at
@@ -559,20 +591,21 @@ fn draw_indent_guides(renderer: rawptr, app: *App, doc: *const buffer.Document, 
       scan += 1
     }
     if cols > step {
-      row_y := top + viewport.y + #cast(f32, row) * typography.line - scroll_y
+      row_y := top + viewport.y + text.row_y[idx] - scroll_y
+      row_h := text.row_heights[idx]
+      if row_h <= 0.0 {
+        row_h = typography.line
+      }
       col := step
       for col < cols {
         gx := origin + #cast(f32, col) * typography.cell - scroll_x
         if gx >= origin && gx < right {
-          rect := platform.Rect{ x: gx, y: row_y, width: bar_width, height: typography.line }
+          rect := platform.Rect{ x: gx, y: row_y, width: bar_width, height: row_h }
           _ = platform.fill(renderer, &rect)
         }
         col += step
       }
     }
-    if ending >= doc.length { break }
-    at = ending + 1
-    row += 1
   }
 }
 fn draw_selection_range(renderer: rawptr, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x, y, scroll_x, scroll_y, right: f32, low, high: usize) {
@@ -623,33 +656,35 @@ fn selection_regions(doc: *const buffer.Document, text: *const LineLayout, viewp
       if high < finish {
         finish = high
       }
-      if logical_row < text.first_row || logical_row >= text.first_row + text.count { return false }
-      handle := text.lines[text.rows[logical_row - text.first_row]].text
-      bands := SelectionBands{ emit: emit, data: data, x: x - scroll_x, y: y + viewport.y + #cast(f32, row) * typography.line - scroll_y, height: typography.line }
-      if !ttf.selection(handle, beginning - origin, finish - origin, selection_cell, #cast(rawptr, &bands)) {
-        return false
-      }
-      if high > ending && after > ending && shaped == ending {
-        tail := ttf.Substring{}
-        if !ttf.substring(handle, #cast(i32, ending - origin), &tail) { return false }
-        extent := SelectionExtent{ y: tail.y }
-        if beginning == origin && finish == ending {
-          if bands.has_extent && bands.extent_y == tail.y {
-            extent.value = bands.extent
+      layout_idx := layout_row_index(text, logical_row)
+      if layout_idx != LineSlots {
+        handle := text.lines[text.rows[layout_idx]].text
+        bands := SelectionBands{ emit: emit, data: data, x: x - scroll_x, y: y + viewport.y + text.row_y[layout_idx] - scroll_y, height: typography.line }
+        if !ttf.selection(handle, beginning - origin, finish - origin, selection_cell, #cast(rawptr, &bands)) {
+          return false
+        }
+        if high > ending && after > ending && shaped == ending {
+          tail := ttf.Substring{}
+          if !ttf.substring(handle, #cast(i32, ending - origin), &tail) { return false }
+          extent := SelectionExtent{ y: tail.y }
+          if beginning == origin && finish == ending {
+            if bands.has_extent && bands.extent_y == tail.y {
+              extent.value = bands.extent
+            }
+          } else if !ttf.selection(handle, 0, ending - origin, selection_extent, #cast(rawptr, &extent)) {
+            return false
           }
-        } else if !ttf.selection(handle, 0, ending - origin, selection_extent, #cast(rawptr, &extent)) {
-          return false
+          left := x + extent.value - scroll_x
+          edge := right
+          if high == low + 1 && buffer.byte_at(doc, low) == 10 {
+            edge = left + typography.cell
+          }
+          if !selection_band_add(&bands, platform.Rect{ x: left, y: bands.y + #cast(f32, tail.y), width: edge - left, height: typography.line }) {
+            return false
+          }
         }
-        left := x + extent.value - scroll_x
-        edge := right
-        if high == low + 1 && buffer.byte_at(doc, low) == 10 {
-          edge = left + typography.cell
-        }
-        if !selection_band_add(&bands, platform.Rect{ x: left, y: bands.y + #cast(f32, tail.y), width: edge - left, height: typography.line }) {
-          return false
-        }
+        if !selection_flush(&bands) { return false }
       }
-      if !selection_flush(&bands) { return false }
     }
     if after <= at { break }
     at = after
@@ -677,7 +712,7 @@ fn draw_extra_cursors(renderer: rawptr, doc: *const buffer.Document, text: *cons
         if buffer.line_start(doc, position) == position && (substring.flags & 255) != 5 {
           left = 0.0
         }
-        rect := platform.Rect{ x: origin + left - scroll_x, y: top + #cast(f32, (line_at(doc, position) - 1)) * typography.line - scroll_y, width: width, height: typography.points * typography.scale + 5.0 * typography.scale }
+        rect := platform.Rect{ x: origin + left - scroll_x, y: top + viewport.y + #cast(f32, substring.y) - scroll_y, width: width, height: typography.points * typography.scale + 5.0 * typography.scale }
         if !paint(renderer, theme().cursor) || !platform.fill(renderer, &rect) {
           #panic("secondary cursor")
         }
