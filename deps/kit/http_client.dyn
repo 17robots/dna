@@ -52,8 +52,7 @@ pub fn http_client_do(
   headers: []const http.Header,
   body: []const u8,
 ) HttpResp!io.IoErr in region {
-  if !client.pool.tls_insecure_skip_verify && client.pool.tls_anchors.len == 0 &&
-    url.len >= 8 && strings.equal_ascii_fold(url[..8], "https://") {
+  if !client.pool.tls_insecure_skip_verify && client.pool.tls_anchors.len == 0 {
     in client.roots_mem {
       _ = http.pool_load_system_roots(&client.pool) catch {}
     }
@@ -151,6 +150,7 @@ fn http_do_pooled(
     if first.status == 303 || ((first.status == 301 || first.status == 302) && cur_method == "POST") {
       cur_method = "GET"
       cur_body = []
+      cur_hdrs = without_body_headers(cur_hdrs)
     }
     cur_url = next
 
@@ -181,6 +181,9 @@ fn http_do_pooled(
         if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
           cur_method = "GET"
           cur_body = []
+          in req_mem {
+            cur_hdrs = without_body_headers(cur_hdrs)
+          }
         }
         cur_url = next_url
         hop += 1
@@ -200,17 +203,43 @@ fn copy_http_resp(resp: *const http.ClientResponse) HttpResp in region {
   }
 }
 
+fn is_sensitive_header(name: str) bool {
+  return strings.equal_ascii_fold(name, "Authorization") ||
+    strings.equal_ascii_fold(name, "Cookie") ||
+    strings.equal_ascii_fold(name, "Proxy-Authorization")
+}
+
 fn without_authorization(headers: []const http.Header) []const http.Header in region {
   keep: usize = 0
   for h in headers {
-    if !strings.equal_ascii_fold(h.name, "Authorization") { keep += 1 }
+    if !is_sensitive_header(h.name) { keep += 1 }
   }
   if keep == headers.len { return headers }
   if keep == 0 { return [] }
   out := #alloc([]http.Header, keep)
   idx: usize = 0
   for h in headers {
-    if !strings.equal_ascii_fold(h.name, "Authorization") {
+    if !is_sensitive_header(h.name) {
+      out[idx] = h
+      idx += 1
+    }
+  }
+  return out
+}
+
+fn without_body_headers(headers: []const http.Header) []const http.Header in region {
+  keep: usize = 0
+  for h in headers {
+    if !strings.equal_ascii_fold(h.name, "Content-Length") && !strings.equal_ascii_fold(h.name, "Content-Type") {
+      keep += 1
+    }
+  }
+  if keep == headers.len { return headers }
+  if keep == 0 { return [] }
+  out := #alloc([]http.Header, keep)
+  idx: usize = 0
+  for h in headers {
+    if !strings.equal_ascii_fold(h.name, "Content-Length") && !strings.equal_ascii_fold(h.name, "Content-Type") {
       out[idx] = h
       idx += 1
     }
@@ -256,9 +285,25 @@ fn concat3(a: str, b: str, c: str) str in region {
   return #cast(str, buf)
 }
 
+fn has_url_scheme(loc: str) bool {
+  if loc.len < 4 { return false }
+  first := loc[0]
+  if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) { return false }
+  for i in 1..loc.len {
+    b := loc[i]
+    if b == ':' {
+      return i + 2 < loc.len && loc[i + 1] == '/' && loc[i + 2] == '/'
+    }
+    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') {
+      return false
+    }
+  }
+  return false
+}
+
 /// Resolves a `Location` header value against `base`.
 pub fn resolve_location(base: str, loc: str) str in region {
-  if strings.contains(loc, "://") { return #clone(loc) }
+  if has_url_scheme(loc) { return #clone(loc) }
   origin := url_origin(base)
   if strings.starts_with(loc, "//") {
     sep := strings.find(base, "://") catch 0

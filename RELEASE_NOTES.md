@@ -1,3 +1,45 @@
+# DNA 0.1.0-preview.50
+
+Experimental preview built with the published Dyn **0.1.0-preview.85** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.50`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 49
+
+- **Security & trust hardening:**
+  - Fixed custom keybinding heap use-after-free when disabling `reload_config`
+    or handling config-watcher errors (`src/config.dyn`).
+  - Hardened terminal bracketed paste with strict UTF-8 validation (rejecting
+    overlong encodings and surrogates) and decoded `0x1B`/`0x9B` filtering.
+  - Enforced explicit workspace trust before running `mise` toolchains, fixed
+    section-aware config locks, stopped upward `.editorconfig`/`dna.toml` walks
+    at `/tmp`, `/var/tmp`, and Windows drive roots, and atomically deduplicated
+    the trust store on write.
+  - Hardened Git command invocation (`core.sshCommand=false`, `core.gitProxy=`,
+    `core.attributesFile=/dev/null` / `NUL`), file save/copy operations
+    (`O_NOFOLLOW`, regular-file checks, `0o600` temp/copy creation, symlink
+    guards), and PCRE2 UTF-8 boundary alignment.
+  - Hardened self-update and `deps/kit` HTTP/TLS handling (refuse shared
+    install prefixes with `.old` rollback, HTTPS-only redirects, tar entry
+    validation, minimum TLS 1.2, IP-literal verification, and stripping
+    sensitive headers on cross-origin redirects).
+  - Hardened Linux launcher `LD_LIBRARY_PATH` handling, macOS Mach-O `LC_RPATH`
+    stripping, grammar installer download/tar safety, and site CI checksum
+    verification.
+- **Crash, data-corruption & platform fixes:**
+  - Fixed rope leaf corruption and multi-cursor underflow in `join_lines`,
+    `ui_list_window` box-capacity crashes on large smooth-scroll jumps, and Vim
+    count-multiplier hangs/OOMs.
+  - Fixed `recovery.dyn` ancestor directory checks on `0o711` directories,
+    LSP/completion/formatting/editing edge cases, and buffer/rendering memory
+    leaks.
+
+## Verification
+
+- `just fmt-check`, `just check-targets` (all 12 targets), `just test`,
+  `tests/site.py`, and `just smoke`.
+
 # DNA 0.1.0-preview.49
 
 Experimental preview built with the published Dyn **0.1.0-preview.85** compiler,

@@ -295,32 +295,20 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
     mapped := read_mapped(path)
     if mapped.valid { return #take(&mapped) }
   }
-  room := limit
-  if limit > buffer.Capacity {
-    info := fs.metadata(#cast(str, path)) catch fs.Metadata{}
-    if info.mode != 0 && #cast(usize, info.size) < limit {
-      slack: usize = #cast(usize, info.size) / 16
-      if slack < 4096 {
-        slack = 4096
-      }
-      if slack > 65536 {
-        slack = 65536
-      }
-      if #cast(usize, info.size) + slack < limit {
-        room = #cast(usize, info.size) + slack
-      }
-    }
-  }
   // Bounded reads live in FileText.mem; document reads go straight into text
   // storage that the buffer adopts.
   if limit <= buffer.Capacity {
     result := FileText{}
-    opened := fs.open(#cast(str, path)) catch { return FileText{} }
+    opened := dna_fs.open_no_follow(path) catch { return FileText{} }
     total: usize = 0
     failed := false
     before := file_stamp(&opened)
+    if !known(before) || (before.mode & 61440) != 32768 {
+      fs.close(&opened)
+      return FileText{}
+    }
     in result.mem {
-      storage := #alloc([]u8, room + 1)
+      storage := #alloc([]u8, limit + 1)
       for {
         free := storage.len - total
         if free == 0 {
@@ -338,7 +326,7 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
         if part == 0 { break }
         total += part
       }
-      if !failed && !result.too_large && total <= room {
+      if !failed && !result.too_large && total <= limit {
         result.data = storage[..total]
       }
     }
@@ -347,29 +335,43 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
       result.stamp = after
     }
     fs.close(&opened)
-    if failed || result.too_large || total > room {
-      too_large := result.too_large || total > room
+    if failed || result.too_large || total > limit {
+      too_large := result.too_large || total > limit
       release_text(&result)
       return FileText{ too_large: too_large }
     }
     result.valid = true
     return #take(&result)
   }
+  opened := dna_fs.open_no_follow(path) catch { return FileText{} }
+  before := file_stamp(&opened)
+  if !known(before) || (before.mode & 61440) != 32768 {
+    fs.close(&opened)
+    return FileText{}
+  }
+  if #cast(usize, before.size) >= limit {
+    fs.close(&opened)
+    return FileText{ too_large: true }
+  }
+  slack: usize = #cast(usize, before.size) / 16
+  if slack < 4096 {
+    slack = 4096
+  }
+  if slack > 65536 {
+    slack = 65536
+  }
+  room := limit
+  if #cast(usize, before.size) + slack < limit {
+    room = #cast(usize, before.size) + slack
+  }
   result := FileText{}
   result.storage = buffer.storage_create(room + 1)
-  if result.storage.block == nil { return FileText{} }
-  opened := dna_fs.open_no_follow(path) catch {
-    release_text(&result)
+  if result.storage.block == nil {
+    fs.close(&opened)
     return FileText{}
   }
   total: usize = 0
   failed := false
-  before := file_stamp(&opened)
-  if !known(before) || (before.mode & 61440) != 32768 {
-    fs.close(&opened)
-    release_text(&result)
-    return FileText{}
-  }
   for {
     free := result.storage.bytes.len - total
     if free == 0 {
@@ -436,18 +438,43 @@ fn read_bounded(path: []const u8, limit: usize) FileText {
 // The start of a file for previews: up to output.len bytes, cut back
 // to the last complete line when the file continues past them.
 pub fn read_prefix(output: []u8, path: []const u8) []const u8 {
-  opened := fs.open(#cast(str, path)) catch { return "" }
+  opened := dna_fs.open_no_follow(path) catch { return "" }
   defer fs.close(&opened)
+  info := file_stamp(&opened)
+  if !known(info) || (info.mode & 61440) != 32768 { return "" }
   total: usize = 0
   for total < output.len {
     part := fs.read(&opened, output[total..]) catch { return "" }
     if part == 0 { return output[..total] }
     total += part
   }
-  for total > 0 && output[total - 1] != 10 {
-    total -= 1
+  cut := total
+  for cut > 0 && output[cut - 1] != 10 {
+    cut -= 1
   }
-  return output[..total]
+  if cut > 0 { return output[..cut] }
+  // Single very long line without a newline: trim only a split trailing UTF-8 sequence.
+  trim := total
+  back: usize = 0
+  for trim > 0 && back < 4 && (output[trim - 1] & 192) == 128 {
+    trim -= 1
+    back += 1
+  }
+  if trim > 0 && output[trim - 1] >= 192 {
+    lead := output[trim - 1]
+    need: usize = 2
+    if lead >= 240 {
+      need = 4
+    } else if lead >= 224 {
+      need = 3
+    }
+    if back + 1 < need {
+      trim -= 1
+    } else {
+      trim = total
+    }
+  }
+  return output[..trim]
 }
 pub fn release_text(text: *FileText) {
   text.data = ""
@@ -490,9 +517,10 @@ pub fn open(state: *State, document: *buffer.Document, path: []const u8) []const
   return ""
 }
 fn path_stamp(path: []const u8) fs.Metadata {
-  opened := fs.open(#cast(str, path)) catch { return fs.Metadata{} }
+  opened := dna_fs.open_no_follow(path) catch { return fs.Metadata{} }
   stamp := file_stamp(&opened)
   fs.close(&opened)
+  if !known(stamp) || (stamp.mode & 61440) != 32768 { return fs.Metadata{} }
   return stamp
 }
 fn unchanged(state: *const State, document: *const buffer.Document, path: []const u8) bool {
@@ -574,6 +602,19 @@ pub fn save_start(job: *SaveJob, state: *State, document: *const buffer.Document
       buffer.snapshot_release(&job.snapshot)
       job.error = "Cannot create save temporary file; check permissions or a leftover .dna-write file."
       return false
+    }
+  } else if exists {
+    // Existing files (e.g. 0600 secrets) must never be created world-readable before preserve_permissions.
+    created := fs.create_private(#cast(str, temporary)) catch {
+      buffer.snapshot_release(&job.snapshot)
+      job.error = "Cannot create save temporary file; check permissions or a leftover .dna-write file."
+      return false
+    }
+    job.transaction = fs.AtomicFile{
+      file: created,
+      destination: #cast(str, job.path[..job.path_length]),
+      temporary: #cast(str, temporary),
+      active: true,
     }
   } else {
     job.transaction = fs.atomic_begin(#cast(str, job.path[..job.path_length]), #cast(str, temporary)) catch {

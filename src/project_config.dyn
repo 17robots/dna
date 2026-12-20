@@ -66,11 +66,22 @@ fn trust_store_path(output: []u8) []const u8 {
   if base.len > 0 {
     used = copy_text(output, base)
   } else {
-    home := host.environment("HOME", storage[..]) catch {
-      return output[..0]
+    home := host.environment("HOME", storage[..]) catch storage[..0]
+    if home.len > 0 {
+      used = copy_text(output, home)
+      add_text(output, &used, "/.local/state")
+    } else {
+      local_app := host.environment("LOCALAPPDATA", storage[..]) catch storage[..0]
+      if local_app.len > 0 {
+        used = copy_text(output, local_app)
+      } else {
+        profile := host.environment("USERPROFILE", storage[..]) catch {
+          return output[..0]
+        }
+        used = copy_text(output, profile)
+        add_text(output, &used, "/.local/state")
+      }
     }
-    used = copy_text(output, home)
-    add_text(output, &used, "/.local/state")
   }
   add_text(output, &used, "/dna/trust")
   return output[..used]
@@ -175,15 +186,54 @@ fn trust_project(app: *App, typography: *Typography) {
     notice(app, "Refusing to write trust store through a symlink.")
     return
   }
-  opened := fs.append(#cast(str, store)) catch {
-    notice(app, "Cannot write the trust store.")
-    return
-  }
-  defer fs.close(&opened)
-  fs.set_permissions(&opened, 384) catch {}
-  fs.write(&opened, line[..used]) catch {
-    notice(app, "Cannot write the trust store.")
-    return
+  // Rewrite deduplicated entries atomically so repeated :trust calls cannot
+  // grow the trust store past the 256 KiB read cap.
+  region {
+    existing := fs.read_text_bounded(#cast(str, store), 262144) catch ""
+    out_cap := existing.len + used + 64
+    out := #try_alloc([]u8, out_cap) catch {
+      notice(app, "Cannot write the trust store.")
+      return
+    }
+    out_used: usize = 0
+    path_str := #cast(str, path)
+    at: usize = 0
+    for at < existing.len {
+      end := at
+      for end < existing.len && existing[end] != 10 {
+        end += 1
+      }
+      entry := existing[at..end]
+      if entry.len > 65 && entry[64] == ' ' && entry[65..] != path_str {
+        add_str(out, &out_used, entry)
+        add_text(out, &out_used, "\n")
+      }
+      at = end + 1
+    }
+    add_text(out, &out_used, line[..used])
+    tmp_path: [4128]u8
+    tmp_len := copy_text(tmp_path[..], store)
+    add_text(tmp_path[..], &tmp_len, ".tmp")
+    created := fs.create_private(#cast(str, tmp_path[..tmp_len])) catch {
+      notice(app, "Cannot write the trust store.")
+      return
+    }
+    tx := fs.AtomicFile{
+      file: created,
+      destination: #cast(str, store),
+      temporary: #cast(str, tmp_path[..tmp_len]),
+      active: true,
+    }
+    defer fs.atomic_abort(&tx)
+    fs.set_permissions(&tx.file, 384) catch {}
+    fs.write(&tx.file, out[..out_used]) catch {
+      notice(app, "Cannot write the trust store.")
+      return
+    }
+    fs.atomic_commit(&tx) catch {
+      notice(app, "Cannot write the trust store.")
+      return
+    }
   }
   config_reload(app, typography, false)
   done_message: [160]u8
@@ -352,13 +402,25 @@ fn config_sources(app: *App) {
 // Locks from the global file also bind in-editor changes such as :keymap.
 fn config_locked(app: *const App, name: []const u8) bool {
   locks := app.project_config.locks[..app.project_config.locks_length]
+  name_str := #cast(str, name)
+  section: str = ""
+  canonical := name_str
+  idx := settings.lookup(name_str)
+  if idx < settings.OptionCount {
+    opt := settings.option(idx)
+    section = opt.section
+    canonical = opt.key
+  }
   at: usize = 0
   for at < locks.len {
     end := at
     for end < locks.len && locks[end] != ',' {
       end += 1
     }
-    if buffer.equal(locks[at..end], name) { return true }
+    lock_entry := #cast(str, locks[at..end])
+    if buffer.equal(locks[at..end], name) || (section.len > 0 && settings.lock_matches(lock_entry, section, name_str, canonical)) {
+      return true
+    }
     at = end + 2
   }
   return false

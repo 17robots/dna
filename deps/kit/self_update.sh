@@ -18,7 +18,7 @@ done
 [ -w "$D" ] || { echo "no write permission for $D (re-run with sudo)" >&2; exit 1; }
 T=$(mktemp -d)
 trap 'rm -rf "$T"; rm -f "$D"/.*.self-update.$$' EXIT
-curl -fsSL --max-time 300 -o "$T/a.tgz" "$BASE/$A.tar.gz" ||
+curl -fsSL --proto '=https' --proto-redir '=https' --max-time 300 -o "$T/a.tgz" "$BASE/$A.tar.gz" ||
   { echo "download failed: $BASE/$A.tar.gz" >&2; exit 1; }
 if command -v sha256sum >/dev/null 2>&1; then
   GOT=$(sha256sum "$T/a.tgz" | awk '{print $1}')
@@ -26,7 +26,9 @@ else
   GOT=$(shasum -a 256 "$T/a.tgz" | awk '{print $1}')
 fi
 [ "$GOT" = "$WANT" ] || { echo "checksum mismatch: got $GOT want $WANT" >&2; exit 1; }
-tar -xzf "$T/a.tgz" -C "$T"
+tar -tzvf "$T/a.tgz" | awk 'substr($1,1,1) != "-" && substr($1,1,1) != "d" {exit 1}'
+tar -tzf "$T/a.tgz" | awk '/^\// || /(^|\/)\.\.(\/|$)/ {exit 1} {n++; if(n>10000) exit 1}'
+tar -xzf "$T/a.tgz" --no-same-owner --no-same-permissions -C "$T"
 [ -f "$T/$A/bin/$B" ] || { echo "archive has no bin/$B" >&2; exit 1; }
 NEWV=$("$T/$A/bin/$B" version 2>/dev/null | awk '{print $2}')
 NEWV=${NEWV#v}

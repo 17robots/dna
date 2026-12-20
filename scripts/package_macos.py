@@ -144,7 +144,20 @@ def main():
             os.chmod(dest, 0o755)
             inventory.append({'name': name, 'sha256': sha(dest)})
 
-        # Rewrite install names and ad-hoc sign every Mach-O image for Apple Silicon.
+        def otool_rpaths(image_path: Path) -> list[str]:
+            out = subprocess.run(['otool', '-l', str(image_path)], check=True, text=True, capture_output=True).stdout
+            found = []
+            lines = out.splitlines()
+            for idx, line in enumerate(lines):
+                if line.strip() == 'cmd LC_RPATH':
+                    for follow in lines[idx + 1:idx + 5]:
+                        stripped = follow.strip()
+                        if stripped.startswith('path '):
+                            found.append(stripped[5:].split(' (offset', 1)[0])
+                            break
+            return found
+
+        # Rewrite install names, strip absolute build/Homebrew LC_RPATHs, and ad-hoc sign.
         machos = [cocoa, lang_helper, *(tree / 'lib' / name for name in sorted(libraries))]
         for image in machos:
             if image.suffix == '.dylib':
@@ -155,12 +168,13 @@ def main():
                 leaf = Path(dep).name
                 if leaf in libraries and dep != f'@rpath/{leaf}':
                     run(['install_name_tool', '-change', dep, f'@rpath/{leaf}', image])
-            if image.parent == tree / 'bin':
-                subprocess.run(['install_name_tool', '-add_rpath', '@executable_path/../lib', str(image)],
-                               capture_output=True)
-            else:
-                subprocess.run(['install_name_tool', '-add_rpath', '@loader_path', str(image)],
-                               capture_output=True)
+            desired_rpath = '@executable_path/../lib' if image.parent == tree / 'bin' else '@loader_path'
+            existing_rpaths = otool_rpaths(image)
+            for rpath in existing_rpaths:
+                if rpath != desired_rpath:
+                    run(['install_name_tool', '-delete_rpath', rpath, image])
+            if desired_rpath not in existing_rpaths:
+                run(['install_name_tool', '-add_rpath', desired_rpath, image])
             run(['codesign', '--force', '--sign', '-', image])
 
         launcher = tree / 'dna'

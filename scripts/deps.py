@@ -149,7 +149,7 @@ def main():
     shutil.copyfile(ROOT / 'languages/registry.dcf', DEPS / 'install/share/dna/languages.dcf')
     shutil.copytree(ROOT / 'languages/queries', DEPS / 'install/share/dna/queries', dirs_exist_ok=True)
     run([sys.executable, ROOT / 'scripts/compile.py', compiler, 'build', ROOT / 'installer',
-         '--debug', '--output', DEPS / 'install/bin/dna-language', '--link', destination,
+         '--release', '--output', DEPS / 'install/bin/dna-language', '--link', destination,
          '--link', runpath(), '--link', hide_runtime()], env=environment)
     print('Built native support, terminal archive, window bridge and language installer.')
 

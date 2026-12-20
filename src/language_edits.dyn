@@ -166,15 +166,8 @@ fn lsp_prepare_edit_mode(app: *App, edit: *const json.Value, direct: bool, comma
   valid: bool = true
   has_changes := json.is_object(changes)
   has_documents := json.is_array(documents)
-  if has_changes && has_documents {
-    valid = false
-  } else if has_changes {
-    item := changes.first
-    for item != nil && valid {
-      valid = lsp_edit_file(app, item.key, item, nil)
-      item = item.next
-    }
-  } else if has_documents {
+  // Per LSP 3.16+, clients advertising documentChanges prefer it when both are sent.
+  if has_documents {
     document_item := documents.first
     for document_item != nil && valid {
       document := json.object_get(document_item, "textDocument")
@@ -184,6 +177,12 @@ fn lsp_prepare_edit_mode(app: *App, edit: *const json.Value, direct: bool, comma
       }
       valid = lsp_edit_file(app, json_text(document, "uri"), json.object_get(document_item, "edits"), json.object_get(document, "version"))
       document_item = document_item.next
+    }
+  } else if has_changes {
+    item := changes.first
+    for item != nil && valid {
+      valid = lsp_edit_file(app, item.key, item, nil)
+      item = item.next
     }
   } else {
     valid = false
@@ -245,6 +244,7 @@ fn lsp_apply(app: *App) {
     if item.slot < app.documents.slots.len {
       slot := app.documents.slots[item.slot]
       if slot.document == nil || slot.identity != item.identity || slot.document.revision != item.revision {
+        lsp_edits_release(app)
         notice(app, "Buffer changed after preview. Nothing applied.")
         return
       }
@@ -252,6 +252,7 @@ fn lsp_apply(app: *App) {
       // A newly opened buffer must not be silently bypassed by the edit plan.
       for candidate in app.documents.slots {
         if candidate.document != nil && buffer.equal(files.name(&candidate.file), item.path[..item.length]) {
+          lsp_edits_release(app)
           notice(app, "Target opened after preview. Request the edit again.")
           return
         }
@@ -261,6 +262,7 @@ fn lsp_apply(app: *App) {
       same := (info.mode & 61440) == 32768 && read.valid && buffer.equal(read.data, item.before)
       files.release_text(&read)
       if !same {
+        lsp_edits_release(app)
         notice(app, "File changed after preview. Nothing applied.")
         return
       }
@@ -326,12 +328,6 @@ fn lsp_completion(app: *App, item: *const json.Value) {
   snippet := lsp.Snippet{}
   insertion_start := state.position
   region {
-    capacity := (buffer.Capacity + 1) * 6
-    message := #alloc([]u8, capacity)
-    encoded := #alloc([]u8, capacity)
-    used := copy_text(message, "{\"changes\":{")
-    lsp_document_uri(message, &used, files.name(&slot.file))
-    add_text(message, &used, ":[")
     edit := json.object_get(item, "textEdit")
     content := json_text(item, "insertText")
     if content.len == 0 {
@@ -340,8 +336,15 @@ fn lsp_completion(app: *App, item: *const json.Value) {
     if json.is_object(edit) {
       content = json_text(edit, "newText")
     }
+    if content.len > buffer.Capacity {
+      notice(app, "Completion exceeds message capacity.")
+      return
+    }
     if format.value == 2 {
-      plain := #alloc([]u8, buffer.Capacity + 1)
+      plain := #try_alloc([]u8, content.len + 64) catch {
+        notice(app, "Not enough memory to apply completion.")
+        return
+      }
       snippet = lsp.parse_snippet(#cast(str, content), plain)
       if !snippet.valid {
         notice(app, "Completion uses unsupported snippet variables, choices, or transforms; buffer unchanged.")
@@ -349,13 +352,52 @@ fn lsp_completion(app: *App, item: *const json.Value) {
       }
       content = plain[..snippet.length]
     }
+    uri_budget := files.name(&slot.file).len * 6 + 128
+    max_piece := content.len * 6 + 512
+    total_budget := uri_budget + max_piece + 1024
+    additional_scan := json.object_get(item, "additionalTextEdits")
+    if json.is_array(additional_scan) {
+      extra_scan := additional_scan.first
+      for extra_scan != nil {
+        extra_text := json_text(extra_scan, "newText")
+        piece_need := extra_text.len * 6 + 512
+        if piece_need > max_piece {
+          max_piece = piece_need
+        }
+        total_budget += piece_need
+        if total_budget > (buffer.Capacity + 1) * 6 {
+          notice(app, "Completion exceeds message capacity.")
+          return
+        }
+        extra_scan = extra_scan.next
+      }
+    }
+    capacity := total_budget
+    if capacity < 4096 {
+      capacity = 4096
+    }
+    encoded_cap := max_piece
+    if encoded_cap < 4096 {
+      encoded_cap = 4096
+    }
+    message := #try_alloc([]u8, capacity) catch {
+      notice(app, "Not enough memory to apply completion.")
+      return
+    }
+    encoded := #try_alloc([]u8, encoded_cap) catch {
+      notice(app, "Not enough memory to apply completion.")
+      return
+    }
+    used := copy_text(message, "{\"changes\":{")
+    lsp_document_uri(message, &used, files.name(&slot.file))
+    add_text(message, &used, ":[")
     if json.is_object(edit) {
       range := json.object_get(edit, "range")
       if json.is_missing(range) {
         range = json.object_get(edit, "replace")
       }
       start := lsp_document_offset(slot.document, json.object_get(range, "start"))
-      finish := lsp_document_offset(slot.document, json.object_get(range, "end"))
+      finish := completion_end_offset(slot.document, state, json.object_get(range, "end"))
       if !start.valid || !finish.valid || start.value > finish.value {
         notice(app, "Invalid completion range.")
         return
@@ -364,7 +406,7 @@ fn lsp_completion(app: *App, item: *const json.Value) {
       add_text(message, &used, "{\"range\":{\"start\":")
       lsp_position(message, &used, lsp_document_position(slot.document, start.value))
       add_text(message, &used, ",\"end\":")
-      lsp_position(message, &used, lsp_document_position(slot.document, completion_shift(state, finish.value)))
+      lsp_position(message, &used, lsp_document_position(slot.document, finish.value))
       add_text(message, &used, "},\"newText\":")
       add_text(message, &used, lsp_json_string(encoded, content))
       add_text(message, &used, "}")

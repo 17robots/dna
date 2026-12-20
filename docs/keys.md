@@ -186,9 +186,9 @@ line/column, and selected codepoints. Palette commands independently toggle line
 numbers, relative numbering, the status line, and current-line highlighting.
 
 In prompts, type and press Enter; Backspace edits the query. The command palette
-is a compact panel near the bottom with up to four visible results. It filters
+is a compact panel near the top with up to twelve visible results. It filters
 case-insensitively, prioritizes prefixes, and caches unchanged queries/text layouts;
-arrows select a command. Document search accepts case-sensitive regular expressions and wraps. Insert-mode Tab inserts four spaces.
+arrows select a command. Document search accepts regular expressions and wraps. Insert-mode Tab inserts `indent_width` spaces (or a tab when `insert_tabs = true`).
 
 In the `:` command palette, Up/Down recalls the last 32 submitted commands
 and restores the current draft when returning to the newest entry. Ctrl-n/p
@@ -237,9 +237,10 @@ code next to a comment is never folded into it. `m{A-Z}` sets a file mark;
 `'{A-Z}` and `` `{A-Z} `` open its file and jump there. `:marks` lists the
 buffer's marks and the file marks. An unset mark reports `E20: Mark not set`.
 
-Not yet: `=`, sentence and tag objects, `gJ` (joins with spaces like `J`),
-`:earlier`/`:later`, and capture groups in `:s` (patterns are PCRE, so write
-`a|b`, not `a\|b`). Ctrl-x closes the buffer only in the Helix keymap.
+Not yet: `=`, sentence and tag objects, and `:earlier`/`:later`. `:s` uses Vim
+regex syntax (`\|` or `\v` for alternation) with `\0`–`\9` capture groups and
+`\u`/`\U`/`\l`/`\L` case modifiers; `gJ` joins without adding spaces. Ctrl-x
+closes the buffer only in the Helix keymap.
 
 `:[range]sort[!] [i] [n] [u]` sorts whole lines in either keymap; without a
 range it sorts the file. `!` reverses, `i` ignores case, `n` compares the first

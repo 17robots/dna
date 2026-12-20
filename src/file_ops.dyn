@@ -120,13 +120,16 @@ fn file_op_follow(app: *App, source: []const u8, destination: []const u8) {
   }
   app.view.revision += 1
 }
-// mkdir -p for every folder above `path` (and `path` itself when `last`).
+// mkdir -p for every folder above `path` (and `path` itself when `last`), refusing symlinks.
 fn file_op_make_parents(path: []const u8, last: bool) bool {
   at: usize = 1
+  if path.len >= 3 && path[1] == ':' && (path[2] == '/' || path[2] == '\\') {
+    at = 3
+  }
   for at <= path.len {
     if at == path.len || path[at] == '/' {
       if at < path.len || last {
-        info := fs.metadata(#cast(str, path[..at])) catch fs.Metadata{}
+        info := fs.link_metadata(#cast(str, path[..at])) catch fs.Metadata{}
         if info.mode == 0 {
           fs.make_directory_exclusive(#cast(str, path[..at]), 493) catch { return false }
         } else if (info.mode & 61440) != 16384 { return false }
@@ -181,16 +184,32 @@ fn file_op_copy(source: []const u8, destination: []const u8, depth: usize) bool 
 fn file_op_copy_file(source: []const u8, destination: []const u8) bool {
   input := dna_fs.open_no_follow(source) catch { return false }
   defer fs.close(&input)
-  output := fs.create_exclusive(#cast(str, destination)) catch { return false }
-  defer fs.close(&output)
+  in_info := fs.file_metadata(&input) catch { return false }
+  if (in_info.mode & 61440) != 32768 { return false }
+  output := fs.create_private(#cast(str, destination)) catch { return false }
+  ok := true
   chunk: [65536]u8
   for {
-    read := fs.read(&input, chunk[..]) catch { return false }
+    read := fs.read(&input, chunk[..]) catch {
+      ok = false
+      break
+    }
     if read == 0 { break }
-    fs.write(&output, chunk[..read]) catch { return false }
+    fs.write(&output, chunk[..read]) catch {
+      ok = false
+      break
+    }
   }
-  fs.preserve_permissions(&output, #cast(str, source)) catch { return false }
-  return true
+  if ok {
+    fs.preserve_permissions(&output, #cast(str, source)) catch {
+      ok = false
+    }
+  }
+  fs.close(&output)
+  if !ok {
+    _ = fs.remove(#cast(str, destination)) catch {}
+  }
+  return ok
 }
 // Enter in the prompt: apply the typed path.
 fn file_op_submit(app: *App) {
@@ -324,7 +343,7 @@ fn directory_file_op(app: *App, kind: FileOpKind) {
   source_length: usize = 0
   if app.directory_state.selected < app.directory_state.count {
     entry := &app.directory_state.entries[app.directory_state.selected]
-    source_length = copy_text(source[..4000], joined(app, entry.name[..entry.length], source[..]))
+    source_length = joined(app, entry.name[..entry.length], source[..4000]).len
   }
   file_op_begin(app, kind, base, source[..source_length])
   // action() clears the panel first; these always return to the directory.

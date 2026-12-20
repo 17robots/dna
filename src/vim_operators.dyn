@@ -236,46 +236,79 @@ fn vim_operate(app: *App, operator: u32, low: usize, end: usize, linewise: bool,
 // gq: rewrap the lines first..last (positions) to VimFormatWidth columns.
 // Blank lines separate paragraphs. Each paragraph keeps its first line's
 // indentation and comment leader ("// ", "# ", ...) on every line.
+fn vim_format_codepoints(text: []const u8) usize {
+  n: usize = 0
+  for byte in text {
+    if (byte & 192) != 128 {
+      n += 1
+    }
+  }
+  return n
+}
 const VimFormatWidth: usize = 79
 fn vim_format_lines(app: *App, first: usize, last: usize) {
   doc := vim_doc(app)
   low := buffer.line_start(doc, first)
   high := vim_text_end(doc, last)
-  if high <= low { return }
+  if high <= low || high - low > buffer.Capacity { return }
   used: usize = 0
+  overflow := false
   region {
     source := #alloc([]u8, high - low)
     buffer.copy_range(doc, low, high, source)
-    output := #alloc([]u8, (high - low) * 2 + 4096)
+    out_cap := (high - low) * 2 + 4096
+    if out_cap > buffer.Capacity + 1 {
+      out_cap = buffer.Capacity + 1
+    }
+    output := #try_alloc([]u8, out_cap) catch {
+      status_error(app, "Not enough memory to format lines.")
+      return
+    }
     leader := comment_token(app)
     at: usize = 0
-    for at < source.len {
+    for at < source.len && !overflow {
       // One paragraph: consecutive non-blank lines with the first line's prefix.
       line_end := at
       for line_end < source.len && source[line_end] != 10 {
         line_end += 1
       }
-      if vim_format_blank(source[at..line_end]) {
-        add_text(output, &used, source[at..line_end])
+      raw_line := source[at..line_end]
+      trimmed_end := raw_line.len
+      if trimmed_end > 0 && raw_line[trimmed_end - 1] == 13 {
+        trimmed_end -= 1
+      }
+      first_line := raw_line[..trimmed_end]
+      first_prefix := vim_format_prefix(first_line, leader)
+      prefix_only := first_prefix >= first_line.len
+      if vim_format_blank(first_line) || prefix_only {
+        if used + raw_line.len + 2 >= output.len {
+          overflow = true
+          break
+        }
+        add_text(output, &used, raw_line)
         if line_end < source.len {
           add_text(output, &used, "\n")
         }
         at = line_end + 1
         continue
       }
-      prefix_length := vim_format_prefix(source[at..line_end], leader)
+      prefix_length := first_prefix
       prefix: [256]u8
       if prefix_length > 255 {
         prefix_length = 255
       }
-      _ = copy_text(prefix[..], source[at..at + prefix_length])
+      _ = copy_text(prefix[..], first_line[..prefix_length])
+      prefix_cols := vim_format_codepoints(prefix[..prefix_length])
       column: usize = 0
-      for at < source.len {
+      for at < source.len && !overflow {
         line_end = at
         for line_end < source.len && source[line_end] != 10 {
           line_end += 1
         }
         line := source[at..line_end]
+        if line.len > 0 && line[line.len - 1] == 13 {
+          line = line[..line.len - 1]
+        }
         if vim_format_blank(line) { break }
         // A different indentation or comment leader starts a new paragraph,
         // so code is never folded into a comment or the reverse.
@@ -283,35 +316,62 @@ fn vim_format_lines(app: *App, first: usize, last: usize) {
           break
         }
         word := vim_format_prefix(line, leader)
+        if word >= line.len { break }
         for word < line.len {
-          for word < line.len && (line[word] == ' ' || line[word] == 9) {
+          for word < line.len && (line[word] == ' ' || line[word] == 9 || line[word] == 13) {
             word += 1
           }
           word_end := word
-          for word_end < line.len && line[word_end] != ' ' && line[word_end] != 9 {
+          for word_end < line.len && line[word_end] != ' ' && line[word_end] != 9 && line[word_end] != 13 {
             word_end += 1
           }
           if word_end == word { break }
-          if column > 0 && column + 1 + (word_end - word) > VimFormatWidth {
+          word_cols := vim_format_codepoints(line[word..word_end])
+          if column > 0 && column + 1 + word_cols > VimFormatWidth {
+            if used + 2 >= output.len {
+              overflow = true
+              break
+            }
             add_text(output, &used, "\n")
             column = 0
           }
           if column == 0 {
+            if used + prefix_length + 1 >= output.len {
+              overflow = true
+              break
+            }
             add_text(output, &used, prefix[..prefix_length])
-            column = prefix_length
+            column = prefix_cols
           } else {
+            if used + 2 >= output.len {
+              overflow = true
+              break
+            }
             add_text(output, &used, " ")
             column += 1
           }
+          if used + (word_end - word) + 1 >= output.len {
+            overflow = true
+            break
+          }
           add_text(output, &used, line[word..word_end])
-          column += word_end - word
+          column += word_cols
           word = word_end
         }
         at = line_end + 1
       }
+      if overflow { break }
       if at <= source.len {
+        if used + 2 >= output.len {
+          overflow = true
+          break
+        }
         add_text(output, &used, "\n")
       }
+    }
+    if overflow {
+      status_error(app, "Formatted text exceeds buffer capacity.")
+      return
     }
     // The text ends where the range did: drop a newline added after the last line.
     if used > 0 && output[used - 1] == 10 && source[source.len - 1] != 10 {
@@ -370,10 +430,15 @@ fn vim_put(app: *App, after: bool, count: usize) {
     vim_register_done(app)
     if fetched.text.len == 0 { return }
     body := fetched.text
-    size := body.len * count
+    per_copy := body.len
     if fetched.linewise && body[body.len - 1] != 10 {
-      size += count
+      per_copy += 1
     }
+    if per_copy == 0 || count > buffer.Capacity / per_copy {
+      status_error(app, "Paste exceeds buffer capacity.")
+      return
+    }
+    size := per_copy * count
     storage := #alloc([]u8, size + 2)
     used: usize = 0
     for copy in 0..count {
@@ -687,6 +752,10 @@ fn vim_insert_finish(app: *App) {
   piece := typed
   if vim_state(app).insert_lines {
     piece = typed + 1
+  }
+  if piece == 0 || count - 1 > buffer.Capacity / piece {
+    status_error(app, "Repeated insert exceeds buffer capacity.")
+    return
   }
   region {
     payload := #alloc([]u8, piece * (count - 1) + 1)

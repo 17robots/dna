@@ -122,7 +122,7 @@ fn lsp_request(app: *App, kind: LspRequest, argument: []const u8) {
     lsp_document_uri(message[..], &used, files.name(app.documents.file))
     if kind == .DocumentSymbol {
       add_text(message[..], &used, "}}}")
-      _ = lsp_send(app, index, message[..used])
+      if !lsp_send(app, index, message[..used]) { return }
       app.prompt_state.panel = .None
       lsp_note(app, "Language request pending…")
       return
@@ -195,7 +195,7 @@ fn lsp_request(app: *App, kind: LspRequest, argument: []const u8) {
       add_text(message[..], &used, lsp_json_string(escaped[..], argument))
     }
     add_text(message[..], &used, "}}")
-    _ = lsp_send(app, index, message[..used])
+    if !lsp_send(app, index, message[..used]) { return }
   }
   // Keep locally filtered completions visible while their replacement arrives.
   // Closing here also restarts the popup animation on every typing pause.
@@ -431,8 +431,8 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
         direct := app.lsp.pending != 0 && app.lsp.kind == .ExecuteCommand && app.lsp.server == index
         lsp_prepare_edit_mode(app, json.object_get(params, "edit"), direct, nil, index, encoded_reply)
         render_request(app, RenderLsp)
-        // Either applied directly (which already sent the reply) or opened the preview modal.
-        if app.prompt_state.panel == .LspEdit || app.prompt_state.panel == .None { return false }
+        // Either applied/rejected directly (which already sent the reply) or opened the preview modal.
+        if app.prompt_state.panel == .LspEdit || app.prompt_state.panel == .None || direct { return false }
       }
     }
     if !json.is_missing(json.object_get(root, "id")) {
@@ -520,15 +520,33 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
   }
   if app.lsp.inlay_pending != 0 && id.value == app.lsp.inlay_pending && index == app.lsp.inlay_server {
     app.lsp.inlay_pending = 0
-    if json.is_missing(json.object_get(root, "error")) {
+    err_obj := json.object_get(root, "error")
+    if json.is_missing(err_obj) {
       inlay_hints_handle_response(app, result)
+    } else {
+      code := lsp.number(json.object_get(err_obj, "code"))
+      if code.valid && (code.value == #cast(usize, -32801) || code.value == #cast(usize, -32802)) && app.lsp.inlay_slot < app.documents.slots.len {
+        target_slot := app.documents.slots[app.lsp.inlay_slot]
+        if target_slot.identity == app.lsp.inlay_identity && target_slot.inlay_hints != nil {
+          target_slot.inlay_hints.requested_revision = ~#cast(u64, 0)
+        }
+      }
     }
     return false
   }
   if app.lsp.semantic_pending != 0 && id.value == app.lsp.semantic_pending && index == app.lsp.semantic_server {
     app.lsp.semantic_pending = 0
-    if json.is_missing(json.object_get(root, "error")) {
+    err_obj := json.object_get(root, "error")
+    if json.is_missing(err_obj) {
       semantic_tokens_handle_response(app, index, result)
+    } else {
+      code := lsp.number(json.object_get(err_obj, "code"))
+      if code.valid && (code.value == #cast(usize, -32801) || code.value == #cast(usize, -32802)) && app.lsp.semantic_slot < app.documents.slots.len {
+        target_slot := app.documents.slots[app.lsp.semantic_slot]
+        if target_slot.identity == app.lsp.semantic_identity && target_slot.semantic_tokens != nil {
+          target_slot.semantic_tokens.requested_revision = ~#cast(u64, 0)
+        }
+      }
     }
     return false
   }
@@ -783,7 +801,14 @@ fn lsp_tick(app: *App) bool {
     }
     index += 1
   }
-  if app.lsp.pending != 0 && platform.ticks() >= app.lsp.deadline {
+  now_tick := platform.ticks()
+  if app.lsp.inlay_pending != 0 && now_tick >= app.lsp.inlay_deadline {
+    app.lsp.inlay_pending = 0
+  }
+  if app.lsp.semantic_pending != 0 && now_tick >= app.lsp.semantic_deadline {
+    app.lsp.semantic_pending = 0
+  }
+  if app.lsp.pending != 0 && now_tick >= app.lsp.deadline {
     app.lsp.pending = 0
     if app.lsp.kind == .Formatting && app.formatting.lsp_save {
       format_lsp_save_finish(app)

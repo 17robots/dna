@@ -249,28 +249,50 @@ pub fn dna_terminal_needs_poll(t: *Terminal) i32 {
   return 0
 }
 
+fn terminal_decode_utf8(raw: []const u8, index: *usize) u32 {
+  b0 := #cast(u32, raw[index.*])
+  index.* += 1
+  if b0 < 128 { return b0 }
+  extra: usize = 0
+  min_cp: u32 = 0
+  cp: u32 = 0
+  if b0 >= 194 && b0 <= 223 {
+    extra = 1
+    min_cp = 128
+    cp = b0 & 31
+  } else if b0 >= 224 && b0 <= 239 {
+    extra = 2
+    min_cp = 2048
+    cp = b0 & 15
+  } else if b0 >= 240 && b0 <= 244 {
+    extra = 3
+    min_cp = 65536
+    cp = b0 & 7
+  } else {
+    return 65533
+  }
+  if index.* + extra > raw.len {
+    index.* = raw.len
+    return 65533
+  }
+  for part in 0..extra {
+    cont := #cast(u32, raw[index.* + part])
+    if (cont & 192) != 128 {
+      index.* += part
+      return 65533
+    }
+    cp = (cp << 6) | (cont & 63)
+  }
+  index.* += extra
+  if cp < min_cp || cp > 1114111 || (cp >= 55296 && cp <= 57343) { return 65533 }
+  return cp
+}
 pub fn dna_terminal_text(t: *Terminal, text: *const u8, length: usize) {
   t.scroll = 0
+  raw := #slice(text, length)
   index: usize = 0
   for index < length {
-    cp := #cast(u32, #slice(text, length)[index])
-    index += 1
-    extra: u32 = 0
-    if cp >= 240 {
-      extra = 3
-    } else if cp >= 224 {
-      extra = 2
-    } else if cp >= 192 {
-      extra = 1
-    }
-    if extra > 0 {
-      cp &= (#cast(u32, 1) << (6 - extra)) - 1
-    }
-    for part in 0..extra {
-      if index >= length { break }
-      cp = (cp << 6) | (#slice(text, length)[index] & 63)
-      index += 1
-    }
+    cp := terminal_decode_utf8(raw, &index)
     term_unicode(t.vt, cp, 0)
   }
   terminal_flush(t)
@@ -557,20 +579,16 @@ pub fn dna_terminal_mouse(t: *Terminal, x: f32, y: f32, dragging: i32) {
 }
 pub fn dna_terminal_paste(t: *Terminal, text: *const u8, length: usize) {
   if t == nil || text == nil || length == 0 { return }
+  t.scroll = 0
   term_paste_start(t.vt)
   raw := #slice(text, length)
-  // Strip ESC (0x1B) so pasted text cannot break out of bracketed paste mode.
-  start: usize = 0
-  for i in 0..raw.len {
-    if raw[i] == 27 {
-      if i > start {
-        dna_terminal_text(t, &raw[start], i - start)
-      }
-      start = i + 1
-    }
-  }
-  if start < raw.len {
-    dna_terminal_text(t, &raw[start], raw.len - start)
+  // Decode strictly and strip ESC (U+001B) and C1 CSI (U+009B) so pasted text
+  // (including overlong UTF-8 sequences) cannot break out of bracketed paste.
+  index: usize = 0
+  for index < raw.len {
+    cp := terminal_decode_utf8(raw, &index)
+    if cp == 27 || cp == 155 { continue }
+    term_unicode(t.vt, cp, 0)
   }
   term_paste_end(t.vt)
   terminal_flush(t)
