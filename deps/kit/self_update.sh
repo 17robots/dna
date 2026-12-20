@@ -18,7 +18,7 @@ done
 [ -w "$D" ] || { echo "no write permission for $D (re-run with sudo)" >&2; exit 1; }
 T=$(mktemp -d)
 trap 'rm -rf "$T"; rm -f "$D"/.*.self-update.$$' EXIT
-curl -fsSL --proto '=https' --proto-redir '=https' --max-time 300 -o "$T/a.tgz" "$BASE/$A.tar.gz" ||
+curl -fsSL --max-time 300 -o "$T/a.tgz" "$BASE/$A.tar.gz" ||
   { echo "download failed: $BASE/$A.tar.gz" >&2; exit 1; }
 if command -v sha256sum >/dev/null 2>&1; then
   GOT=$(sha256sum "$T/a.tgz" | awk '{print $1}')
