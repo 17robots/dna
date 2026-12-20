@@ -254,6 +254,7 @@ fn find_window_options(pattern: *Pattern, text: []const u8, offset: usize, optio
 // match that could run past a window's end; that window grows and retries.
 const SearchWindow: usize = 1048576
 const SearchLookback: usize = 4096
+const SearchWindowCacheCap: usize = SearchWindow + SearchLookback + 64
 const SearchWindowLimit: usize = 67108864
 struct SearchWindowOwner { mem: region, bytes: []u8 }
 search_window_owner: *SearchWindowOwner = nil
@@ -282,7 +283,7 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
     bytes: []u8
     in box {
       owner = #alloc(SearchWindowOwner)
-      bytes = #alloc([]u8, SearchWindowLimit)
+      bytes = #alloc([]u8, SearchWindowCacheCap)
     }
     owner.mem = #take(&box)
     owner.bytes = bytes
@@ -302,6 +303,41 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
       high = buffer.boundary(doc, at + size)
       if high <= at {
         high = doc.length
+      }
+    }
+    span := high - low
+    if span > search_window_bytes.len {
+      // Rare oversized partial match: allocate a transient window for this retry
+      // so the process never retains a permanent 64 MiB buffer.
+      region {
+        wide := #try_alloc([]u8, span) catch {
+          return .{ error: true }
+        }
+        buffer.copy_range(doc, low, high, wide)
+        compiled.base = low
+        if high == doc.length {
+          found := find_options(compiled, wide, at - low, Checked)
+          if found.found {
+            found.start += low
+            found.end += low
+          }
+          return found
+        }
+        window := find_window_options(compiled, wide, at - low, Checked)
+        if window.error { return .{ error: true } }
+        if window.found { return .{ found: true, start: low + window.start, end: low + window.end } }
+        if window.partial {
+          at = low + window.start
+          if size * 2 + SearchLookback > SearchWindowLimit {
+            compiled.base = 0
+            return find_options(compiled, buffer.all(doc), offset, Checked)
+          }
+          size *= 2
+          continue
+        }
+        at = high
+        size = SearchWindow
+        continue
       }
     }
     // Repeated searches (backward search walks every match) reuse the copy.

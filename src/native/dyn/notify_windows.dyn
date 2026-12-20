@@ -9,12 +9,13 @@ notify_registry: NativeMutex = NativeMutex{}
 notify_running: bool = false
 notify_thread: rawptr = nil
 notify_stop_event: rawptr = nil
+notify_wake_event: rawptr = nil
 use notify_loader "std/dynlib"
 use "core/io"
 struct WindowsNotifyAPI {
   create: fn(rawptr, i32, i32, *const u16) rawptr,
   set: fn(rawptr) i32,
-  wait: fn(rawptr, u32) u32,
+  wait_multi: fn(u32, *const rawptr, i32, u32) u32,
   close: fn(rawptr) i32,
 }
 notify_api: WindowsNotifyAPI
@@ -35,15 +36,17 @@ fn notify_prepare() {
     }
     notify_api.create = #cast(fn(rawptr, i32, i32, *const u16) rawptr, notify_symbol(library, "CreateEventW"))
     notify_api.set = #cast(fn(rawptr) i32, notify_symbol(library, "SetEvent"))
-    notify_api.wait = #cast(fn(rawptr, u32) u32, notify_symbol(library, "WaitForSingleObject"))
+    notify_api.wait_multi = #cast(fn(u32, *const rawptr, i32, u32) u32, notify_symbol(library, "WaitForMultipleObjects"))
     notify_api.close = #cast(fn(rawptr) i32, notify_symbol(library, "CloseHandle"))
     sync.once_complete(&notify_api_once)
   }
 }
 
 fn notify_worker(context: rawptr) i32 {
-  for notify_api.wait(notify_stop_event, 10) == 258 {
+  events_pair: [2]rawptr = [notify_stop_event, notify_wake_event]
+  for {
     delivered := false
+    has_armed := false
     sync.lock(&notify_registry)
     watch := notify_watches
     for watch != nil {
@@ -56,6 +59,8 @@ fn notify_worker(context: rawptr) i32 {
         if proc_poll(&descriptor, 1, 0) > 0 && descriptor.returned != 0 {
           watch.armed = false
           delivered = true
+        } else {
+          has_armed = true
         }
       }
       watch = watch.next
@@ -64,6 +69,12 @@ fn notify_worker(context: rawptr) i32 {
     if delivered {
       dna_notify()
     }
+    // Block indefinitely with zero idle wakeups when no watches are armed;
+    // poll at 10 ms only while at least one watch is actively armed.
+    timeout: u32 = if has_armed { 10 } else { 0xFFFFFFFF }
+    wait_res := notify_api.wait_multi(2, &events_pair[0], 0, timeout)
+    if wait_res == 0 { break }
+    if wait_res != 1 && wait_res != 258 { break }
   }
   return 0
 }
@@ -78,9 +89,17 @@ pub fn dna_notify_start() i32 {
   if notify_running { return 0 }
   notify_stop_event = notify_api.create(nil, 1, 0, nil)
   if notify_stop_event == nil { return 0 }
+  notify_wake_event = notify_api.create(nil, 0, 0, nil)
+  if notify_wake_event == nil {
+    _ = notify_api.close(notify_stop_event)
+    notify_stop_event = nil
+    return 0
+  }
   notify_thread = dna_thread_create(notify_worker, nil)
   if notify_thread == nil {
+    _ = notify_api.close(notify_wake_event)
     _ = notify_api.close(notify_stop_event)
+    notify_wake_event = nil
     notify_stop_event = nil
     return 0
   }
@@ -101,7 +120,9 @@ pub fn dna_notify_stop() {
   dna_thread_join(worker, nil)
   sync.lock(&notify_registry)
   defer sync.unlock(&notify_registry)
+  _ = notify_api.close(notify_wake_event)
   _ = notify_api.close(notify_stop_event)
+  notify_wake_event = nil
   notify_stop_event = nil
   notify_thread = nil
   notify_running = false
@@ -124,6 +145,7 @@ pub fn dna_watch(fd: i32, writing: i32) {
     if watch.fd == fd {
       watch.writing = writing
       watch.armed = true
+      _ = notify_api.set(notify_wake_event)
       return
     }
     watch = watch.next
@@ -132,6 +154,7 @@ pub fn dna_watch(fd: i32, writing: i32) {
   if watch != nil {
     watch.* = WindowsWatch{ next: notify_watches, fd: fd, writing: writing, armed: true }
     notify_watches = watch
+    _ = notify_api.set(notify_wake_event)
   }
 }
 pub fn dna_unwatch(fd: i32) {

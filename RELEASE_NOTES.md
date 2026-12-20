@@ -1,3 +1,39 @@
+# DNA 0.1.0-preview.51
+
+Experimental preview built with the published Dyn **0.1.0-preview.85** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.51`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 50
+
+- **Memory & allocation reductions:**
+  - Replaced `256 MiB` upfront allocations in `:s`, `:s///c`, and `"#p`/`".p`
+    register pastes with stack-backed (`4 KiB`) growable / exact-sized buffers
+    (`src/ex_substitute.dyn`, `src/bindings.dyn`).
+  - Reduced the cached regex search window for `>1 MiB` files from a permanent
+    `64 MiB` reservation to `~1 MiB`, using a transient region only for rare
+    oversized partial-match retries (`src/pattern/pattern.dyn`).
+- **GPU, font lookup, search, folding & Windows idle wakeups:**
+  - Upgraded the GPU glyph atlas to `2048×2048` (`4×` texel area, `4096` slots)
+    with reusable `gpu.scratch` sub-uploads (`src/platform/native_present/gpu.dyn`).
+  - Cached monospace font entries in memory so named `dna_match_font` lookups no
+    longer rescan up to 4,096 font files from disk, and replaced `O(N²)` family
+    deduplication with an open-addressed hash table (`src/native/dyn/fonts.dyn`).
+  - Added time budgets to UI-thread `search_update_counts` (`8 ms`) and
+    `fold_all` (`50 ms`), widened `hl_query` to `512 B`, shared the compiled
+    highlight pattern cache with `search_preview`, and eliminated redundant
+    Enter rescans (`src/search.dyn`, `src/folding.dyn`).
+  - Switched Windows `notify_worker` to `WaitForMultipleObjects` with a wake
+    event (`0 Hz` idle wakeups when no watches are armed) and relaxed the
+    `tty_windows` idle resize fallback poll (`src/native/dyn/notify_windows.dyn`,
+    `src/native/dyn/tty_windows.dyn`).
+
+## Verification
+
+- `just fmt-check`, `just check-targets` (all 12 targets), `tests/site.py`,
+  `just test`, and `just smoke`.
+
 # DNA 0.1.0-preview.50
 
 Experimental preview built with the published Dyn **0.1.0-preview.85** compiler,

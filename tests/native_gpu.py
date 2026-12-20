@@ -237,23 +237,25 @@ fn main() {
  check(native_text_cached_bitmap(renderer,2,&mask[0],1,1,2.0,2.0,255,255,255,255),"first identity")
  mask[0]=0
  check(native_text_cached_bitmap(renderer,3,&mask[0],1,1,3.0,2.0,255,255,255,255),"new identity same address")
- for i in 0..2050 {
+ for i in 0..4100 {
   mask[0]=#cast(u8,i%255)
   check(native_text_cached_bitmap(renderer,#cast(u64,10+i),&mask[0],1,1,#cast(f32,i%300),150.0,255,255,255,255),"atlas eviction")
  }
- check(native_gui.gpu.slot_count<=2048 && native_present.gpu_flush(&native_gui.gpu),"bounded atlas")
+ check(native_gui.gpu.slot_count<=4096 && native_present.gpu_flush(&native_gui.gpu),"bounded atlas")
  // Force atlas-space rollover with pending vertices. Earlier glyphs must
  // be submitted before their texels are overwritten by the new generation.
- large:=#alloc([]u8,1024*512)
+ tile_w:=native_gui.gpu.atlas_size
+ tile_h:=native_gui.gpu.atlas_size/2
+ large:=#alloc([]u8,#cast(usize,tile_w*tile_h))
  clear:=Rect{x:250.0,y:150.0,width:3.0,height:1.0}
  check(gui_color(renderer,0,0,0,255) && gui_fill(renderer,&clear),"rollover background")
- check(gui_scale(renderer,1.0/1024.0,1.0/512.0),"rollover scale")
+ check(gui_scale(renderer,1.0/#cast(f32,tile_w),1.0/#cast(f32,tile_h)),"rollover scale")
  for i in 0..3 {
   value:u8=55
   if i==1 {value=111}
   if i==2 {value=199}
   for at in 0..large.len {large[at]=value}
-  check(native_text_cached_bitmap(renderer,#cast(u64,900000+i),&large[0],1024,512,#cast(f32,(250+i)*1024),150.0*512.0,255,255,255,255),"atlas space rollover")
+  check(native_text_cached_bitmap(renderer,#cast(u64,900000+i),&large[0],tile_w,tile_h,#cast(f32,(250+i)*tile_w),150.0*#cast(f32,tile_h),255,255,255,255),"atlas space rollover")
  }
  check(gui_scale(renderer,1.0,1.0),"rollover scale reset")
  snapshot(actual)

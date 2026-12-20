@@ -31,10 +31,12 @@ pub struct Gpu {
   bound_mode: i32,
   bound_width, bound_height: i32,
   bound_clip: ui.Rect,
-  slots: [2048]GlyphSlot,
-  slot_index: [4096]u16,
+  slots: [4096]GlyphSlot,
+  slot_index: [8192]u16,
   slot_count: usize,
+  atlas_size: i32,
   atlas_x, atlas_y, atlas_row: i32,
+  scratch_width, scratch_height: i32,
   failed: bool,
 }
 pub fn gpu_open(gpu: *Gpu) bool {
@@ -73,8 +75,9 @@ pub fn gpu_open(gpu: *Gpu) bool {
   api.vertex_attribute(1, 2, gl.Float, 0, 32, #cast(rawptr, 8))
   api.vertex_attribute(2, 4, gl.Float, 0, 32, #cast(rawptr, 16))
   gpu_unpack(gpu)
+  gpu.atlas_size = if gpu.max_texture >= 2048 { 2048 } else { 1024 }
   gpu_texture_setup(gpu, gpu.atlas)
-  api.tex_image_2d(gl.Texture2d, 0, #cast(i32, gl.R8), 1024, 1024, 0, gl.Red, gl.UnsignedByte, nil)
+  api.tex_image_2d(gl.Texture2d, 0, #cast(i32, gl.R8), gpu.atlas_size, gpu.atlas_size, 0, gl.Red, gl.UnsignedByte, nil)
   // Seed texel (0, 0) with 255 so solid rects and triangles share the glyph
   // atlas batch without switching textures or shaders.
   white_texel: u8 = 255
@@ -82,6 +85,8 @@ pub fn gpu_open(gpu: *Gpu) bool {
   gpu.atlas_x = 2
   gpu.atlas_y = 0
   gpu.atlas_row = 2
+  gpu.scratch_width = 0
+  gpu.scratch_height = 0
   gpu_texture_setup(gpu, gpu.scratch)
   if gpu.vao == 0 || gpu.buffer == 0 || gpu.atlas == 0 || gpu.scratch == 0 || gpu.max_texture < 1024 || !healthy(api) {
     gpu_close(gpu)
@@ -310,11 +315,11 @@ pub fn gpu_upload(gpu: *Gpu, texture: *u32, pixels: *const u8, width, height: i3
   return healthy(&gpu.api)
 }
 fn gpu_atlas_hash(key: u64) usize {
-  return #cast(usize, #wrapping(key ^ (key >> 16) ^ (key >> 32))) & 4095
+  return #cast(usize, #wrapping(key ^ (key >> 16) ^ (key >> 32))) & 8191
 }
 fn gpu_atlas_find(gpu: *const Gpu, key: u64, width, height: i32, out_slot: *GlyphSlot, out_probe: *usize) bool {
   probe := gpu_atlas_hash(key)
-  for _ in 0..4096 {
+  for _ in 0..8192 {
     entry := gpu.slot_index[probe]
     if entry == 0 {
       out_probe.* = probe
@@ -325,7 +330,7 @@ fn gpu_atlas_find(gpu: *const Gpu, key: u64, width, height: i32, out_slot: *Glyp
       out_slot.* = candidate.*
       return true
     }
-    probe = (probe + 1) & 4095
+    probe = (probe + 1) & 8191
   }
   return false
 }
@@ -343,31 +348,61 @@ pub fn gpu_glyph(gpu: *Gpu, key: u64, pixels: *const u8, width, height: i32, bou
   slot := GlyphSlot{}
   probe: usize = 0
   found := key != 0 && gpu_atlas_find(gpu, key, width, height, &slot, &probe)
+  atlas_size := gpu.atlas_size
+  if atlas_size <= 0 {
+    atlas_size = 1024
+  }
   texture := gpu.atlas
-  divisor_x: f32 = 1024.0
-  divisor_y: f32 = 1024.0
+  divisor_x := #cast(f32, atlas_size)
+  divisor_y := #cast(f32, atlas_size)
   if !found {
-    if width > 1024 || height > 1024 || (width > 1022 && height > 1022) || key == 0 {
+    if width > atlas_size || height > atlas_size || (width > atlas_size - 2 && height > atlas_size - 2) || key == 0 {
+      if width > gpu.max_texture || height > gpu.max_texture { return false }
       // Scratch storage is overwritten, so queued users must finish first.
       if !gpu_flush(gpu) { return false }
       gpu_unpack(gpu)
       texture = gpu.scratch
-      divisor_x = #cast(f32, width)
-      divisor_y = #cast(f32, height)
       gpu.api.bind_texture(gl.Texture2d, texture)
       gpu.bound_texture = texture
-      gpu.api.tex_image_2d(gl.Texture2d, 0, #cast(i32, gl.R8), width, height, 0, gl.Red, gl.UnsignedByte, #cast(rawptr, pixels))
+      if width > gpu.scratch_width || height > gpu.scratch_height {
+        next_w := gpu.scratch_width
+        if next_w < 64 {
+          next_w = 64
+        }
+        for next_w < width && next_w < gpu.max_texture {
+          next_w *= 2
+        }
+        if next_w > gpu.max_texture {
+          next_w = gpu.max_texture
+        }
+        next_h := gpu.scratch_height
+        if next_h < 64 {
+          next_h = 64
+        }
+        for next_h < height && next_h < gpu.max_texture {
+          next_h *= 2
+        }
+        if next_h > gpu.max_texture {
+          next_h = gpu.max_texture
+        }
+        gpu.api.tex_image_2d(gl.Texture2d, 0, #cast(i32, gl.R8), next_w, next_h, 0, gl.Red, gl.UnsignedByte, nil)
+        gpu.scratch_width = next_w
+        gpu.scratch_height = next_h
+      }
+      gpu.api.tex_sub_image_2d(gl.Texture2d, 0, 0, 0, width, height, gl.Red, gl.UnsignedByte, #cast(rawptr, pixels))
+      divisor_x = #cast(f32, gpu.scratch_width)
+      divisor_y = #cast(f32, gpu.scratch_height)
     } else {
-      if gpu.atlas_x + width > 1024 {
+      if gpu.atlas_x + width > atlas_size {
         gpu.atlas_y += gpu.atlas_row
         gpu.atlas_x = 0
         gpu.atlas_row = 0
       }
-      if gpu.atlas_y + height > 1024 || gpu.slot_count == gpu.slots.len {
+      if gpu.atlas_y + height > atlas_size || gpu.slot_count == gpu.slots.len {
         // Flush before overwriting texels still referenced by pending vertices.
         if !gpu_flush(gpu) { return false }
         gpu_atlas_reset(gpu)
-        if gpu.atlas_x + width > 1024 {
+        if gpu.atlas_x + width > atlas_size {
           gpu.atlas_y += gpu.atlas_row
           gpu.atlas_x = 0
           gpu.atlas_row = 0

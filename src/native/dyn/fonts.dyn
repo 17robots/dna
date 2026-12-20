@@ -7,7 +7,12 @@ use "core/slice"
 // configuration or registry lookup. Explicit family misses return failure.
 const font_scan_limit: usize = 4096
 
+struct FontCacheOwner {
+  mem: region,
+  entries: []fonts.Entry,
+}
 font_cache_ready: bool = false
+font_cache_owner: *FontCacheOwner = nil
 font_paths_buf: [65536]u8
 font_paths_len: usize = 0
 font_families_buf: [32768]u8
@@ -30,12 +35,24 @@ fn font_entries() []fonts.Entry in region {
 fn font_cache_ensure() {
   if font_cache_ready { return }
   font_cache_ready = true
+  box: region
+  owner: *FontCacheOwner = nil
+  cached: []fonts.Entry
+  in box {
+    owner = #alloc(FontCacheOwner)
+    cached = font_entries()
+  }
+  owner.mem = #take(&box)
+  owner.entries = cached
+  font_cache_owner = owner
   region {
-    entries := font_entries()
+    // 8192-slot open-addressed hash table (0 = empty, slot - 1 = index in cached)
+    // deduplicates font families in O(1) average time instead of O(N^2).
+    buckets := #alloc([]u16, 8192)
     p_used: usize = 0
     f_used: usize = 0
-    for i in 0..entries.len {
-      path_text := entries[i].path
+    for i in 0..cached.len {
+      path_text := cached[i].path
       path_ok := true
       for byte in path_text {
         if byte == 10 || byte == 13 {
@@ -49,7 +66,7 @@ fn font_cache_ensure() {
         font_paths_buf[p_used] = 10
         p_used += 1
       }
-      fam_text := entries[i].family
+      fam_text := cached[i].family
       fam_ok := fam_text.len > 0
       if fam_ok {
         for byte in fam_text {
@@ -60,11 +77,22 @@ fn font_cache_ensure() {
         }
       }
       if fam_ok {
-        for j in 0..i {
-          if entries[j].family == fam_text {
+        h: u64 = 14695981039346656037
+        for byte in fam_text {
+          h = #wrapping((h ^ #cast(u64, byte)) * 1099511628211)
+        }
+        slot := #cast(usize, h) & 8191
+        for _ in 0..8192 {
+          existing := buckets[slot]
+          if existing == 0 {
+            buckets[slot] = #cast(u16, i + 1)
+            break
+          }
+          if cached[existing - 1].family == fam_text {
             fam_ok = false
             break
           }
+          slot = (slot + 1) & 8191
         }
       }
       if fam_ok && font_families_buf.len - f_used >= fam_text.len + 2 {
@@ -76,7 +104,7 @@ fn font_cache_ensure() {
     }
     font_paths_len = p_used
     font_families_len = f_used
-    matched := fonts.monospace(entries)
+    matched := fonts.monospace(cached)
     if matched.path.len > 0 && matched.path.len < font_default_buf.len {
       _ = slice.copy(font_default_buf[..matched.path.len], matched.path)
       font_default_buf[matched.path.len] = 0
@@ -138,20 +166,18 @@ pub fn dna_match_font(family: cstr, output: *u8, capacity: usize) i32 {
   raw := #cast(*const u8, family)
   if raw == nil || raw.* == 0 || output == nil || capacity < 2 { return 0 }
   requested := #slice(raw, string_length(raw))
+  font_cache_ensure()
   if font_generic_monospace(requested) {
-    font_cache_ensure()
     if font_default_len == 0 || font_default_len >= capacity { return 0 }
     _ = slice.copy(#slice(output, font_default_len), font_default_buf[..font_default_len])
     #slice(output, capacity)[font_default_len] = 0
     return 1
   }
-  region {
-    entries := font_entries()
-    matched := fonts.find(entries, #cast(str, requested), 400, false)
-    length := matched.path.len
-    if length == 0 || length >= capacity { return 0 }
-    _ = slice.copy(#slice(output, length), matched.path)
-    #slice(output, capacity)[length] = 0
-    return 1
-  }
+  if font_cache_owner == nil { return 0 }
+  matched := fonts.find(font_cache_owner.entries, #cast(str, requested), 400, false)
+  length := matched.path.len
+  if length == 0 || length >= capacity { return 0 }
+  _ = slice.copy(#slice(output, length), matched.path)
+  #slice(output, capacity)[length] = 0
+  return 1
 }

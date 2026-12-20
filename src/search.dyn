@@ -43,6 +43,7 @@ struct SearchState {
   task: *pattern.SearchTask,
   in_event_batch: bool,
   preview_pending: bool,
+  preview_ran: bool,
   // Match count & viewport highlight state for the active/last search.
   highlight_active: bool,
   match_index: usize,
@@ -53,7 +54,7 @@ struct SearchState {
   match_cursor: usize,
   // Cached compiled highlight & substitute-preview patterns to avoid per-frame PCRE2 compile+JIT+munmap.
   hl_pattern: pattern.Pattern,
-  hl_query: [256]u8,
+  hl_query: [512]u8,
   hl_query_len: usize,
   hl_cached: bool,
   sub_pattern: pattern.Pattern,
@@ -138,11 +139,16 @@ fn search_update_counts(app: *App, doc: *const buffer.Document, compiled: *patte
   state.match_total = 0
   state.match_capped = false
   if doc == nil || doc.length == 0 || doc.length > 1048576 { return }
+  started := platform.ticks()
   current := buffer.start(doc)
   total: usize = 0
   index: usize = 0
   at: usize = 0
   for at <= doc.length {
+    if (total & 15) == 15 && platform.ticks() - started >= 8 {
+      state.match_capped = true
+      break
+    }
     candidate := pattern.find_document(compiled, doc, at)
     if candidate.error || !candidate.found { break }
     total += 1
@@ -474,6 +480,7 @@ fn search_preview_flush(app: *App) {
 }
 fn search_preview(app: *App) {
   app.search_state.preview_pending = false
+  app.search_state.preview_ran = false
   search_restore(app)
   state := &app.search_state
   state.status = .Found
@@ -518,29 +525,42 @@ fn search_preview(app: *App) {
       return
     }
   }
-  compiled := pattern.open(typed)
-  defer pattern.close(&compiled)
-  if !compiled.valid {
+  local_compiled := pattern.Pattern{}
+  use_local := true
+  compiled_ptr: *pattern.Pattern = nil
+  if app.prompt_state.panel == .Search && preview_regex.filter_count == 0 {
+    compiled_ptr = search_highlight_cache(app, typed, &local_compiled, &use_local)
+  } else {
+    local_compiled = pattern.open(typed)
+    compiled_ptr = &local_compiled
+  }
+  defer {
+    if use_local {
+      pattern.close(&local_compiled)
+    }
+  }
+  state.preview_ran = true
+  if !compiled_ptr.valid {
     state.status = .Invalid
-    state.error_offset = compiled.error_offset
+    state.error_offset = compiled_ptr.error_offset
     return
   }
-  callout := SearchCallout{ app: app, doc: state.document, regex: preview_regex, cursor: state.primary.cursor, compiled: &compiled }
+  callout := SearchCallout{ app: app, doc: state.document, regex: preview_regex, cursor: state.primary.cursor, compiled: compiled_ptr }
   if preview_regex.filter_count > 0 {
-    pattern.set_callout(&compiled, search_callout, #cast(rawptr, &callout))
+    pattern.set_callout(compiled_ptr, search_callout, #cast(rawptr, &callout))
   }
   if app.prompt_state.panel == .Search {
-    state.status = search_apply(state.document, &compiled, state.extend, app.input_state.search_backwards)
+    state.status = search_apply(state.document, compiled_ptr, state.extend, app.input_state.search_backwards)
     if state.status == .Found {
       state.highlight_active = true
-      search_update_counts(app, state.document, &compiled)
+      search_update_counts(app, state.document, compiled_ptr)
     } else {
       search_clear_highlights(app)
     }
   } else if app.prompt_state.panel == .Keep || app.prompt_state.panel == .Remove {
-    state.status = filter_selections(state.document, &compiled, app.prompt_state.panel == .Remove)
+    state.status = filter_selections(state.document, compiled_ptr, app.prompt_state.panel == .Remove)
   } else {
-    state.status = select_matches(state.document, &compiled, app.prompt_state.panel == .Split)
+    state.status = select_matches(state.document, compiled_ptr, app.prompt_state.panel == .Split)
   }
 }
 // Apply a finished worker search. Returns true when the view changed.
@@ -557,6 +577,7 @@ fn search_tick(app: *App) bool {
     search_preview(app)
     return true
   }
+  state.preview_ran = true
   if app.prompt_state.panel != .Search {
     state.status = ranges_status
     if ranges_status == .Found {
@@ -588,11 +609,9 @@ fn search_submit(app: *App) {
     pattern.task_wait(app.search_state.task)
   }
   _ = search_tick(app)
-  // An empty preview dismisses immediately; do not repeat an unsuccessful scan.
-  // A large document's preview already ran on the worker; repeating it
-  // would only start another.
-  background := app.search_state.document != nil && app.search_state.document.length >= pattern.BackgroundMinimum
-  if app.prompt_state.length > 0 && (had_pending || (app.search_state.status != .NoMatch && !(background && app.search_state.status == .Found))) {
+  // An empty preview dismisses immediately; do not repeat an already-completed
+  // preview scan (either Found or NoMatch) when Enter confirms the prompt.
+  if app.prompt_state.length > 0 && (had_pending || !app.search_state.preview_ran || (app.search_state.status != .NoMatch && app.search_state.status != .Found)) {
     search_preview(app)
     if app.search_state.task != nil {
       pattern.task_wait(app.search_state.task)

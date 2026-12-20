@@ -1,3 +1,4 @@
+use "core/slice"
 // Ex substitution engine (:s, :&, :~, interactive :s///c confirmation).
 
 // ---------------------------------------------------------------------------
@@ -457,37 +458,63 @@ fn vim_case_region(output: []u8, from: usize, to: usize, one: *u8, all: u8) {
     index += size
   }
 }
+struct VimSubBuf {
+  bytes: []u8,
+  used: usize,
+}
+fn vim_sub_grow(buf: *VimSubBuf, extra: usize) bool in region {
+  if extra > buffer.Capacity || buf.used > buffer.Capacity - extra { return false }
+  need := buf.used + extra
+  if need <= buf.bytes.len { return true }
+  cap := buf.bytes.len
+  if cap < 4096 {
+    cap = 4096
+  }
+  for cap < need {
+    if cap >= buffer.Capacity / 2 {
+      cap = buffer.Capacity
+      break
+    }
+    cap *= 2
+  }
+  next := #try_alloc([]u8, cap) catch { return false }
+  if buf.used > 0 {
+    _ = slice.copy(next[..buf.used], buf.bytes[..buf.used])
+  }
+  buf.bytes = next
+  return true
+}
 // One literal byte. A multi-byte character arrives byte by byte; its case
 // is applied once its last byte is in.
-fn vim_sub_put(output: []u8, used: *usize, byte: u8, one: *u8, all: u8) bool {
-  if used.* + 1 > buffer.Capacity { return false }
-  output[used.*] = byte
-  used.* += 1
+fn vim_sub_put(buf: *VimSubBuf, byte: u8, one: *u8, all: u8) bool in region {
+  if !vim_sub_grow(buf, 1) { return false }
+  buf.bytes[buf.used] = byte
+  buf.used += 1
   if (byte & 192) != 128 && byte < 192 {
-    vim_case_region(output, used.* - 1, used.*, one, all)
+    vim_case_region(buf.bytes, buf.used - 1, buf.used, one, all)
   } else if (byte & 192) == 128 {
     // Find the lead byte; once the character is whole, convert it.
-    lead := used.* - 1
-    for lead > 0 && (output[lead] & 192) == 128 {
+    lead := buf.used - 1
+    for lead > 0 && (buf.bytes[lead] & 192) == 128 {
       lead -= 1
     }
-    if lead + rx_char_size(output[lead]) == used.* {
-      vim_case_region(output, lead, used.*, one, all)
+    if lead + rx_char_size(buf.bytes[lead]) == buf.used {
+      vim_case_region(buf.bytes, lead, buf.used, one, all)
     }
   }
   return true
 }
-fn vim_sub_group(doc: *buffer.Document, job: *VimSub, index: usize, output: []u8, used: *usize, one: *u8, all: u8) bool {
+fn vim_sub_group(doc: *buffer.Document, job: *VimSub, index: usize, buf: *VimSubBuf, one: *u8, all: u8) bool in region {
   group := job.groups[index]
   if !group.found || group.end <= group.start { return true }
   length := group.end - group.start
-  if used.* + length > buffer.Capacity { return false }
-  buffer.copy_range(doc, group.start, group.end, output[used.*..])
-  vim_case_region(output, used.*, used.* + length, one, all)
-  used.* += length
+  if !vim_sub_grow(buf, length) { return false }
+  buffer.copy_range(doc, group.start, group.end, buf.bytes[buf.used..])
+  vim_case_region(buf.bytes, buf.used, buf.used + length, one, all)
+  buf.used += length
   return true
 }
-fn vim_sub_expand(doc: *buffer.Document, job: *VimSub, output: []u8, used: *usize) bool {
+fn vim_sub_expand(doc: *buffer.Document, job: *VimSub, buf: *VimSubBuf) bool in region {
   replacement := job.replacement[..job.replacement_length]
   one: u8 = 0
   all: u8 = 0
@@ -499,9 +526,9 @@ fn vim_sub_expand(doc: *buffer.Document, job: *VimSub, output: []u8, used: *usiz
       escaped := replacement[index + 1]
       index += 2
       if escaped >= '0' && escaped <= '9' {
-        ok = vim_sub_group(doc, job, escaped - '0', output, used, &one, all)
+        ok = vim_sub_group(doc, job, escaped - '0', buf, &one, all)
       } else if escaped == '&' && !job.magic {
-        ok = vim_sub_group(doc, job, 0, output, used, &one, all)
+        ok = vim_sub_group(doc, job, 0, buf, &one, all)
       } else if escaped == 'u' || escaped == 'l' {
         one = escaped
       } else if escaped == 'U' || escaped == 'L' {
@@ -510,21 +537,21 @@ fn vim_sub_expand(doc: *buffer.Document, job: *VimSub, output: []u8, used: *usiz
         all = 0
         one = 0
       } else if escaped == 'r' || escaped == 'n' {
-        ok = vim_sub_put(output, used, 10, &one, all)
+        ok = vim_sub_put(buf, 10, &one, all)
       } else if escaped == 't' {
-        ok = vim_sub_put(output, used, 9, &one, all)
+        ok = vim_sub_put(buf, 9, &one, all)
       } else {
         // \<CR> is a literal carriage return; any other \x is x.
-        ok = vim_sub_put(output, used, escaped, &one, all)
+        ok = vim_sub_put(buf, escaped, &one, all)
       }
     } else {
       index += 1
       if byte == '&' && job.magic {
-        ok = vim_sub_group(doc, job, 0, output, used, &one, all)
+        ok = vim_sub_group(doc, job, 0, buf, &one, all)
       } else if byte == 13 {
-        ok = vim_sub_put(output, used, 10, &one, all)
+        ok = vim_sub_put(buf, 10, &one, all)
       } else {
-        ok = vim_sub_put(output, used, byte, &one, all)
+        ok = vim_sub_put(buf, byte, &one, all)
       }
     }
     if !ok { return false }
@@ -569,9 +596,9 @@ fn vim_sub_not_found(app: *App, job: *VimSub) {
 // stopped on an error.
 fn vim_sub_run(app: *App, doc: *buffer.Document) bool {
   job := &app.vim.ex.job
-  region {
-    output := #alloc([]u8, buffer.Capacity + 1)
-    used: usize = 0
+  stack_buf: [4096]u8
+  region scratch(stack_buf[..]) {
+    buf := VimSubBuf{}
     low := VimRxNone
     copied: usize = 0
     last_new: usize = 0
@@ -588,14 +615,17 @@ fn vim_sub_run(app: *App, doc: *buffer.Document) bool {
           low = found.start
           copied = found.start
         }
-        if used + (found.start - copied) > buffer.Capacity {
-          notice(app, "Substitution exceeds document capacity.")
-          return false
+        gap := found.start - copied
+        if gap > 0 {
+          if !vim_sub_grow(&buf, gap) {
+            notice(app, "Substitution exceeds document capacity.")
+            return false
+          }
+          buffer.copy_range(doc, copied, found.start, buf.bytes[buf.used..])
+          buf.used += gap
         }
-        buffer.copy_range(doc, copied, found.start, output[used..])
-        used += found.start - copied
-        last_new = low + used
-        if !vim_sub_expand(doc, job, output, &used) {
+        last_new = low + buf.used
+        if !vim_sub_expand(doc, job, &buf) {
           notice(app, "Substitution exceeds document capacity.")
           return false
         }
@@ -616,7 +646,7 @@ fn vim_sub_run(app: *App, doc: *buffer.Document) bool {
       buffer.checkpoint(doc)
     }
     vim_set_range(doc, low, copied)
-    if !buffer.replace(doc, output[..used]) {
+    if !buffer.replace(doc, buf.bytes[..buf.used]) {
       notice(app, "Substitution exceeds document capacity.")
       return false
     }
@@ -676,10 +706,10 @@ fn vim_confirm_replace(app: *App) bool {
   doc := vim_doc(app)
   start := state.confirm_start
   end := state.confirm_end
-  region {
-    output := #alloc([]u8, buffer.Capacity + 1)
-    used: usize = 0
-    if !vim_sub_expand(doc, job, output, &used) {
+  stack_buf: [4096]u8
+  region scratch(stack_buf[..]) {
+    buf := VimSubBuf{}
+    if !vim_sub_expand(doc, job, &buf) {
       notice(app, "Substitution exceeds document capacity.")
       return false
     }
@@ -690,14 +720,14 @@ fn vim_confirm_replace(app: *App) bool {
       }
     }
     added: usize = 0
-    for byte in output[..used] {
+    for byte in buf.bytes[..buf.used] {
       if byte == 10 {
         added += 1
       }
     }
     vim_sub_count(job, doc, start)
     vim_set_range(doc, start, end)
-    if !buffer.replace(doc, output[..used]) {
+    if !buffer.replace(doc, buf.bytes[..buf.used]) {
       notice(app, "Substitution exceeds document capacity.")
       return false
     }
@@ -708,7 +738,7 @@ fn vim_confirm_replace(app: *App) bool {
     }
     job.changed = true
     job.last_changed = start
-    vim_sub_advance(doc, job, start, start + used, start == end)
+    vim_sub_advance(doc, job, start, start + buf.used, start == end)
     return true
   }
 }
