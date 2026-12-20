@@ -1,3 +1,28 @@
+# DNA 0.1.0-preview.52
+
+Experimental preview built with the published Dyn **0.1.0-preview.88** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.52`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 51
+
+- **Dyn preview 88 & `kit` v0.11.8 upgrade:**
+  - Updated the pinned Dyn SDK from `0.1.0-preview.85` to `0.1.0-preview.88`
+    and `kit` from `v0.11.6` to `v0.11.8` (`mise.toml`, `dyn.dcf`, `dyn.lock`).
+  - Inherits Dyn `0.1.0-preview.88` UI, graphics, font, and runtime
+    improvements (bounded glyph cache slab + metric-only advance measurement,
+    `O(L)` box wrapping & scroll culling, OpenGL 2D sub-uploads & VBO reuse,
+    macOS/X11/Wayland event-loop reductions, Windows `process.capture` backoff)
+    and `kit v0.11.8` fixes (`O(N)` Markdown parsing and lower HTTP download
+    memory).
+
+## Verification
+
+- `just fmt-check`, `just check-targets` (all 12 targets), `tests/site.py`,
+  `just test`, `scripts/profile.py minimal release`,
+  `scripts/profile.py terminal release`, and `just smoke`.
+
 # DNA 0.1.0-preview.51
 
 Experimental preview built with the published Dyn **0.1.0-preview.85** compiler,

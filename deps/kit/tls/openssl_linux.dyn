@@ -69,6 +69,7 @@ struct OpenSslApi {
   tls_client_method: fn() rawptr,
   tls_server_method: fn() rawptr,
   ssl_ctx_new: fn(method: rawptr) rawptr,
+  ssl_ctx_up_ref: fn(ctx: rawptr) i32,
   ssl_ctx_free: fn(ctx: rawptr),
   ssl_ctx_ctrl: fn(ctx: rawptr, cmd: i32, larg: i64, parg: rawptr) i64,
   ssl_ctx_callback_ctrl: fn(ctx: rawptr, cmd: i32, cb: rawptr) i64,
@@ -184,6 +185,7 @@ fn try_load_pair(
   t.tls_client_method = #cast(fn() rawptr, sym(ssl_h, "TLS_client_method\x00", &complete))
   t.tls_server_method = #cast(fn() rawptr, sym(ssl_h, "TLS_server_method\x00", &complete))
   t.ssl_ctx_new = #cast(fn(rawptr) rawptr, sym(ssl_h, "SSL_CTX_new\x00", &complete))
+  t.ssl_ctx_up_ref = #cast(fn(rawptr) i32, sym(ssl_h, "SSL_CTX_up_ref\x00", &complete))
   t.ssl_ctx_free = #cast(fn(rawptr), sym(ssl_h, "SSL_CTX_free\x00", &complete))
   t.ssl_ctx_ctrl = #cast(fn(rawptr, i32, i64, rawptr) i64, sym(ssl_h, "SSL_CTX_ctrl\x00", &complete))
   t.ssl_ctx_callback_ctrl = #cast(fn(rawptr, i32, rawptr) i64, sym(ssl_h, "SSL_CTX_callback_ctrl\x00", &complete))
@@ -357,6 +359,13 @@ pub fn ssl_ctx_new(method: rawptr) rawptr {
   a := api()
   if a == nil { return nil }
   return a.ssl_ctx_new(method)
+}
+
+pub fn ssl_ctx_up_ref(ctx: rawptr) i32 {
+  if ctx == nil { return 0 }
+  a := api()
+  if a == nil { return 0 }
+  return a.ssl_ctx_up_ref(ctx)
 }
 
 pub fn ssl_ctx_free(ctx: rawptr) {
@@ -686,8 +695,11 @@ pub fn client_config_alloc() Context!io.IoErr {
   if method == nil { fail provider_failed(a) }
   context := a.ssl_ctx_new(method)
   if context == nil { fail provider_failed(a) }
-  if a.ssl_ctx_ctrl(context, SslCtrlSetMinProtoVersion, Tls12Version, nil) != 1 ||
-    a.ssl_ctx_set_default_verify_paths(context) != 1 {
+  if a.ssl_ctx_ctrl(context, SslCtrlSetMinProtoVersion, Tls12Version, nil) != 1 {
+    a.ssl_ctx_free(context)
+    fail provider_failed(a)
+  }
+  if a.ssl_ctx_set_default_verify_paths(context) != 1 {
     a.ssl_ctx_free(context)
     fail provider_failed(a)
   }
@@ -747,10 +759,10 @@ pub fn client_connection_alloc(context: Context, descriptor: isize, hostname: st
   parameters := a.ssl_get0_param(connection)
   configured := a.ssl_set_fd(connection, #cast(i32, descriptor)) == 1 && parameters != nil
   if configured {
-    if a.x509_verify_param_set1_ip_asc(parameters, name) != 1 {
-      configured = a.x509_verify_param_set1_host(parameters, name, hostname.len) == 1 &&
-        a.ssl_ctrl(connection, SslCtrlSetTlsextHostname, HostnameNameType, #cast(rawptr, name)) == 1
-    }
+    configured = a.x509_verify_param_set1_host(parameters, name, hostname.len) == 1
+  }
+  if configured {
+    configured = a.ssl_ctrl(connection, SslCtrlSetTlsextHostname, HostnameNameType, #cast(rawptr, name)) == 1
   }
   if !configured {
     a.ssl_free(connection)
@@ -794,9 +806,6 @@ pub fn handshake(connection: Connection) Want!io.IoErr {
   verified := a.ssl_get_verify_result(connection)
   if verified != 0 { fail .PermissionDenied }
   if connected != 1 { return try stalled(a, connection, connected) }
-  peer := a.ssl_get1_peer_certificate(connection)
-  if peer == nil { fail .PermissionDenied }
-  a.x509_free(peer)
   return .Nothing
 }
 
@@ -1018,9 +1027,15 @@ const AlpnH3: []const u8 = "\x02h3"
 
 /// Builds an `evented.Transport` backed by lazily-loaded OpenSSL.
 pub fn evented_transport(context: Context) evented.Transport {
+  return evented_transport_with_open(context, transport_open)
+}
+
+/// Builds an `evented.Transport` backed by lazily-loaded OpenSSL using a custom
+/// `open` callback (e.g., to safely acquire a hot-reloaded `SSL_CTX*` under a lock).
+pub fn evented_transport_with_open(data: rawptr, open: fn(rawptr, isize) rawptr) evented.Transport {
   return evented.Transport{
-    data: context,
-    open: transport_open,
+    data: data,
+    open: open,
     handshake: transport_handshake,
     read: transport_read,
     write: transport_write,
@@ -1278,13 +1293,12 @@ fn quic_peer(connection: rawptr, destination: []u8) usize {
   if address == nil { return 0 }
   defer a.bio_addr_free(address)
   if q.ssl_get_peer_addr(connection, address) != 1 { return 0 }
-  family := a.bio_addr_family(address)
-  if family != 2 && family != 10 { return 0 }
   raw: [16]u8
   length: usize = 16
   if a.bio_addr_rawaddress(address, #cast(rawptr, &raw[0]), &length) != 1 { return 0 }
   port := a.bio_addr_rawport(address)
   for i in 0..28 { destination[i] = 0 }
+  family := a.bio_addr_family(address)
   destination[0] = #cast(u8, family)
   destination[2] = #cast(u8, port)
   destination[3] = port >> 8

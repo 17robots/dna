@@ -118,13 +118,13 @@ kit_verify_signature() {
 kit_verify_release() {
   local dir="$1" base="$2" repo="$3" tag="$4" min="$5" asset="$6"
   local release="$repo@$tag" rc=0 want got
-  if ! curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS.txt" -o "$dir/SHA256SUMS.txt"; then
+  if ! curl -fsSL "$base/SHA256SUMS.txt" -o "$dir/SHA256SUMS.txt"; then
     echo "download failed: $base/SHA256SUMS.txt" >&2
     return 1
   fi
   if [ "${ROBOTS17_INSECURE_SKIP_SIGNATURE:-}" = 1 ]; then
     echo "WARNING: ROBOTS17_INSECURE_SKIP_SIGNATURE=1 is set: NOT checking the signature of $release" >&2
-  elif curl -fsSL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS.txt.minisig" -o "$dir/SHA256SUMS.txt.minisig" 2>/dev/null; then
+  elif curl -fsSL "$base/SHA256SUMS.txt.minisig" -o "$dir/SHA256SUMS.txt.minisig" 2>/dev/null; then
     kit_verify_signature "$dir" "$dir/SHA256SUMS.txt" "$dir/SHA256SUMS.txt.minisig" "$release" || rc=$?
     case "$rc" in
       0) echo "SHA256SUMS.txt: good signature by release key $KIT_SIGNED_BY" ;;
