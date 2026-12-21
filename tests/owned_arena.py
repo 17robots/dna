@@ -25,11 +25,11 @@ fn try_words(count: usize) bool in region {
   return true
 }
 fn main() {
-  region(small_pages: true) {
+  region {
     check(!try_words(#cast(usize, -1)))
     check(!try_words(#cast(usize, -1) - 4095))
   }
-  slab := region(limit: 3145728, small_pages: true)
+  slab := region(label: "test.slab", limit: 3145728)
   bytes: []u8
   in slab {
     check(!try_bytes(#cast(usize, -1)))

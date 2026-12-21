@@ -133,7 +133,7 @@ pub fn parallel_workers() usize {
 // Run each job's pass, all but the first on new threads. Jobs whose thread
 // cannot start run on this thread instead.
 fn load_run(jobs: []LoadJob) {
-  region {
+  region loader_threads(label: "dna.buffer.loader_threads") {
     threads: [16]*thread.Thread
     started: [16]bool
     for index in 1..jobs.len {
@@ -157,29 +157,28 @@ fn load_run(jobs: []LoadJob) {
 fn rope_load_block(block: *RopeBlock, total: usize) *RopeNode! {
   if total == 0 { return nil }
   leaves := (total + LeafLimit - 1) / LeafLimit
-  meta := #cast(*LeafMeta, rope_malloc(leaves * #sizeof(LeafMeta)))
-  if meta == nil {
-    #panic("cannot allocate text tables")
-  }
-  defer rope_free(#cast(rawptr, meta))
-  workers := load_cpus()
-  if workers > ParallelWorkers {
-    workers = ParallelWorkers
-  }
-  if total < ParallelMinimum || workers < 2 {
-    single := LoadJob{ data: block.bytes, total: total, first: 0, last: leaves, meta: meta }
-    load_job_run(&single)
-    if !single.valid { fail }
+  region load_scratch(label: "dna.buffer.load") {
+    meta_slice := #alloc([]LeafMeta, leaves)
+    meta := &meta_slice[0]
+    workers := load_cpus()
+    if workers > ParallelWorkers {
+      workers = ParallelWorkers
+    }
+    if total < ParallelMinimum || workers < 2 {
+      single := LoadJob{ data: block.bytes, total: total, first: 0, last: leaves, meta: meta }
+      load_job_run(&single)
+      if !single.valid { fail }
+      return rope_build_chunked(block, block.bytes, total, 0, leaves, meta)
+    }
+    storage: [16]LoadJob
+    jobs := storage[..workers]
+    for index in 0..workers {
+      jobs[index] = LoadJob{ data: block.bytes, total: total, first: leaves * index / workers, last: leaves * (index + 1) / workers, meta: meta }
+    }
+    load_run(jobs)
+    for index in 0..workers {
+      if !jobs[index].valid { fail }
+    }
     return rope_build_chunked(block, block.bytes, total, 0, leaves, meta)
   }
-  storage: [16]LoadJob
-  jobs := storage[..workers]
-  for index in 0..workers {
-    jobs[index] = LoadJob{ data: block.bytes, total: total, first: leaves * index / workers, last: leaves * (index + 1) / workers, meta: meta }
-  }
-  load_run(jobs)
-  for index in 0..workers {
-    if !jobs[index].valid { fail }
-  }
-  return rope_build_chunked(block, block.bytes, total, 0, leaves, meta)
 }

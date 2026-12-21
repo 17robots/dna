@@ -68,31 +68,29 @@ fn change_case_one(document: *Document, mode: u8) {
   checkpoint(document)
   // ASCII case changes preserve byte lengths, line indexes and tracked marks.
   size := high - low
-  output := #cast(*u8, rope_malloc(size + 1))
-  if output == nil {
-    #panic("cannot allocate case change")
-  }
   changed: bool = false
-  for at in low..high {
-    original := byte_at(document, at)
-    byte := original
-    if byte >= 65 && byte <= 90 && mode != 2 {
-      byte += 32
-    } else if byte >= 97 && byte <= 122 && mode != 1 {
-      byte -= 32
+  region scratch(label: "dna.buffer.case") {
+    output := #alloc([]u8, size + 1)
+    for at in low..high {
+      original := byte_at(document, at)
+      byte := original
+      if byte >= 65 && byte <= 90 && mode != 2 {
+        byte += 32
+      } else if byte >= 97 && byte <= 122 && mode != 1 {
+        byte -= 32
+      }
+      output[at - low] = byte
+      if byte != original {
+        changed = true
+      }
     }
-    #slice(output, size + 1)[at - low] = byte
-    if byte != original {
-      changed = true
+    if changed {
+      root := rope_replace(rope_retain(document.root), low, high, output[..size])
+      before_change(document, low, high)
+      set_root(document, root)
+      document.revision += 1
     }
   }
-  if changed {
-    root := rope_replace(rope_retain(document.root), low, high, #slice(output, size))
-    before_change(document, low, high)
-    set_root(document, root)
-    document.revision += 1
-  }
-  rope_free(#cast(rawptr, output))
   document.anchor = low
   document.cursor = high
   checkpoint(document)
@@ -222,82 +220,80 @@ fn indent_lines_one(document: *Document, unindent: bool, count: usize, width: us
   if !unindent {
     capacity += rows * spaces
   }
-  output := #cast(*u8, rope_malloc(capacity + 1))
-  if output == nil {
-    #panic("cannot allocate indentation")
-  }
-  out_slice := #slice(output, capacity + 1)
   written: usize = 0
-  pos := low
-  at_line_start := true
-  for pos < high {
-    if at_line_start && unindent {
-      pos += indentation_removed(document, pos, count, width)
-      if pos > high {
-        pos = high
+  root: *RopeNode = nil
+  region scratch(label: "dna.buffer.indent") {
+    out_slice := #alloc([]u8, capacity + 1)
+    pos := low
+    at_line_start := true
+    for pos < high {
+      if at_line_start && unindent {
+        pos += indentation_removed(document, pos, count, width)
+        if pos > high {
+          pos = high
+        }
+        at_line_start = false
+        if pos >= high { break }
       }
-      at_line_start = false
-      if pos >= high { break }
-    }
-    chunk := chunk_at(document, pos)
-    take := chunk.len
-    if take > high - pos {
-      take = high - pos
-    }
-    off: usize = 0
-    for off < take {
-      if at_line_start {
-        if unindent {
-          if off + count * width <= take {
-            remove: usize = 0
-            for level in 0..count {
-              if chunk[off + remove] == 9 {
-                remove += 1
-                continue
+      chunk := chunk_at(document, pos)
+      take := chunk.len
+      if take > high - pos {
+        take = high - pos
+      }
+      off: usize = 0
+      for off < take {
+        if at_line_start {
+          if unindent {
+            if off + count * width <= take {
+              remove: usize = 0
+              for level in 0..count {
+                if chunk[off + remove] == 9 {
+                  remove += 1
+                  continue
+                }
+                removed: usize = 0
+                for removed < width && chunk[off + remove] == 32 {
+                  remove += 1
+                  removed += 1
+                }
+                if removed == 0 { break }
               }
-              removed: usize = 0
-              for removed < width && chunk[off + remove] == 32 {
-                remove += 1
-                removed += 1
-              }
-              if removed == 0 { break }
+              off += remove
+              pos += remove
+              at_line_start = false
+              if off >= take { break }
+            } else {
+              break
             }
-            off += remove
-            pos += remove
-            at_line_start = false
-            if off >= take { break }
           } else {
-            break
+            _ = copy_bytes(&out_slice[written], &padding[0], spaces)
+            written += spaces
+            at_line_start = false
           }
+        }
+        nl := find_byte_in(chunk[..take], off, 10)
+        if nl < take {
+          seg := nl + 1 - off
+          _ = copy_bytes(&out_slice[written], &chunk[off], seg)
+          written += seg
+          off = nl + 1
+          pos += seg
+          at_line_start = true
         } else {
-          _ = copy_bytes(&out_slice[written], &padding[0], spaces)
-          written += spaces
-          at_line_start = false
+          seg := take - off
+          _ = copy_bytes(&out_slice[written], &chunk[off], seg)
+          written += seg
+          pos += seg
+          off = take
         }
       }
-      nl := find_byte_in(chunk[..take], off, 10)
-      if nl < take {
-        seg := nl + 1 - off
-        _ = copy_bytes(&out_slice[written], &chunk[off], seg)
-        written += seg
-        off = nl + 1
-        pos += seg
-        at_line_start = true
-      } else {
-        seg := take - off
-        _ = copy_bytes(&out_slice[written], &chunk[off], seg)
-        written += seg
-        pos += seg
-        off = take
-      }
     }
+    if at_line_start && !unindent {
+      _ = copy_bytes(&out_slice[written], &padding[0], spaces)
+      written += spaces
+    }
+    root = rope_replace(rope_retain(document.root), low, high, out_slice[..written])
   }
-  if at_line_start && !unindent {
-    _ = copy_bytes(&out_slice[written], &padding[0], spaces)
-    written += spaces
-  }
-  root := rope_replace(rope_retain(document.root), low, high, #slice(output, written))
-  rope_free(#cast(rawptr, output))
   before_change(document, low, changed_end)
   set_root(document, root)
   result_end := low + written
@@ -349,47 +345,50 @@ fn join_lines_one(document: *Document) {
   // Falls back to per-line replace if the span exceeds Capacity.
   span := scan_end - at
   if span <= Capacity {
-    out_ptr := #cast(*u8, rope_malloc(span + 1))
-    if out_ptr != nil {
-      defer rope_free(#cast(rawptr, out_ptr))
-      out := #slice(out_ptr, span + 1)
-      written: usize = 0
-      pos := at
-      final_end := scan_end
-      for pos < scan_end {
-        chunk := chunk_at(document, pos)
-        avail := chunk.len
-        if pos + avail > scan_end {
-          avail = scan_end - pos
-        }
-        hit := find_byte_in(chunk[..avail], 0, 10)
-        if hit > 0 {
-          copy(out[written..written + hit], chunk[..hit])
-          written += hit
-        }
-        pos += hit
-        if pos >= scan_end { break }
-        if hit >= avail { continue }
-        // Consume '\n' and any following spaces/tabs (even past scan_end, matching original behavior).
-        after := pos + 1
-        for after < document.length && (byte_at(document, after) == 32 || byte_at(document, after) == 9) {
-          after += 1
-        }
-        if after > final_end {
-          final_end = after
-        }
-        out[written] = 32
-        written += 1
-        pos = after
+    region scratch(label: "dna.buffer.join") {
+      out := #try_alloc([]u8, span + 1) catch {
+        empty: []u8
+        break empty
       }
-      checkpoint(document)
-      document.anchor = at
-      document.cursor = final_end
-      _ = replace(document, out[..written])
-      document.anchor = low
-      document.cursor = at + written
-      checkpoint(document)
-      return
+      if out.len > 0 {
+        written: usize = 0
+        pos := at
+        final_end := scan_end
+        for pos < scan_end {
+          chunk := chunk_at(document, pos)
+          avail := chunk.len
+          if pos + avail > scan_end {
+            avail = scan_end - pos
+          }
+          hit := find_byte_in(chunk[..avail], 0, 10)
+          if hit > 0 {
+            copy(out[written..written + hit], chunk[..hit])
+            written += hit
+          }
+          pos += hit
+          if pos >= scan_end { break }
+          if hit >= avail { continue }
+          // Consume '\n' and any following spaces/tabs (even past scan_end, matching original behavior).
+          after := pos + 1
+          for after < document.length && (byte_at(document, after) == 32 || byte_at(document, after) == 9) {
+            after += 1
+          }
+          if after > final_end {
+            final_end = after
+          }
+          out[written] = 32
+          written += 1
+          pos = after
+        }
+        checkpoint(document)
+        document.anchor = at
+        document.cursor = final_end
+        _ = replace(document, out[..written])
+        document.anchor = low
+        document.cursor = at + written
+        checkpoint(document)
+        return
+      }
     }
   }
   checkpoint(document)

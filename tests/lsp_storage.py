@@ -41,7 +41,7 @@ fn fault_region(out: *region) {
   return
  }
  allocations+=1
- out.* = region(small_pages: true)
+ out.* = region(label: "test.lsp.documents")
 }
 fn check(value:bool){if !value{#panic("LSP dynamic storage")}}
 fn main(){
@@ -96,7 +96,7 @@ fn main(){
 }
 '''
 source=(ROOT/'src/language_server.dyn').read_text()
-helpers=patched('\n'.join(function(source,name) for name in ('lsp_documents_ensure','lsp_shadow_release','lsp_shadows_release','lsp_allocation_retry','lsp_allocation_wait','lsp_wait_ms')), 'box: region', 'box: region\n  fault_region(&box)')
+helpers=patched('\n'.join(function(source,name) for name in ('lsp_documents_ensure','lsp_shadow_release','lsp_shadows_release','lsp_allocation_retry','lsp_allocation_wait','lsp_wait_ms')), 'box := region(label: "dna.lsp.documents")', 'box: region\n  fault_region(&box)')
 with tempfile.TemporaryDirectory(prefix='dna-lsp-storage-') as temporary:
     work=Path(temporary)
     (work/'buffer').mkdir();(work/'buffer/buffer.dyn').write_text('pub struct TextSnapshot {length:usize,held:bool}\npub live:usize=0\npub fn snapshot_take(length:usize)TextSnapshot {live+=1\n return TextSnapshot{length:length,held:true}}\npub fn snapshot_release(snapshot:*TextSnapshot) {if snapshot.held {live-=1}\n snapshot.* = TextSnapshot{}}\n')

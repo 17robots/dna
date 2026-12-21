@@ -5,76 +5,75 @@ pub fn prepare_save(document: *Document, trim_whitespace: bool, final_newline: b
   // Trailing blanks to delete, as low/high pairs in ascending order. The
   // first pass counts them, the second records them.
   count := save_trims(document, trim_whitespace, nil)
-  edits: *usize = nil
-  if count > 0 {
-    edits = #cast(*usize, rope_malloc(count * 2 * #sizeof(usize)))
-    if edits == nil { return false }
-    _ = save_trims(document, trim_whitespace, edits)
-  }
-  appended := save_final_newline(document, final_newline, count, edits)
-  if count == 0 && appended.len == 0 { return true }
-  root := rope_retain(document.root)
-  if count > 16 {
-    // Batch all trims in one linear copy of the touched span [first_low..last_high]
-    // instead of calling rope_replace once per trimmed line.
-    pairs := #slice(edits, count * 2)
-    first_low := pairs[0]
-    last_high := pairs[(count - 1) * 2 + 1]
-    trimmed_total: usize = 0
-    for i in 0..count {
-      trimmed_total += pairs[i * 2 + 1] - pairs[i * 2]
+  region save_scratch(label: "dna.buffer.save") {
+    edits: *usize = nil
+    if count > 0 {
+      edits_slice := #try_alloc([]usize, count * 2) catch { return false }
+      edits = &edits_slice[0]
+      _ = save_trims(document, trim_whitespace, edits)
     }
-    span_len := last_high - first_low
-    out_len := span_len - trimmed_total
-    buf: *u8 = nil
-    if out_len <= 1048576 {
-      buf = #cast(*u8, rope_malloc(out_len + 1))
-    }
-    if buf != nil {
-      out := #slice(buf, out_len + 1)
-      pos := first_low
-      written: usize = 0
+    appended := save_final_newline(document, final_newline, count, edits)
+    if count == 0 && appended.len == 0 { return true }
+    root := rope_retain(document.root)
+    if count > 16 {
+      // Batch all trims in one linear copy of the touched span [first_low..last_high]
+      // instead of calling rope_replace once per trimmed line.
+      pairs := #slice(edits, count * 2)
+      first_low := pairs[0]
+      last_high := pairs[(count - 1) * 2 + 1]
+      trimmed_total: usize = 0
       for i in 0..count {
-        seg_low := pairs[i * 2]
-        seg_high := pairs[i * 2 + 1]
-        if seg_low > pos {
-          keep := seg_low - pos
-          rope_copy(root, pos, seg_low, &out[written])
+        trimmed_total += pairs[i * 2 + 1] - pairs[i * 2]
+      }
+      span_len := last_high - first_low
+      out_len := span_len - trimmed_total
+      out: []u8
+      if out_len <= 1048576 {
+        out = #try_alloc([]u8, out_len + 1) catch {
+          empty: []u8
+          break empty
+        }
+      }
+      if out.len > 0 {
+        pos := first_low
+        written: usize = 0
+        for i in 0..count {
+          seg_low := pairs[i * 2]
+          seg_high := pairs[i * 2 + 1]
+          if seg_low > pos {
+            keep := seg_low - pos
+            rope_copy(root, pos, seg_low, &out[written])
+            written += keep
+          }
+          pos = seg_high
+        }
+        if last_high > pos {
+          keep := last_high - pos
+          rope_copy(root, pos, last_high, &out[written])
           written += keep
         }
-        pos = seg_high
+        root = rope_replace(root, first_low, last_high, out[..written])
+        if appended.len > 0 {
+          new_len := rope_length(root)
+          root = rope_replace(root, new_len, new_len, appended)
+        }
+        transform_root(document, root)
+        return true
       }
-      if last_high > pos {
-        keep := last_high - pos
-        rope_copy(root, pos, last_high, &out[written])
-        written += keep
-      }
-      root = rope_replace(root, first_low, last_high, out[..written])
-      rope_free(#cast(rawptr, buf))
-      if appended.len > 0 {
-        new_len := rope_length(root)
-        root = rope_replace(root, new_len, new_len, appended)
-      }
-      rope_free(#cast(rawptr, edits))
-      transform_root(document, root)
-      return true
     }
+    if appended.len > 0 {
+      root = rope_replace(root, document.length, document.length, appended)
+    }
+    // Delete from the end so earlier offsets stay valid.
+    index := count
+    for index > 0 {
+      index -= 1
+      pair := #slice(edits, count * 2)[index * 2..index * 2 + 2]
+      root = rope_replace(root, pair[0], pair[1], "")
+    }
+    transform_root(document, root)
+    return true
   }
-  if appended.len > 0 {
-    root = rope_replace(root, document.length, document.length, appended)
-  }
-  // Delete from the end so earlier offsets stay valid.
-  index := count
-  for index > 0 {
-    index -= 1
-    pair := #slice(edits, count * 2)[index * 2..index * 2 + 2]
-    root = rope_replace(root, pair[0], pair[1], "")
-  }
-  if edits != nil {
-    rope_free(#cast(rawptr, edits))
-  }
-  transform_root(document, root)
-  return true
 }
 // Count (and with edits, record) the runs of spaces and tabs ending each line
 // before its LF or CRLF, and ending the text.
