@@ -1,3 +1,24 @@
+# DNA 0.1.0-preview.53
+
+Experimental preview built with the published Dyn **0.1.0-preview.89** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.53`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 52
+
+- **Dyn preview 89, `kit` v0.11.9 & Region Architecture alignment:**
+  - Updated the pinned Dyn SDK from `0.1.0-preview.88` to `0.1.0-preview.89`
+    and `kit` from `v0.11.8` to `v0.11.9` (`mise.toml`, `dyn.dcf`, `dyn.lock`).
+  - Fixed LIFO `defer`-before-`region` UAF in `src/ex_commands.dyn`, dropped 44
+    redundant `small_pages: true` annotations (now the Dyn Linux default via
+    `MADV_NOHUGEPAGE`), and modernized `RegionSlab` and scratch buffers.
+  - Cleared all `dyn vet` region warnings across the codebase (0 warnings).
+
+## Verification
+
+- `dyn check`, `dyn vet` (0 warnings), `dyn fmt --check`, and `just test`.
+
 # DNA 0.1.0-preview.52
 
 Experimental preview built with the published Dyn **0.1.0-preview.88** compiler,
