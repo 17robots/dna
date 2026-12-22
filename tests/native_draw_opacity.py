@@ -13,8 +13,8 @@ def function(name):
     return software_function(SOURCE,name)
 
 HEADER='''use io "core/io"
-use "heap/ui"
-use "heap/ui/software"
+use "core/ui"
+use "core/ui/software"
 struct PixelRect {x,y,width,height:i32}
 struct Rect {x,y,width,height:f32}
 struct Vertex {x,y,red,green,blue,alpha,u,v:f32}

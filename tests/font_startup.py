@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='dna-font-startup-') as directory:
 pub fn open(path:*const u8,points:f32)rawptr {opens+=1
  return #cast(rawptr,2)}
 ''')
-    (root/'main.dyn').write_text('''use "heap/c"
+    (root/'main.dyn').write_text('''use "core/c"
 use "core/slice"
 use buffer "./buffer"
 use ttf "./ttf"

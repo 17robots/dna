@@ -1,3 +1,20 @@
+# DNA 0.1.0-preview.55
+
+Experimental preview built with the published Dyn **0.1.0-preview.91** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.55`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 54
+
+- **Dyn 0.1.0-preview.91 & kit v0.11.10 migration:**
+  - Updated all `heap/*` imports to `core/*`, converted expression `if`/`case` and `break value` to statement form, updated `fs.next_entry`/`unicode_text.next_grapheme` loops to Design 2 iterators, and migrated `nocopy` OS handle moves (`fs.File`, `process.Child`, `pty.Terminal`) to `#take`.
+  - Benefits from Dyn `0.1.0-preview.91`'s packed multi-register small `T!E` return ABI across x86-64, AArch64, and Windows.
+
+## Verification
+
+- `dyn check` across all 12 targets (`x86_64`/`aarch64` Linux, macOS, Windows), `just fmt-check`, `just build release`, `just test`, and `tests/site.py`.
+
 # DNA 0.1.0-preview.54
 
 Experimental preview built with the published Dyn **0.1.0-preview.89** compiler,

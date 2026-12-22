@@ -12,7 +12,7 @@ def require_ui_sdk(compiler, environment=None):
         roots.append(Path(environment['DYN_SDK']).resolve())
     roots.extend((compiler.parent.parent / 'compiler', compiler.parent.parent,
                   compiler.parent.parent / 'share/dyn'))
-    if any((root / 'heap/ui/box').is_dir() for root in roots):
+    if any((root / 'core/ui/box').is_dir() for root in roots):
         if any((root / 'vendor/window/pacing').is_dir() for root in roots):
             return
         raise SystemExit(
@@ -21,8 +21,8 @@ def require_ui_sdk(compiler, environment=None):
             'Select the pinned SDK with: mise install && mise exec -- just run\n'
             'For a source SDK, set DYN and DYN_SDK to a matching checkout.')
     raise SystemExit(
-        'Current DNA UI requires Dyn preview.49 or newer containing heap/ui/box. '
-        'Earlier SDKs keep the UI modules under std/.\n'
+        'Current DNA UI requires Dyn preview.91 or newer containing core/ui/box. '
+        'Earlier SDKs keep the UI modules under std/ or heap/.\n'
         'Select the pinned SDK with: mise install && mise exec -- just run\n'
         'For a source SDK, select the matching development compiler and SDK:\n'
         'DYN="$PWD/../dyn/compiler/build/dyn-release" '
@@ -36,7 +36,7 @@ def window_builder(compiler):
     if os.environ.get('DYN_SDK'):
         roots = [Path(os.environ['DYN_SDK']).resolve()]
     else:
-        roots = [compiler.parent.parent, compiler.parent.parent / 'share/dyn']
+        roots = [compiler.parent.parent / 'compiler', compiler.parent.parent, compiler.parent.parent / 'share/dyn']
     for root in roots:
         builder = root / 'vendor/window/native/build.py'
         if builder.is_file():

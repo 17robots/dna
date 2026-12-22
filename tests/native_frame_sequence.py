@@ -20,7 +20,7 @@ if not private_display.available():
 ROOT=Path(__file__).resolve().parents[1]
 FIXTURE=r'''use window_api "vendor/window/wayland"
 use "vendor/window/events"
-use "heap/ui/software"
+use "core/ui/software"
 use io "core/io"
 use presenter "./presenter"
 #link("c")

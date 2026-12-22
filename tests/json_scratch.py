@@ -23,7 +23,7 @@ def bytes_literal(value):
 
 source = (ROOT / 'src/language_server.dyn').read_text()
 helpers = source[source.index('// Preflight the complete encoding'):source.index('extern fn rpc_open')]
-fixture = '''use "heap/encoding/json"
+fixture = '''use "core/encoding/json"
 use "core/io"
 use "std/thread"
 use "std/sync"
