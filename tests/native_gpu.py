@@ -255,7 +255,7 @@ fn main() {
   if i==1 {value=111}
   if i==2 {value=199}
   for at in 0..large.len {large[at]=value}
-  check(native_text_cached_bitmap(renderer,#cast(u64,900000+i),&large[0],tile_w,tile_h,#cast(f32,(250+i)*tile_w),150.0*#cast(f32,tile_h),255,255,255,255),"atlas space rollover")
+  check(native_text_cached_bitmap(renderer,#cast(u64,900000+i),&large[0],tile_w,tile_h,#cast(f32,#cast(i32,250+i)*tile_w),150.0*#cast(f32,tile_h),255,255,255,255),"atlas space rollover")
  }
  check(gui_scale(renderer,1.0,1.0),"rollover scale reset")
  snapshot(actual)

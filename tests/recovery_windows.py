@@ -236,7 +236,7 @@ def main():
         stage.mkdir()
         for module in ('filesystem', 'host', 'cstring'):
             shutil.copytree(ROOT / 'src' / module, stage / module)
-        for name in ('rec_io_windows.dyn', 'recovery.dyn', 'sync_desktop.dyn', 'sync_windows.dyn', 'clock.dyn'):
+        for name in ('rec_io_windows.dyn', 'install_windows.dyn', 'recovery.dyn', 'sync_desktop.dyn', 'sync_windows.dyn', 'clock.dyn'):
             shutil.copyfile(ROOT / 'src/native/dyn' / name, stage / name)
         sync = (ROOT / 'src/native/dyn/sync.dyn').read_text(encoding='utf-8').split('// Dyn\'s current executable entry point', 1)[0]
         (stage / 'sync.dyn').write_text(sync, encoding='utf-8')
