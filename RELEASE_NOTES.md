@@ -1,3 +1,26 @@
+# DNA 0.1.0-preview.54
+
+Experimental preview built with the published Dyn **0.1.0-preview.89** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.54`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 53
+
+- **Diagnostic rendering fix (`src/diagnostic_view.dyn`):**
+  - Fixed a double-`row_y` vertical offset bug in `draw_diagnostics` (`layout_substring`
+    already adds `layout.row_y[lidx]` to `first.y`), restoring accurate inline diagnostic
+    underline/squiggle placement.
+- **Cross-platform CI & test fixes (`tests/`):**
+  - Updated `tests/editor/language_smoke.dyn` diagnostic hit-testing for viewport-top `y`.
+  - Fixed the `usize * i32` cast in `tests/native_gpu.py`.
+  - Included `install_windows.dyn` in `tests/recovery_windows.py` staging.
+
+## Verification
+
+- `dyn check`, `dyn vet` (0 warnings), `dyn fmt --check`, `just test`, and green CI
+  across Linux, macOS, and Windows.
+
 # DNA 0.1.0-preview.53
 
 Experimental preview built with the published Dyn **0.1.0-preview.89** compiler,
