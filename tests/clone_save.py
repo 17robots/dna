@@ -56,7 +56,7 @@ fn test_clone(source: *fs.File, path: str, scratch: []u8) fs.File!io.IoErr {
   if probe_mode() == 1 { fail .Unsupported }
   cloned := try fs.clone_file(source, path, scratch)
   if probe_mode() == 4 { probe_mutate(source.descriptor) }
-  return cloned
+  return #take(&cloned)
 }
 fn test_write(file: *fs.File, bytes: []const u8) !io.IoErr {
   if probe_mode() == 9 { fail io.IoErr.System(-5) }
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory(prefix='dna-clone-save-') as directory:
     files_path = stage/'files/files.dyn'
     source = files_path.read_text()
     for old, new in (('job.same && dna_fs.WholeFileClones', 'job.same'),
-                     ('Mapper{ map: dna_fs.map_file, unmap: dna_fs.unmap_file }', 'Mapper{ map: test_map, unmap: test_unmap }'),
+                     ('.{ map: dna_fs.map_file, unmap: dna_fs.unmap_file }', 'Mapper{ map: test_map, unmap: test_unmap }'),
                      ('fs.clone_file(&origin, #cast(str, temporary), scratch)', 'test_clone(&origin, #cast(str, temporary), scratch)'),
                      ('fs.write(file, source.bytes)', 'test_write(file, source.bytes)'),
                      ('fs.seek(file, #cast(isize, next), 0)', 'test_seek(file, #cast(isize, next), 0)'),
