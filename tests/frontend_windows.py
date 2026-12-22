@@ -18,7 +18,7 @@ from windows_target import SDK_ARCH, TIME_SCALE, link_arguments
 from dyn_path import real_dyn
 
 FIXTURE = r'''
-use "heap/c"
+use "core/c"
 use host "./host"
 use server_discovery "./servers"
 use frontend_test_fs "std/fs"

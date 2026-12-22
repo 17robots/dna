@@ -21,7 +21,7 @@ BACKEND=os.environ.get('DNA_NATIVE_BACKEND','wayland')
 DYN=os.environ['DYN']
 SOURCE=r'''
 use "core/slice"
-use "heap/c"
+use "core/c"
 #link("c")
 extern fn report "dprintf"(fd:i32,format:*const u8,x,y,a,b:i32)i32
 fn check(ok:bool,message:[]const u8) {if !ok {#panic(message)}}

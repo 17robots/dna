@@ -18,12 +18,12 @@ with tempfile.TemporaryDirectory(prefix='dna-sdk-requirements-') as directory:
     try:
         require_ui_sdk(installed, {})
     except SystemExit as error:
-        assert 'heap/ui/box' in str(error)
-        assert 'preview.49' in str(error)
+        assert 'core/ui/box' in str(error)
+        assert 'preview.91' in str(error)
         assert 'DYN_SDK=' in str(error)
     else:
         raise AssertionError('SDK without UI modules accepted')
-    (work / 'installed/share/dyn/heap/ui/box').mkdir(parents=True)
+    (work / 'installed/share/dyn/core/ui/box').mkdir(parents=True)
     try:
         require_ui_sdk(installed, {})
     except SystemExit as error:
@@ -35,10 +35,10 @@ with tempfile.TemporaryDirectory(prefix='dna-sdk-requirements-') as directory:
     source = work / 'source/build/dyn-release'
     source.parent.mkdir(parents=True)
     source.touch()
-    (work / 'source/heap/ui/box').mkdir(parents=True)
+    (work / 'source/core/ui/box').mkdir(parents=True)
     (work / 'source/vendor/window/pacing').mkdir(parents=True)
     require_ui_sdk(source, {})
-    override = work / 'override/heap/ui/box'
+    override = work / 'override/core/ui/box'
     override.mkdir(parents=True)
     (work / 'override/vendor/window/pacing').mkdir(parents=True)
     other = work / 'other/bin/dyn'
