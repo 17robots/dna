@@ -1,3 +1,19 @@
+# DNA 0.1.0-preview.56
+
+Experimental preview built with the published Dyn **0.1.0-preview.91** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.56`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 55
+
+- **Ownership & `nocopy` hardening:** Hardened resource, ownership, and large-state structs with `nocopy` (`#94`).
+- **Helix comment toggle loop fix (`src/helix_keys.dyn`):** Replaced `#reverse(first..=last)` in `comment_toggle` with an explicit descending index loop.
+
+## Verification
+
+- `just fmt-check` and `just test`: pass with Dyn `0.1.0-preview.91`.
+
 # DNA 0.1.0-preview.55
 
 Experimental preview built with the published Dyn **0.1.0-preview.91** compiler,
