@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 
-SOURCE = r'''#link("ucrt")
+SOURCE = r'''#raw
+#link("ucrt")
 use "std/console"
 extern fn string_length "strlen"(text:*const u8) usize
 extern fn rec_alloc "calloc"(count:usize, size:usize) rawptr

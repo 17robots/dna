@@ -12,8 +12,8 @@ ROOT=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='dna-entrance-event-',dir=ROOT/'build') as temp:
  work=Path(temp);stage=work/'src';shutil.copytree(ROOT/'src',stage)
  shutil.copyfile(ROOT/'tests/fixtures/entrance_command_text.dyn',stage/'startup_probe.dyn')
- platform=stage/'platform/platform.dyn';s=patched(platform.read_text(), 'pub extern fn ticks "dna_ticks"() u64', 'pub fn ticks()u64{return entrance_event_now}')
- s+='\nentrance_event_now:u64=1000\n'
+ platform=stage/'platform/platform.dyn';s=patched(platform.read_text(), 'pub fn ticks() u64 {\n  return native_ticks()\n}', 'pub fn ticks()u64{return entrance_event_now}')
+ s+='\nthread_local entrance_event_now:u64=1000\n'
  platform.write_text(s)
  gui=stage/'platform/gui.dyn';s=gui.read_text()
  start=s.index('  for native_gui.deferred_count != 0',s.index('fn gui_poll('));end=s.index('\nfn gui_wait_timeout(',start)
@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix='dna-entrance-event-',dir=ROOT/'build') 
  return true
 }
 '''+s[end:]
- s+='\nentrance_event_callback:fn()\npub fn entrance_event_setup(callback:fn()){entrance_event_callback=callback}\n'
+ s+='\nthread_local entrance_event_callback:fn()\npub fn entrance_event_setup(callback:fn()){entrance_event_callback=callback}\n'
  gui.write_text(s)
  # The probe owns the clock and presents nothing: motion follows its clock,
  # not window-system frame signals (DNA_FRAME_SIGNAL=0).

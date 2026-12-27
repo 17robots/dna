@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from dyn_path import real_dyn
 
-FIXTURE = r'''use "core/io"
+FIXTURE = r'''#raw
+use "core/io"
 pub fn test_system(command:cstr) i32 { return system(command) }
 pub fn test_directory(output:*u8,capacity:usize) usize { return installer_directory(#slice(output, capacity)) }
 pub fn test_absolute(path:*const u8) i32 {

@@ -31,16 +31,6 @@ nocopy struct Plugin {
   read, write, create, active: bool,
 }
 
-extern fn plugin_spawn "dna_plugin_open"(executable: *const u8, directory: *const u8) rawptr
-extern fn plugin_send "dna_plugin_send"(plugin: rawptr, bytes: *const u8, length: usize) i32
-extern fn plugin_read "dna_plugin_read"(plugin: rawptr, output: *u8, capacity: usize) isize
-extern fn plugin_stderr "dna_rpc_log"(plugin: rawptr, bytes: *u8, capacity: usize) usize
-extern fn plugin_close "dna_rpc_close"(plugin: rawptr)
-extern fn plugin_install_native "dna_plugin_install"(manifest: *const u8, executable: *const u8, root: *const u8, name: *const u8, leaf: *const u8) i32
-extern fn plugin_resolve_native "dna_plugin_resolve"(path: *const u8, output: *u8, capacity: usize) i32
-extern fn plugin_remove_native "dna_plugin_remove"(root: *const u8, name: *const u8) i32
-extern fn plugin_rollback_native "dna_plugin_rollback"(root: *const u8, name: *const u8) i32
-
 fn json_text(value: *const json.Value, key: []const u8) []const u8 {
   item := json.object_get(value, #cast(str, key))
   if !json.is_string(item) { return "" }
@@ -152,16 +142,21 @@ fn plugin_prepare(app: *App, manifest: []const u8) {
     return
   }
   path = expanded[..c.string_length(&expanded[0], expanded.len)]
-  manifest_info := files.metadata(path) catch {
+  confined := confined_path(path)
+  if !confined.valid {
     notice(app, "Plugin manifest must be a regular file.")
     return
   }
-  if (manifest_info.mode & 61440) != 32768 {
+  manifest_info := fs.metadata_in(confined.root, confined.leaf) catch {
+    notice(app, "Plugin manifest must be a regular file.")
+    return
+  }
+  if !fs.is_file(manifest_info) {
     notice(app, "Plugin manifest must be a regular file.")
     return
   }
   region {
-    read := fs.read_text_bounded(#cast(str, path), 16384) catch {
+    read := read_text_in(confined.root, confined.leaf, 16384) catch {
       notice(app, "Cannot read plugin manifest (maximum 16 KiB).")
       return
     }
@@ -235,11 +230,11 @@ fn plugin_prepare(app: *App, manifest: []const u8) {
     _ = copy_text(pending.directory[..], path[..parent])
     used := copy_text(pending.executable[..], path[..parent])
     add_text(pending.executable[..], &used, executable)
-    info := files.metadata(pending.executable[..used]) catch {
+    info := fs.metadata_in(confined.root, #cast(str, executable)) catch {
       notice(app, "Plugin executable must be a regular executable file beside its manifest.")
       return
     }
-    if (info.mode & 61440) != 32768 || !fs.is_executable(#cast(str, pending.executable[..used])) {
+    if !fs.is_file(info) || !fs.is_executable(#cast(str, pending.executable[..used])) {
       notice(app, "Plugin executable must be a regular executable file beside its manifest.")
       return
     }
@@ -367,6 +362,20 @@ fn json_unsigned(value: *const json.Value) usize {
   }
   return result
 }
+fn plugin_message_incoming(app: *App, index: usize, length: usize) {
+  source: []const u8 = app.plugin_state.incoming[..length]
+  if !utf8.valid(source) {
+    plugin_stop(app, index, "Plugin sent invalid UTF-8; disabled.")
+    return
+  }
+  region {
+    root := json.parse_borrowed_bytes(source) catch {
+      plugin_stop(app, index, "Invalid plugin JSON; disabled.")
+      return
+    }
+    plugin_message_root(app, index, root)
+  }
+}
 fn plugin_message(app: *App, index: usize, source: []const u8) {
   if !utf8.valid(source) {
     plugin_stop(app, index, "Plugin sent invalid UTF-8; disabled.")
@@ -377,6 +386,11 @@ fn plugin_message(app: *App, index: usize, source: []const u8) {
       plugin_stop(app, index, "Invalid plugin JSON; disabled.")
       return
     }
+    plugin_message_root(app, index, root)
+  }
+}
+fn plugin_message_root(app: *App, index: usize, root: *const json.Value) {
+  {
     if !json.is_object(root) {
       plugin_stop(app, index, "Invalid plugin JSON; disabled.")
       return
@@ -517,7 +531,7 @@ fn plugin_tick(app: *App) bool {
             break
           }
           if result == 0 { break }
-          plugin_message(app, index, app.plugin_state.incoming[..#cast(usize, result)])
+          plugin_message_incoming(app, index, #cast(usize, result))
           redraw = true
           messages += 1
         }
@@ -697,8 +711,13 @@ fn plugin_update(app: *App, name: []const u8) {
   }
   source: [4096]u8
   source_length: usize = 0
+  source_confined := confined_path(resolved_source[..c.string_length(&resolved_source[0], resolved_source.len)])
+  if !source_confined.valid {
+    notice(app, "This installation has no recorded source. Use :plugin-install /path/plugin.json first.")
+    return
+  }
   region {
-    read := fs.read_text_bounded(#cast(str, resolved_source[..c.string_length(&resolved_source[0], resolved_source.len)]), 4095) catch {
+    read := read_text_in(source_confined.root, source_confined.leaf, 4095) catch {
       notice(app, "This installation has no recorded source. Use :plugin-install /path/plugin.json first.")
       return
     }
@@ -747,12 +766,11 @@ fn plugin_catalog_parse_dcf(read: str, out: *PluginCatalog) bool in region {
 
 fn plugin_catalog_load(app: *App, out: *PluginCatalog) bool in region {
   out.count = 0
-  path: [4096]u8
-  dcf_len := config_dir_path(app, "plugin-catalog.dcf", path[..])
-  dcf_read := fs.read_text_bounded(#cast(str, path[..dcf_len]), 32768) catch ""
+  config_root := config_dir_root(app)
+  if config_root.path.len == 0 { return false }
+  dcf_read := read_text_in(config_root, "plugin-catalog.dcf", 32768) catch ""
   if dcf_read.len > 0 { return plugin_catalog_parse_dcf(dcf_read, out) }
-  length := config_dir_path(app, "plugin-catalog.json", path[..])
-  read := fs.read_text_bounded(#cast(str, path[..length]), 32768) catch {
+  read := read_text_in(config_root, "plugin-catalog.json", 32768) catch {
     return false
   }
   root := json.parse_borrowed(read) catch {

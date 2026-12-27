@@ -10,13 +10,13 @@ use "core/sync/atomic"
 // be UTF-8 is dropped and the document stays incomplete for good.
 
 // Files below this load at once; the single-pass parallel loader handles them quickly.
-lazy_minimum: usize = 268435456
+lazy_minimum: atomic.AtomicUsize = .{ value: 268435456 }
 // Bytes validated and indexed before the document appears.
-lazy_prefix: usize = 4194304
+lazy_prefix: atomic.AtomicUsize = .{ value: 4194304 }
 // Lower both thresholds, for tests.
 pub fn lazy_thresholds(minimum: usize, prefix: usize) {
-  lazy_minimum = minimum
-  lazy_prefix = prefix
+  atomic.store_usize(&lazy_minimum, minimum, atomic.Release)
+  atomic.store_usize(&lazy_prefix, prefix, atomic.Release)
 }
 
 pub enum LoadState { Complete, Running, Failed }
@@ -42,7 +42,7 @@ fn lazy_job_run(job: *LoadJob) {
   load_job_run(job)
   finished := atomic.fetch_add_u32(&job.owner.done, 1, atomic.SeqCst) + 1
   if finished == #cast(u32, job.owner.workers) {
-    wake := #cast(fn(), atomic.load_usize(&lazy_wake_fn, atomic.Acquire))
+    wake := raw_load_wake_fn(&lazy_wake_fn)
     if wake != nil { wake() }
   }
 }
@@ -52,29 +52,28 @@ pub fn load_state(document: *const Document) LoadState {
 // Like load_storage, but a large block appears after its first LazyPrefix
 // bytes are checked; call load_tick until it reports completion.
 pub fn load_storage_lazy(document: *Document, storage: *TextStorage, length: usize) bool {
-  if storage.block == nil || length < lazy_minimum || length <= lazy_prefix || load_cpus() < 2 {
+  min_size := atomic.load_usize(&lazy_minimum, atomic.Acquire)
+  prefix_size := atomic.load_usize(&lazy_prefix, atomic.Acquire)
+  if storage.block == nil || length < min_size || length <= prefix_size || load_cpus() < 2 {
     return load_storage(document, storage, length)
   }
-  bytes := #slice(storage.block.bytes, length)
+  bytes := raw_bytes(storage.block.bytes, length)
   // The prefix ends after a newline, so the document never shows half a line
   // or half a character; a prefix without one loads at once instead.
-  shown := lazy_prefix
+  shown := prefix_size
   for shown > 0 && bytes[shown - 1] != 10 {
     shown -= 1
   }
   if shown == 0 || shown >= length || !valid(bytes[..shown]) { return load_storage(document, storage, length) }
-  load := #cast(*LazyLoad, rope_malloc(#sizeof(LazyLoad)))
+  load := raw_alloc_one<LazyLoad>()
   if load == nil { return load_storage(document, storage, length) }
-  raw_load := #slice(#cast(*u8, load), #sizeof(LazyLoad))
-  for i in 0..raw_load.len {
-    raw_load[i] = 0
-  }
+  raw_zero_lazy_load(load)
   load.block = storage.block
   load.offset = shown
   load.total = length - shown
   storage.block.refs += 1
   load.leaves = (load.total + LeafLimit - 1) / LeafLimit
-  load.meta = #cast(*LeafMeta, rope_malloc(load.leaves * #sizeof(LeafMeta)))
+  load.meta = raw_alloc_array<LeafMeta>(load.leaves)
   if load.meta == nil {
     #panic("cannot allocate text tables")
   }
@@ -101,7 +100,7 @@ fn lazy_launch(load: *LazyLoad) {
   load.thread_mem = region(label: "dna.buffer.lazy")
   in load.thread_mem {
     for index in 0..load.workers {
-      load.threads[index] = thread.spawn(lazy_job_run, &load.jobs[index], thread.SpawnOptions{ stack_size: ParallelStack }) catch nil
+      load.threads[index] = raw_spawn_load_job(lazy_job_run, &load.jobs[index], thread.SpawnOptions{ stack_size: ParallelStack }) catch nil
       load.started[index] = load.threads[index] != nil
       if !load.started[index] {
         lazy_job_run(&load.jobs[index])
@@ -151,7 +150,7 @@ pub fn load_tick(document: *Document) bool {
       return true
     }
   }
-  tail := rope_build_chunked(load.block, &#slice(load.block.bytes, load.offset + load.total)[load.offset], load.total, 0, load.leaves, load.meta)
+  tail := rope_build_chunked(load.block, &raw_bytes(load.block.bytes, load.offset + load.total)[load.offset], load.total, 0, load.leaves, load.meta)
   lazy_free(load)
   document.lazy = nil
   lazy_attach(document, tail)

@@ -55,7 +55,7 @@ def stage_bridge(destination):
     shutil.copytree(ROOT / 'src/native/dyn', destination)
     for module in ('filesystem', 'host', 'cstring'):
         shutil.copytree(ROOT / 'src' / module, destination / module)
-    (destination / 'windows_providers.dyn').write_text('#target(kernel: windows)\n#link("utf8proc")\n#link("tree-sitter")\n', encoding='utf-8')
+    (destination / 'windows_providers.dyn').write_text('#raw\n#target(kernel: windows)\n#link("utf8proc")\n#link("tree-sitter")\n', encoding='utf-8')
 
 
 def cross_objects():

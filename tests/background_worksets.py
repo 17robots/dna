@@ -93,8 +93,12 @@ pub fn known(stamp:Stamp) bool { return stamp.mode != 0 }
 pub fn stamp_values(stamp:Stamp) [6]u64 { return [stamp.inode, stamp.size, 0, 0, 0, 0] }
 pub fn forget_stamp(file:*State) { _ = file }
 '''
-BASE = '''use "./buffer"
+BASE = '''#raw
+use "core/c"
+use "./buffer"
 use "./files"
+fn raw_bytes_const(ptr: *const u8, length: usize) []const u8 { return #slice(ptr, length) }
+fn raw_bytes_mut(ptr: *u8, length: usize) []u8 { return #slice(ptr, length) }
 struct RegionSlab { mem: region }
 fn slab_release(slab: *RegionSlab) { dropped := #take(&slab.mem)
  _ = dropped }
@@ -116,7 +120,9 @@ struct SyntaxPoint { row, column: u32 }
 struct SyntaxEdit { start_byte, old_end_byte, new_end_byte: u32, start_point, old_end_point, new_end_point: SyntaxPoint }
 struct SyntaxStream { context:rawptr,read:fn(rawptr,u32,*u32)*const u8,done:fn(rawptr),length,low,high:u32,revision,document_revision:u64 }
 struct SyntaxSnapshot { next:*SyntaxSnapshot,slab:RegionSlab,text:buffer.TextSnapshot }
-syntax_snapshots:*SyntaxSnapshot=nil
+struct UiCaches { syntax_snapshots:*SyntaxSnapshot }
+ui_caches:UiCaches
+fn ui_state() *UiCaches { return &ui_caches }
 fn syntax_snapshot_read(context:rawptr,byte:u32,length:*u32) *const u8 { return nil }
 fn syntax_snapshot_done(context:rawptr) {}
 fn syntax_snapshot_collect() {}

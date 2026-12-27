@@ -1,3 +1,4 @@
+use buf_bytes "core/bytes"
 use "core/unicode/utf8"
 
 
@@ -144,7 +145,7 @@ pub fn valid(text: []const u8) bool {
   at: usize = 0
   for at < length {
     if length - at >= 8 && (#cast(usize, &text[at]) & 7) == 0 {
-      word := (#cast(*const u64, &text[at])).*
+      word := read_u64_aligned(text, at)
       // No high bits means every byte is ASCII; adding 0x7f to each byte then
       // sets its high bit exactly when the byte is nonzero, without carries.
       if (word & 0x8080808080808080) == 0 && ((word + 0x7f7f7f7f7f7f7f7f) & 0x8080808080808080) == 0x8080808080808080 {
@@ -186,7 +187,7 @@ fn rows_store(slot: **RowAnchors, source: *const RowAnchors) {
     return
   }
   if slot.* == nil {
-    allocated := #cast(*RowAnchors, rope_malloc(#sizeof(RowAnchors)))
+    allocated := raw_alloc_one<RowAnchors>()
     if allocated == nil {
       #panic("cannot allocate row anchors")
     }
@@ -220,7 +221,7 @@ fn secondary_store(slot: **SelectionSet, source: *const SelectionSet) {
     return
   }
   if slot.* == nil {
-    allocated := #cast(*SelectionSet, rope_malloc(#sizeof(SelectionSet)))
+    allocated := raw_alloc_one<SelectionSet>()
     if allocated == nil {
       #panic("cannot allocate secondary selections")
     }
@@ -240,11 +241,11 @@ fn history_ensure(document: *Document, need: usize) {
   if cap > HistoryCapacity {
     cap = HistoryCapacity
   }
-  allocated := #cast(*Snapshot, rope_malloc(cap * #sizeof(Snapshot)))
+  allocated := raw_alloc_array<Snapshot>(cap)
   if allocated == nil {
     #panic("cannot allocate document history")
   }
-  next := #slice(allocated, cap)
+  next := raw_slice(allocated, cap)
   for i in 0..cap {
     next[i] = .{}
   }
@@ -550,6 +551,15 @@ pub fn checkpoint(document: *Document) {
       new_end -= block
     }
   }
+  // Keep undo/redo deltas on UTF-8 codepoint boundaries so restore() never
+  // publishes mid-codepoint change ranges to incremental consumers (LSP/syntax).
+  for prefix > 0 && ((prefix < old_length && (rope_byte(previous, prefix) & 192) == 128) || (prefix < document.length && (byte_at(document, prefix) & 192) == 128)) {
+    prefix -= 1
+  }
+  for old_end < old_length && new_end < document.length && (rope_byte(previous, old_end) & 192) == 128 {
+    old_end += 1
+    new_end += 1
+  }
   // A new edit discards redo entries.
   for discarded in document.history_at + 1..document.history_count {
     rope_release(document.history[discarded].root)
@@ -794,16 +804,33 @@ fn find_forward_in(document: *const Document, low: usize, high: usize, query: []
     if at + limit > high + 1 {
       limit = high + 1 - at
     }
-    sub := chunk[..limit]
-    pos: usize = 0
+    if query.len == 1 {
+      hit := buf_bytes.find_byte(chunk[..limit], first) catch limit
+      if hit < limit { return #cast(isize, at + hit) }
+      at += limit
+      continue
+    }
+    // Fast path: SIMD search completely inside this leaf chunk.
+    in_chunk_end := chunk.len
+    if at + in_chunk_end > high + query.len {
+      in_chunk_end = high + query.len - at
+    }
+    if in_chunk_end >= query.len {
+      found := buf_bytes.find(chunk[..in_chunk_end], query) catch in_chunk_end
+      if found < in_chunk_end && found < limit { return #cast(isize, at + found) }
+    }
+    // Check only the tail positions that cross into the next leaf chunk.
+    cross_start: usize = 0
+    if in_chunk_end + 1 > query.len {
+      cross_start = in_chunk_end + 1 - query.len
+    }
+    pos := cross_start
     for pos < limit {
-      hit := find_byte_in(sub, pos, first)
-      if hit >= limit { break }
-      cand := at + hit
-      if query.len == 1 || rope_equal_bytes(document.root, cand, query) {
-        return #cast(isize, cand)
-      }
-      pos = hit + 1
+      hit := buf_bytes.find_byte(chunk[pos..limit], first) catch limit
+      if hit >= limit - pos { break }
+      cand := at + pos + hit
+      if rope_equal_bytes(document.root, cand, query) { return #cast(isize, cand) }
+      pos += hit + 1
     }
     at += limit
   }
@@ -812,7 +839,6 @@ fn find_forward_in(document: *const Document, low: usize, high: usize, query: []
 fn find_backward_in(document: *const Document, low: usize, high: usize, query: []const u8) isize {
   if low > high { return -1 }
   first := query[0]
-  // Walk chunks forward within low..=high or scan backwards chunk by chunk.
   at := high + 1
   for at > low {
     run := rope_run(document.root, at - 1)
@@ -824,17 +850,46 @@ fn find_backward_in(document: *const Document, low: usize, high: usize, query: [
     if chunk_end > run.high {
       chunk_end = run.high
     }
-    data := #slice(run.data, run.high - run.low)
-    i := chunk_end - run.low
+    data := raw_const_bytes(run.data, run.high - run.low)
     stop := chunk_start - run.low
-    for i > stop {
-      i -= 1
-      if data[i] == first {
-        cand := run.low + i
-        if query.len == 1 || rope_equal_bytes(document.root, cand, query) {
-          return #cast(isize, cand)
-        }
+    end_idx := chunk_end - run.low
+    if query.len == 1 {
+      hit := buf_bytes.find_last_byte(data[stop..end_idx], first) catch end_idx
+      if hit < end_idx - stop { return #cast(isize, run.low + stop + hit) }
+      at = chunk_start
+      continue
+    }
+    // First check tail positions near run.high that cross into the next leaf.
+    cross_start := stop
+    if run.high - run.low + 1 > query.len {
+      tail_begin := (run.high - run.low) + 1 - query.len
+      if tail_begin > cross_start {
+        cross_start = tail_begin
       }
+    }
+    if cross_start < end_idx {
+      tail_end := end_idx
+      for tail_end > cross_start {
+        hit := buf_bytes.find_last_byte(data[cross_start..tail_end], first) catch tail_end
+        if hit >= tail_end - cross_start { break }
+        idx := cross_start + hit
+        cand := run.low + idx
+        if rope_equal_bytes(document.root, cand, query) { return #cast(isize, cand) }
+        tail_end = idx
+      }
+    }
+    // Then SIMD reverse-search positions whose full match fits inside this leaf.
+    in_end := end_idx
+    if in_end > cross_start {
+      in_end = cross_start
+    }
+    if in_end > stop {
+      search_end := in_end - 1 + query.len
+      if search_end > data.len {
+        search_end = data.len
+      }
+      found := buf_bytes.find_last(data[stop..search_end], query) catch search_end
+      if found < search_end - stop && found < in_end - stop { return #cast(isize, run.low + stop + found) }
     }
     at = chunk_start
   }
@@ -901,7 +956,7 @@ fn word_class(document: *const Document, at: usize, big: bool) u8 {
   byte := byte_at(document, at)
   if byte == 32 || byte == 9 || byte == 10 || byte == 13 { return 0 }
   if byte >= 128 && !big {
-    rune := utf8.decode(decode_window(document, at), 0)
+    rune := decode_at(document, at)
     category := unicode_category(#cast(i32, rune.codepoint))
     if category >= 23 && category <= 25 { return 0 }
     if category >= 1 && category <= 11 { return 1 }
@@ -1025,7 +1080,7 @@ pub fn codepoints(document: *const Document, low: usize, high: usize) usize {
     index: usize = 0
     for index < length {
       if length - index >= 8 && (#cast(usize, &text[index]) & 7) == 0 {
-        word := (#cast(*const u64, &text[index])).*
+        word := read_u64_aligned(text, index)
         // A continuation byte has its top bit set and next bit clear.
         bits := ((word & ~((word & 0x4040404040404040) << 1)) & 0x8080808080808080) >> 7
         pairs := (bits & 0x00ff00ff00ff00ff) + ((bits >> 8) & 0x00ff00ff00ff00ff)
@@ -1043,11 +1098,15 @@ pub fn codepoints(document: *const Document, low: usize, high: usize) usize {
   }
   return count
 }
-// Up to four bytes from offset, enough to decode one UTF-8 code point.
-fn decode_window(document: *const Document, offset: usize) []const u8 {
+// Decode one UTF-8 codepoint at offset without flattening across leaf boundaries.
+fn decode_at(document: *const Document, offset: usize) utf8.Decode {
+  chunk := chunk_at(document, offset)
+  if chunk.len >= 4 || offset + chunk.len >= document.length { return utf8.decode(chunk, 0) }
+  window: [4]u8
   high := offset + 4
   if high > document.length {
     high = document.length
   }
-  return range(document, offset, high)
+  copy_range(document, offset, high, window[..high - offset])
+  return utf8.decode(window[..high - offset], 0)
 }

@@ -11,7 +11,7 @@ from source_patch import patched
 import private_display  # hides the desktop display; see tests/private_display.py
 ROOT = Path(__file__).resolve().parents[1]
 DYN = str(Path(os.environ.get('DYN', ROOT.parent/'dyn/compiler/build/dyn-release')).resolve())
-SOURCE = r'''
+SOURCE = r'''#raw
 use io "core/io"
 use "core/slice"
 use byte_ops "core/bytes"
@@ -228,9 +228,11 @@ with tempfile.TemporaryDirectory(prefix='dna-native-text-') as directory:
     with (work/'oversized.ttf').open('wb') as output:output.truncate(67108865)
     SOURCE=patched(SOURCE, 'OVERSIZED_FONT_FILE', str(work/'oversized.ttf'))
     backend=patched((ROOT/'src/text/native.dyn').read_text(), 'use platform "../platform"', 'use platform "./platform"')
-    backend=re.sub(r'extern fn native_text_attach[^\n]+','fn native_text_attach(callbacks:*const NativeTextCallbacks) bool { return dna_native_text_attach(callbacks) }',backend)
-    backend=re.sub(r'extern fn native_tracked_create[^\n]+','fn native_tracked_create(engine:rawptr,font:rawptr,text:*const u8,length:usize) rawptr { return dna_text_create(engine,font,text,length) }',backend)
-    backend=re.sub(r'extern fn native_tracked_destroy[^\n]+','fn native_tracked_destroy(text:rawptr) { dna_text_destroy(text) }',backend)
+    raw_backend=(ROOT/'src/text/native_raw.dyn').read_text()
+    raw_backend=re.sub(r'extern fn native_text_attach[^\n]+','fn native_text_attach(callbacks:*const NativeTextCallbacks) bool { return dna_native_text_attach(callbacks) }',raw_backend)
+    raw_backend=re.sub(r'extern fn native_tracked_create[^\n]+','fn native_tracked_create(engine:rawptr,font:rawptr,text:*const u8,length:usize) rawptr { return dna_text_create(engine,font,text,length) }',raw_backend)
+    raw_backend=re.sub(r'extern fn native_tracked_destroy[^\n]+','fn native_tracked_destroy(text:rawptr) { dna_text_destroy(text) }',raw_backend)
+    (module/'native_raw.dyn').write_text(raw_backend + '\nfn raw_const_ptr<T>(ptr: *const T) rawptr { return #cast(rawptr, ptr) }\n')
     bridge=(ROOT/'src/native/dyn/memory_text.dyn').read_text()
     bridge=bridge[bridge.index('native_text_callbacks:'):]
     (module/'bridge.dyn').write_text(bridge+'\ntracked_texts:usize\nfn memory_active() bool { return true }\nfn memory_record(category:u32,size:usize,lifetime:u64,release:bool) { if release { tracked_texts-=1 } else { tracked_texts+=1 } }\n')

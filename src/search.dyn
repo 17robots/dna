@@ -5,7 +5,7 @@ struct SearchHistory { text: [4096]u8, length: usize }
 
 // The PCRE2 pattern for a search. The Vim keymap searches with Vim's
 // pattern syntax, shared with :s and :g; other keymaps use PCRE2 directly.
-fn search_query(app: *App, text: []const u8, output: []u8, regex: *VimRegex) []const u8 {
+fn search_query(app: *const App, text: []const u8, output: []u8, regex: *VimRegex) []const u8 {
   if !app.config.vim_keys || text.len == 0 { return text }
   length := vim_regex_query(text, true, vim_ignore(app, text), app.vim.ex.replacement[..app.vim.ex.replacement_length], output, regex)
   if !regex.valid {
@@ -17,8 +17,7 @@ fn search_query(app: *App, text: []const u8, output: []u8, regex: *VimRegex) []c
 // Vim \% position items in a / search are callouts checked at their place
 // in the pattern, in document positions.
 struct SearchCallout { app: *App, doc: *buffer.Document, regex: VimRegex, cursor: usize, compiled: *pattern.Pattern }
-fn search_callout(block: rawptr, data: rawptr) i32 {
-  context := #cast(*SearchCallout, data)
+fn search_callout(block: rawptr, context: *SearchCallout) i32 {
   number := #cast(usize, pattern.callout_number(block))
   if number == 0 || number > context.regex.filter_count { return 0 }
   position := context.compiled.base + pattern.callout_position(block)
@@ -108,7 +107,6 @@ fn search_highlight_history(app: *App) {
     search_clear_highlights(app)
     return
   }
-  doc := target.doc
   regex := VimRegex{}
   query_buf: [4400]u8
   typed := search_query(app, app.search_history.text[..app.search_history.length], query_buf[..], &regex)
@@ -130,11 +128,15 @@ fn search_highlight_history(app: *App) {
   }
   app.search_state.explorer = false
   app.search_state.highlight_active = true
-  search_update_counts(app, doc, compiled)
+  search_update_counts(app, compiled)
 }
 
-fn search_update_counts(app: *App, doc: *const buffer.Document, compiled: *pattern.Pattern) {
+fn search_update_counts(app: *App, compiled: *pattern.Pattern) {
   state := &app.search_state
+  doc := app.documents.current
+  if state.explorer {
+    doc = app.explorer.document
+  }
   state.match_index = 0
   state.match_total = 0
   state.match_capped = false
@@ -177,13 +179,15 @@ fn search_update_counts(app: *App, doc: *const buffer.Document, compiled: *patte
   }
 }
 
-fn search_active_pattern(app: *App, output: []u8, regex: *VimRegex) []const u8 {
-  raw: []const u8 = ""
-  if app.prompt_state.panel == .Search {
-    raw = app.prompt_state.text[..app.prompt_state.length]
-  } else if app.search_state.highlight_active && app.search_history.length > 0 {
-    raw = app.search_history.text[..app.search_history.length]
+fn search_active_raw(app: *const App) []const u8 {
+  if app.prompt_state.panel == .Search { return app.prompt_state.text[..app.prompt_state.length] }
+  if app.search_state.highlight_active && app.search_history.length > 0 {
+    return app.search_history.text[..app.search_history.length]
   }
+  return ""
+}
+fn search_active_pattern(app: *App, output: []u8, regex: *VimRegex) []const u8 {
+  raw := search_active_raw(app)
   if raw.len == 0 { return output[..0] }
   return search_query(app, raw, output, regex)
 }
@@ -195,28 +199,52 @@ struct SearchHighlightCache {
   end: usize,
   query_hash: u64,
   query_len: usize,
+  query_flags: u8,
+  rep_hash: u64,
+  filtered: bool,
   count: usize,
   starts: [256]usize,
   ends: [256]usize,
 }
-search_hl_cache: SearchHighlightCache
 
-fn draw_search_highlights(renderer: rawptr, app: *App, doc: *const buffer.Document, text: *const LineLayout, viewport: TextViewport, typography: *Typography, x: f32, y: f32, scroll_x: f32, scroll_y: f32, right: f32) {
+fn draw_search_highlights(renderer: rawptr, app: *App, text: *const LineLayout, viewport: TextViewport, typography: *const Typography, x: f32, y: f32, scroll_x: f32, scroll_y: f32, right: f32) {
+  doc := app.documents.current
   if doc == nil || viewport.end <= viewport.start { return }
   if app.prompt_state.panel != .Search && !app.search_state.highlight_active { return }
   if app.prompt_state.panel == .Search && app.search_state.explorer { return }
   if app.prompt_state.panel != .Search && app.search_state.match_identity != 0 && app.search_state.match_identity != app.documents.slots[app.documents.active].identity {
     return
   }
-  query_buf: [4400]u8
-  regex := VimRegex{}
-  typed := search_active_pattern(app, query_buf[..], &regex)
-  if typed.len == 0 || regex.filter_count > 0 { return }
+  raw := search_active_raw(app)
+  if raw.len == 0 { return }
   span_len := viewport.end - viewport.start
   if span_len > 262144 { return }
   doc_id := #cast(usize, doc)
-  qh := line_hash(typed)
-  if search_hl_cache.doc_id != doc_id || search_hl_cache.revision != doc.revision || search_hl_cache.start != viewport.start || search_hl_cache.end != viewport.end || search_hl_cache.query_hash != qh || search_hl_cache.query_len != typed.len {
+  qh := line_hash(raw)
+  qflags: u8 = 0
+  rhash: u64 = 0
+  if app.config.vim_keys {
+    qflags = 1
+    if vim_ignore(app, raw) {
+      qflags = 3
+    }
+    rhash = line_hash(app.vim.ex.replacement[..app.vim.ex.replacement_length])
+  }
+  if ui_state().search_hl.doc_id != doc_id || ui_state().search_hl.revision != doc.revision || ui_state().search_hl.start != viewport.start || ui_state().search_hl.end != viewport.end || ui_state().search_hl.query_hash != qh || ui_state().search_hl.query_len != raw.len || ui_state().search_hl.query_flags != qflags || ui_state().search_hl.rep_hash != rhash {
+    query_buf: [4400]u8
+    regex := VimRegex{}
+    typed := search_query(app, raw, query_buf[..], &regex)
+    ui_state().search_hl.doc_id = doc_id
+    ui_state().search_hl.revision = doc.revision
+    ui_state().search_hl.start = viewport.start
+    ui_state().search_hl.end = viewport.end
+    ui_state().search_hl.query_hash = qh
+    ui_state().search_hl.query_len = raw.len
+    ui_state().search_hl.query_flags = qflags
+    ui_state().search_hl.rep_hash = rhash
+    ui_state().search_hl.filtered = typed.len == 0 || regex.filter_count > 0
+    ui_state().search_hl.count = 0
+    if ui_state().search_hl.filtered { return }
     local_compiled := pattern.Pattern{}
     use_local := false
     compiled_ptr := search_highlight_cache(app, typed, &local_compiled, &use_local)
@@ -225,24 +253,17 @@ fn draw_search_highlights(renderer: rawptr, app: *App, doc: *const buffer.Docume
         pattern.close(&local_compiled)
       }
     }
-    search_hl_cache.doc_id = doc_id
-    search_hl_cache.revision = doc.revision
-    search_hl_cache.start = viewport.start
-    search_hl_cache.end = viewport.end
-    search_hl_cache.query_hash = qh
-    search_hl_cache.query_len = typed.len
-    search_hl_cache.count = 0
     if compiled_ptr.valid {
       window_text := buffer.range(doc, viewport.start, viewport.end)
       at: usize = 0
-      for at < window_text.len && search_hl_cache.count < 256 {
+      for at < window_text.len && ui_state().search_hl.count < 256 {
         found := pattern.find_checked(compiled_ptr, window_text, at)
         if found.error || !found.found { break }
         if found.end > found.start {
-          idx := search_hl_cache.count
-          search_hl_cache.starts[idx] = viewport.start + found.start
-          search_hl_cache.ends[idx] = viewport.start + found.end
-          search_hl_cache.count += 1
+          idx := ui_state().search_hl.count
+          ui_state().search_hl.starts[idx] = viewport.start + found.start
+          ui_state().search_hl.ends[idx] = viewport.start + found.end
+          ui_state().search_hl.count += 1
         }
         if found.end > at {
           at = found.end
@@ -253,8 +274,9 @@ fn draw_search_highlights(renderer: rawptr, app: *App, doc: *const buffer.Docume
       }
     }
   }
-  for idx in 0..search_hl_cache.count {
-    draw_search_match_range(renderer, doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, search_hl_cache.starts[idx], search_hl_cache.ends[idx])
+  if ui_state().search_hl.filtered { return }
+  for idx in 0..ui_state().search_hl.count {
+    draw_search_match_range(renderer, doc, text, viewport, typography, x, y, scroll_x, scroll_y, right, ui_state().search_hl.starts[idx], ui_state().search_hl.ends[idx])
   }
 }
 
@@ -548,13 +570,13 @@ fn search_preview(app: *App) {
   }
   callout := SearchCallout{ app: app, doc: state.document, regex: preview_regex, cursor: state.primary.cursor, compiled: compiled_ptr }
   if preview_regex.filter_count > 0 {
-    pattern.set_callout(compiled_ptr, search_callout, #cast(rawptr, &callout))
+    pattern.set_callout_typed(compiled_ptr, search_callout, &callout)
   }
   if app.prompt_state.panel == .Search {
     state.status = search_apply(state.document, compiled_ptr, state.extend, app.input_state.search_backwards)
     if state.status == .Found {
       state.highlight_active = true
-      search_update_counts(app, state.document, compiled_ptr)
+      search_update_counts(app, compiled_ptr)
     } else {
       search_clear_highlights(app)
     }
@@ -655,7 +677,7 @@ fn search_repeat(app: *App, backwards: bool, explorer: bool) {
   regex := VimRegex{}
   query: [4400]u8
   typed := search_query(app, app.search_history.text[..app.search_history.length], query[..], &regex)
-  if doc.length >= pattern.BackgroundMinimum && doc.secondary.count == 0 && regex.filter_count == 0 && search_repeat_windowed(app, doc, typed, extending, backwards) {
+  if doc.length >= pattern.BackgroundMinimum && doc.secondary.count == 0 && regex.filter_count == 0 && search_repeat_windowed(app, explorer, typed, extending, backwards) {
     return
   }
   same_query := regex.filter_count == 0 && app.search_state.hl_cached && app.search_state.hl_query_len == typed.len && buffer.equal(app.search_state.hl_query[..app.search_state.hl_query_len], typed)
@@ -681,13 +703,15 @@ fn search_repeat(app: *App, backwards: bool, explorer: bool) {
   }
   callout := SearchCallout{ app: app, doc: doc, regex: regex, cursor: buffer.head(doc), compiled: compiled_ptr }
   if regex.filter_count > 0 {
-    pattern.set_callout(compiled_ptr, search_callout, #cast(rawptr, &callout))
+    pattern.set_callout_typed(compiled_ptr, search_callout, &callout)
   }
   result := search_apply(doc, compiled_ptr, extending, backwards)
   if result != .Found {
     search_clear_highlights(app)
     macro_fail(app)
-    status_error_with(app, "Pattern not found: ", app.search_history.text[..app.search_history.length])
+    pattern_buf: [512]u8
+    pattern_len := copy_text(pattern_buf[..], app.search_history.text[..app.search_history.length])
+    status_error_with(app, "Pattern not found: ", pattern_buf[..pattern_len])
   } else {
     active_id: u64 = 0
     if !explorer {
@@ -707,13 +731,17 @@ fn search_repeat(app: *App, backwards: bool, explorer: bool) {
       }
       app.search_state.match_cursor = buffer.start(doc)
     } else {
-      search_update_counts(app, doc, compiled_ptr)
+      search_update_counts(app, compiled_ptr)
     }
   }
 }
 // Repeat a search in a large document with the worker's windowed search,
 // waiting for it: a backward step there never rescans from the top.
-fn search_repeat_windowed(app: *App, doc: *buffer.Document, typed: []const u8, extending: bool, backwards: bool) bool {
+fn search_repeat_windowed(app: *App, explorer: bool, typed: []const u8, extending: bool, backwards: bool) bool {
+  doc := app.documents.current
+  if explorer {
+    doc = app.explorer.document
+  }
   original := buffer.Selection{ anchor: doc.anchor, cursor: doc.cursor }
   task := pattern.task_start(typed, doc, search_base(doc, original, backwards), backwards)
   if task == nil { return false }
@@ -726,7 +754,9 @@ fn search_repeat_windowed(app: *App, doc: *buffer.Document, typed: []const u8, e
     doc.cursor = selection.cursor
   } else {
     macro_fail(app)
-    status_error_with(app, "Pattern not found: ", app.search_history.text[..app.search_history.length])
+    pattern_buf: [512]u8
+    pattern_len := copy_text(pattern_buf[..], app.search_history.text[..app.search_history.length])
+    status_error_with(app, "Pattern not found: ", pattern_buf[..pattern_len])
   }
   return true
 }

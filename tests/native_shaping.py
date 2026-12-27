@@ -30,7 +30,8 @@ pub fn native_fill(renderer:rawptr,x,y,w,h:f32)bool{return renderer!=nil}
 pub fn native_text_cached_bitmap(renderer:rawptr,key:u64,pixels:*const u8,width,height:i32,x,y:f32,r,g,b,a:u8)bool{return renderer!=nil && pixels!=nil && width>0 && height>0}
 pub fn native_text_clip_x(renderer:rawptr,left:*f32,right:*f32)bool{return false}
 '''
-SOURCE=r'''use "core/slice"
+SOURCE=r'''#raw
+use "core/slice"
 pub struct Substring {flags:u32,offset:i32,length:i32,line:i32,cluster:i32,x:i32,y:i32,width:i32,height:i32}
 fn check(ok:bool){if !ok{#panic("native shaping oracle")}}
 fn close_enough(a,b:f64)bool{return a-b<0.0001 && b-a<0.0001}
@@ -60,9 +61,11 @@ with tempfile.TemporaryDirectory(prefix='dna-shaping-') as directory:
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',str(work/'oracle.c'),*flags,'-o',str(work/'oracle')],check=True)
     platform=work/'platform';platform.mkdir();(platform/'platform.dyn').write_text(PLATFORM)
     backend=patched((ROOT/'src/text/native.dyn').read_text(), 'use platform "../platform"', 'use platform "./platform"')
-    backend=re.sub(r'extern fn native_text_attach[^\n]+','fn native_text_attach(callbacks:*const NativeTextCallbacks)bool{return dna_native_text_attach(callbacks)}',backend)
-    backend=re.sub(r'extern fn native_tracked_create[^\n]+','fn native_tracked_create(engine:rawptr,font:rawptr,text:*const u8,length:usize)rawptr{return dna_text_create(engine,font,text,length)}',backend)
-    backend=re.sub(r'extern fn native_tracked_destroy[^\n]+','fn native_tracked_destroy(text:rawptr){dna_text_destroy(text)}',backend)
+    raw_backend=(ROOT/'src/text/native_raw.dyn').read_text()
+    raw_backend=re.sub(r'extern fn native_text_attach[^\n]+','fn native_text_attach(callbacks:*const NativeTextCallbacks)bool{return dna_native_text_attach(callbacks)}',raw_backend)
+    raw_backend=re.sub(r'extern fn native_tracked_create[^\n]+','fn native_tracked_create(engine:rawptr,font:rawptr,text:*const u8,length:usize)rawptr{return dna_text_create(engine,font,text,length)}',raw_backend)
+    raw_backend=re.sub(r'extern fn native_tracked_destroy[^\n]+','fn native_tracked_destroy(text:rawptr){dna_text_destroy(text)}',raw_backend)
+    (work/'native_raw.dyn').write_text(raw_backend + '\nfn raw_const_ptr<T>(ptr: *const T) rawptr { return #cast(rawptr, ptr) }\n')
     bridge=(ROOT/'src/native/dyn/memory_text.dyn').read_text();bridge=bridge[bridge.index('native_text_callbacks:'):]
     (work/'bridge.dyn').write_text(bridge+'\nfn memory_active()bool{return false}\nfn memory_record(category:u32,size:usize,lifetime:u64,release:bool){}\n')
     (work/'text.dyn').write_text(backend)

@@ -111,7 +111,8 @@ fn main(){
  }
 }
 '''
-TUI=r'''use text "./text"
+TUI=r'''#raw
+use text "./text"
 use platform "./platform"
 fn check(ok:bool){if !ok{#panic("TUI selection geometry")}}
 struct Captured {count:usize,width:i32,first:i32,last:i32,stop:bool}
@@ -200,9 +201,11 @@ with tempfile.TemporaryDirectory(prefix='dna-selection-') as directory:
     subprocess.run(['cc','-std=c11','-O2',str(work/'oracle.c'),*flags,'-o',str(work/'oracle')],check=True)
     stage=work/'native';stage.mkdir();(stage/'platform').mkdir();(stage/'platform/platform.dyn').write_text(PLATFORM)
     backend=patched((ROOT/'src/text/native.dyn').read_text(), 'use platform "../platform"', 'use platform "./platform"')
-    backend=re.sub(r'extern fn native_text_attach[^\n]+','fn native_text_attach(callbacks:*const NativeTextCallbacks)bool{return dna_native_text_attach(callbacks)}',backend)
-    backend=re.sub(r'extern fn native_tracked_create[^\n]+','fn native_tracked_create(engine:rawptr,font:rawptr,text:*const u8,length:usize)rawptr{return dna_text_create(engine,font,text,length)}',backend)
-    backend=re.sub(r'extern fn native_tracked_destroy[^\n]+','fn native_tracked_destroy(text:rawptr){dna_text_destroy(text)}',backend)
+    raw_backend=(ROOT/'src/text/native_raw.dyn').read_text()
+    raw_backend=re.sub(r'extern fn native_text_attach[^\n]+','fn native_text_attach(callbacks:*const NativeTextCallbacks)bool{return dna_native_text_attach(callbacks)}',raw_backend)
+    raw_backend=re.sub(r'extern fn native_tracked_create[^\n]+','fn native_tracked_create(engine:rawptr,font:rawptr,text:*const u8,length:usize)rawptr{return dna_text_create(engine,font,text,length)}',raw_backend)
+    raw_backend=re.sub(r'extern fn native_tracked_destroy[^\n]+','fn native_tracked_destroy(text:rawptr){dna_text_destroy(text)}',raw_backend)
+    (stage/'native_raw.dyn').write_text(raw_backend + '\nfn raw_const_ptr<T>(ptr: *const T) rawptr { return #cast(rawptr, ptr) }\n')
     bridge=(ROOT/'src/native/dyn/memory_text.dyn').read_text();bridge=bridge[bridge.index('native_text_callbacks:'):]
     (stage/'bridge.dyn').write_text(bridge+'\nfn memory_active()bool{return false}\nfn memory_record(category:u32,size:usize,lifetime:u64,release:bool){}\n')
     (stage/'text.dyn').write_text(backend)
@@ -224,7 +227,7 @@ with tempfile.TemporaryDirectory(prefix='dna-selection-') as directory:
                     lines+=[f'check(received.regions[{i}].x=={left} && received.regions[{i}].width=={right-left} && received.regions[{i}].offset=={low} && received.regions[{i}].length=={high-low} && received.regions[{i}].line==0 && received.regions[{i}].y==0 && received.regions[{i}].height>0)']
                 lines+=['}']
         lines+=['ttf_destroy(handle)','}'];cases.append('\n'.join(lines))
-    source='use "core/slice"\n'+SUBSTRING+patched(patched(NATIVE, 'FONT_PATH', str(font)), 'CASES', '\n'.join(cases))
+    source='#raw\nuse "core/slice"\n'+SUBSTRING+patched(patched(NATIVE, 'FONT_PATH', str(font)), 'CASES', '\n'.join(cases))
     counter=[0]
     def number(match):counter[0]+=1;return 'check_'+str(counter[0])+'('
     source=re.sub(r'\bcheck\(',number,source)
@@ -236,9 +239,11 @@ with tempfile.TemporaryDirectory(prefix='dna-selection-') as directory:
     for name in ['platform','text','host','cstring']:shutil.copytree(ROOT/'src'/name,stage/name)
     shutil.copyfile(ROOT/'modules/stubs/platform_gui.dyn',stage/'platform/gui.dyn')
     shutil.copyfile(ROOT/'modules/stubs/text_native.dyn',stage/'text/native.dyn')
+    (stage/'platform/gui_raw.dyn').unlink()
+    (stage/'text/native_raw.dyn').unlink()
     shutil.rmtree(stage/'platform/native_present')
     shutil.rmtree(stage/'platform/backend')
-    with (stage/'platform/tui.dyn').open('a') as stream:stream.write('\npub fn selection_probe_active(){state.active=true}\n')
+    with (stage/'platform/tui.dyn').open('a') as stream:stream.write('\npub fn selection_probe_active(){tui_state().state.active=true}\n')
     (stage/'main.dyn').write_text(TUI)
     native=ROOT/'build/deps/install/lib'
     if not (native/'libdna_native.so').exists():raise SystemExit('Run just deps before TUI selection adapter oracle')

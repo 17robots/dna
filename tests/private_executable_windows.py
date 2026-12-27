@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 
-SOURCE = r'''use io "core/io"
+SOURCE = r'''#raw
+use io "core/io"
 use fs "std/fs"
 use loader "std/dynlib"
 fn write_payload(executable:bool, path:str) {

@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 # code calls into. Modules without files are part of the shared core today.
 SLOTS = {
     'keymaps': {'helix': [], 'vim': ['vim.dyn', 'vim_dispatch.dyn', 'vim_motions.dyn', 'vim_operators.dyn']},
-    'frontends': {'gui': ['platform/gui.dyn', 'text/native.dyn'], 'tui': []},
+    'frontends': {'gui': ['platform/gui.dyn', 'platform/gui_raw.dyn', 'text/native.dyn', 'text/native_raw.dyn'], 'tui': []},
     'explorers': {'buffer': [], 'tree': ['tree_explorer.dyn', 'tree_view.dyn']},
     'pickers': {'full': [], 'compact': ['picker_compact.dyn'], 'dropdown': ['picker_dropdown.dyn']},
 }

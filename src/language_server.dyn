@@ -9,19 +9,22 @@ use "core/slice"
 use "core/sync/atomic"
 
 struct LspJsonOutput { bytes: []u8, used: usize, writing: bool }
-fn lsp_json_overlap(out: []u8, source: []const u8) bool {
-  if out.len == 0 || source.len == 0 { return false }
+fn lsp_json_overlap_range(out: []u8, input: usize, size: usize) bool {
+  if out.len == 0 || size == 0 { return false }
   destination := #cast(usize, &out[0])
-  input := #cast(usize, &source[0])
   if input >= destination { return input - destination < out.len }
-  return destination - input < source.len
+  return destination - input < size
+}
+fn lsp_json_overlap(out: []u8, source: []const u8) bool {
+  if source.len == 0 { return false }
+  return lsp_json_overlap_range(out, #cast(usize, &source[0]), source.len)
 }
 // Raw strings also need checking: escaped bytes may be emitted from SDK
 // constants rather than the original source slice. Protect tree metadata too.
 fn lsp_json_sources(out: []u8, value: *const json.Value, depth: usize) bool {
   if value == nil || depth > 256 { return false }
   if value.kind == .Missing { return false }
-  if lsp_json_overlap(out, #slice((#cast(*const u8, value)), #sizeof(json.Value))) || lsp_json_overlap(out, value.text) || lsp_json_overlap(out, value.key) {
+  if lsp_json_overlap_range(out, #cast(usize, value), #sizeof(json.Value)) || lsp_json_overlap(out, value.text) || lsp_json_overlap(out, value.key) {
     return false
   }
   if !utf8.valid(value.key) { return false }
@@ -32,8 +35,7 @@ fn lsp_json_sources(out: []u8, value: *const json.Value, depth: usize) bool {
   }
   return true
 }
-fn lsp_json_write(data: rawptr, source: []const u8) usize!io.IoErr {
-  output := #cast(*LspJsonOutput, data)
+fn lsp_json_write(output: *LspJsonOutput, source: []const u8) usize!io.IoErr {
   if source.len > output.bytes.len - output.used || (!output.writing && lsp_json_overlap(output.bytes, source)) {
     fail .Capacity
   }
@@ -46,7 +48,7 @@ fn lsp_json_write(data: rawptr, source: []const u8) usize!io.IoErr {
 fn lsp_json_encode(out: []u8, value: *const json.Value) []u8 {
   if !lsp_json_sources(out, value, 0) { return out[..0] }
   output := LspJsonOutput{ bytes: out }
-  writer := io.Writer{ data: #cast(rawptr, &output), write: lsp_json_write }
+  writer := io.writer(&output, lsp_json_write)
   json.write(writer, value) catch {
     return out[..0]
   }
@@ -77,7 +79,7 @@ fn lsp_escape(out: *u8, bytes: []const u8) usize {
         plain += 1
         continue
       }
-      word := #cast(*const u64, &bytes[plain]).*
+      word := buffer.read_u64_aligned(bytes, plain)
       quote := word ^ 0x2222222222222222
       slash := word ^ 0x5c5c5c5c5c5c5c5c
       // The subtractions borrow across bytes on purpose (SWAR); they wrap.
@@ -88,7 +90,7 @@ fn lsp_escape(out: *u8, bytes: []const u8) usize {
     }
     if plain > at {
       if out != nil {
-        _ = buffer.copy_bytes(&#slice(out, used + plain - at)[used], &bytes[at], plain - at)
+        _ = buffer.copy_bytes(&raw_bytes_mut(out, used + plain - at)[used], &bytes[at], plain - at)
       }
       used += plain - at
       at = plain
@@ -103,7 +105,7 @@ fn lsp_escape(out: *u8, bytes: []const u8) usize {
       needed = 6
     }
     if out != nil {
-      target := #slice(out, used + needed)
+      target := raw_bytes_mut(out, used + needed)
       if needed == 1 {
         target[used] = byte
       } else if needed == 6 {
@@ -149,7 +151,7 @@ fn lsp_escape_job(job: *LspEscapeJob) {
     if job.out == nil {
       size += lsp_escape(nil, chunk)
     } else {
-      size += lsp_escape(&#slice(job.out, size + 1)[size], chunk)
+      size += lsp_escape(&raw_bytes_mut(job.out, size + 1)[size], chunk)
     }
     at += chunk.len
   }
@@ -168,7 +170,7 @@ fn lsp_escape_run(jobs: []LspEscapeJob) {
     threads: [16]*thread.Thread
     started: [16]bool
     for index in 1..jobs.len {
-      threads[index] = thread.spawn(lsp_escape_job, &jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
+      threads[index] = raw_spawn_lsp_escape(lsp_escape_job, &jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
       started[index] = threads[index] != nil
     }
     lsp_escape_job(&jobs[0])
@@ -235,18 +237,6 @@ fn lsp_json_string(out: []u8, source: []const u8) []u8 {
   return lsp_json_encode(out, &value)
 }
 
-extern fn rpc_open "dna_rpc_open"(command: *const u8, directory: *const u8) rawptr
-extern fn rpc_send "dna_rpc_send"(rpc: rawptr, bytes: *const u8, length: usize) i32
-extern fn rpc_send_begin "dna_rpc_send_begin"(rpc: rawptr, capacity: usize) *u8
-extern fn rpc_send_commit "dna_rpc_send_commit"(rpc: rawptr, length: usize) i32
-extern fn rpc_send_abort "dna_rpc_send_abort"(rpc: rawptr)
-extern fn rpc_send_park "dna_rpc_send_park"(rpc: rawptr) i32
-extern fn rpc_send_finish "dna_rpc_send_finish"(rpc: rawptr, length: usize) i32
-extern fn rpc_size "dna_rpc_size"(rpc: rawptr) isize
-extern fn rpc_take "dna_rpc_take"(rpc: rawptr, bytes: *u8, capacity: usize) isize
-extern fn rpc_log "dna_rpc_log"(rpc: rawptr, bytes: *u8, capacity: usize) usize
-extern fn rpc_close "dna_rpc_close"(rpc: rawptr)
-
 nocopy struct LspDocument {
   shadow: LspShadow,
   end: lsp.Position,
@@ -293,7 +283,7 @@ fn lsp_encode_launch(encode: *LspEncode) {
   pool := encode.pool
   in pool.mem {
     for index in 0..encode.workers {
-      pool.threads[index] = thread.spawn(lsp_escape_job, &encode.jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
+      pool.threads[index] = raw_spawn_lsp_escape(lsp_escape_job, &encode.jobs[index], thread.SpawnOptions{ stack_size: LspEscapeStack }) catch nil
       encode.started[index] = pool.threads[index] != nil
       if !encode.started[index] {
         lsp_escape_job(&encode.jobs[index])
@@ -639,7 +629,9 @@ fn lsp_failure_summary(log: []const u8) []const u8 {
 // A server failed: remember why for its language and report it in one line.
 fn lsp_server_failure(app: *App, index: usize, reason: []const u8) {
   server := &app.lsp.servers[index]
-  lsp_failure_record(app, server.language[..server.length], reason)
+  lang_buf: [65]u8
+  lang_len := copy_text(lang_buf[..], server.language[..server.length])
+  lsp_failure_record(app, lang_buf[..lang_len], reason)
   command := server.command[..c.string_length(&server.command[0], 4096)]
   program := command
   for end in 0..command.len {
@@ -1009,6 +1001,13 @@ fn lsp_sync_slot(app: *App, index: usize, slot_index: usize, force: bool) bool {
       prefix = changed.low
       old_high = changed.old_high
       high = changed.high
+      for prefix > 0 && ((prefix < shadow.snapshot.length && (buffer.snapshot_byte_at(&shadow.snapshot, prefix) & 192) == 128) || (prefix < doc.length && (buffer.byte_at(doc, prefix) & 192) == 128)) {
+        prefix -= 1
+      }
+      for old_high < shadow.snapshot.length && high < doc.length && (buffer.snapshot_byte_at(&shadow.snapshot, old_high) & 192) == 128 {
+        old_high += 1
+        high += 1
+      }
     } else {
       // Reloads and journal overflow require a full diff against the sent text.
       common := buffer.snapshot_common(&shadow.snapshot, doc)
@@ -1047,17 +1046,17 @@ fn lsp_sync_slot(app: *App, index: usize, slot_index: usize, force: bool) bool {
   if capacity > 1073741824 {
     capacity = 1073741824
   }
-  if !work_acquire(app, work, 65536 + 64, "lsp_send") {
+  if !work_acquire(app, .LspSend, 65536 + 64, "lsp_send") {
     lsp_allocation_retry(server, platform.ticks())
     return false
   }
   target := rpc_send_begin(server.process, capacity)
   if target == nil {
-    work_finish(app, work, "lsp_send")
+    work_finish(app, .LspSend, "lsp_send")
     lsp_allocation_retry(server, platform.ticks())
     return false
   }
-  message := #slice(target, capacity)
+  message := raw_bytes_mut(target, capacity)
   work_mem := &work.slab.mem
   escaped: []u8
   in work_mem {
@@ -1100,16 +1099,25 @@ fn lsp_sync_slot(app: *App, index: usize, slot_index: usize, force: bool) bool {
   }
   // Large bodies are escaped by worker threads while the editor keeps
   // running; the transport holds later messages until this one is framed.
-  parked := server.encode == nil && sent_high - sent_low >= LspParallelEscape && lsp_encode_start(server, message, used, doc, sent_low, sent_high, opening)
-  if parked {
-    if rpc_send_park(server.process) == 0 {
-      #panic("cannot park language-server message")
+  // Park first: when later_length > 0 the transport falls back to build_later
+  // and refuses parking, so we cleanly fall back to synchronous encoding.
+  parked := false
+  if server.encode == nil && sent_high - sent_low >= LspParallelEscape && buffer.parallel_workers() >= 2 && message.len >= used + 32 && rpc_send_park(server.process) != 0 {
+    if lsp_encode_start(server, message, used, doc, sent_low, sent_high, opening) {
+      parked = true
+    } else {
+      _ = rpc_send_finish(server.process, 0)
+      work_finish(app, .LspSend, "lsp_send")
+      lsp_note(app, "Cannot encode document for language server.")
+      lsp_allocation_retry(server, platform.ticks())
+      return false
     }
-  } else {
+  }
+  if !parked {
     quoted := lsp_json_document(message[used..capacity - 16], doc, sent_low, sent_high)
     if quoted.len == 0 {
       rpc_send_abort(server.process)
-      work_finish(app, work, "lsp_send")
+      work_finish(app, .LspSend, "lsp_send")
       lsp_note(app, "Cannot encode document for language server.")
       lsp_allocation_retry(server, platform.ticks())
       return false
@@ -1123,7 +1131,7 @@ fn lsp_sync_slot(app: *App, index: usize, slot_index: usize, force: bool) bool {
     }
   }
   delivered := parked || rpc_send_commit(server.process, used) != 0
-  work_finish(app, work, "lsp_send")
+  work_finish(app, .LspSend, "lsp_send")
   if !delivered {
     lsp_note(app, "Language server queue full or disconnected; restart with :lsp-restart.")
     lsp_stop(app, index)
@@ -1221,7 +1229,7 @@ fn lsp_saved(app: *App, index: usize, slot_index: usize) {
     lsp_stop(app, index)
     return
   }
-  message := #slice(target, capacity)
+  message := raw_bytes_mut(target, capacity)
   used: usize = 0
   lsp_header(message, &used, "textDocument/didSave", 0)
   add_text(message, &used, "{\"textDocument\":{\"uri\":")

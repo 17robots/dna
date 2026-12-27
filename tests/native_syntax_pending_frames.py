@@ -14,7 +14,7 @@ if not private_display.available():
 ROOT=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='dna-syntax-frames-',dir=ROOT/'build') as temporary:
     work=Path(temporary);stage=work/'src';shutil.copytree(ROOT/'src',stage)
-    for name in ('native_typing_frame_smoke.dyn','native_syntax_pending_frame_smoke.dyn'):
+    for name in ('smoke_raw.dyn','native_typing_frame_smoke.dyn','native_syntax_pending_frame_smoke.dyn'):
         shutil.copyfile(ROOT/'tests/editor'/name,stage/name)
     gui=stage/'platform/gui.dyn';source=gui.read_text()
     begin=source.index('fn gui_present(');end=source.index('\nfn gui_scale(',begin)

@@ -69,27 +69,45 @@ fn change_case_one(document: *Document, mode: u8) {
   // ASCII case changes preserve byte lengths, line indexes and tracked marks.
   size := high - low
   changed: bool = false
-  region scratch(label: "dna.buffer.case") {
-    output := #alloc([]u8, size + 1)
-    for at in low..high {
-      original := byte_at(document, at)
-      byte := original
-      if byte >= 65 && byte <= 90 && mode != 2 {
-        byte += 32
-      } else if byte >= 97 && byte <= 122 && mode != 1 {
-        byte -= 32
+  if size > 0 {
+    block := rope_block_alloc(size)
+    block.refs = 1
+    output := raw_bytes(block.bytes, size)
+    pos := low
+    written: usize = 0
+    for pos < high {
+      chunk := chunk_at(document, pos)
+      take := chunk.len
+      if take > high - pos {
+        take = high - pos
       }
-      output[at - low] = byte
-      if byte != original {
-        changed = true
+      for i in 0..take {
+        original := chunk[i]
+        byte := original
+        if byte >= 65 && byte <= 90 && mode != 2 {
+          byte += 32
+        } else if byte >= 97 && byte <= 122 && mode != 1 {
+          byte -= 32
+        }
+        output[written + i] = byte
+        if byte != original {
+          changed = true
+        }
       }
+      written += take
+      pos += take
     }
     if changed {
-      root := rope_replace(rope_retain(document.root), low, high, output[..size])
+      middle := rope_from_block(block, size)
+      head := rope_split(rope_retain(document.root), low)
+      tail := rope_split(head.right, size)
+      rope_release(tail.left)
+      root := rope_join(rope_join(head.left, middle), tail.right)
       before_change(document, low, high)
       set_root(document, root)
       document.revision += 1
     }
+    rope_block_release(block)
   }
   document.anchor = low
   document.cursor = high
@@ -132,7 +150,7 @@ fn indent_lines_one(document: *Document, unindent: bool, count: usize, width: us
   if tabs {
     spaces = count
   }
-  if !unindent && rows > Capacity / spaces { return false }
+  if !unindent && (rows > Capacity / spaces || document.length > Capacity - rows * spaces) { return false }
   checkpoint(document)
   padding: [16000]u8
   if !unindent {
@@ -214,86 +232,107 @@ fn indent_lines_one(document: *Document, unindent: bool, count: usize, width: us
   if unindent {
     changed_end += indentation_removed(document, changed_end, count, width)
   }
-  // Build the rewritten rows in one linear chunk pass, then swap them in as
-  // one tree edit.
+  // Build the rewritten rows in one linear chunk pass directly into the final
+  // RopeBlock (avoiding a scratch region allocation and second full-span copy),
+  // then splice it in as one tree edit.
   capacity := high - low
   if !unindent {
     capacity += rows * spaces
   }
   written: usize = 0
-  root: *RopeNode = nil
-  region scratch(label: "dna.buffer.indent") {
-    out_slice := #alloc([]u8, capacity + 1)
-    pos := low
-    at_line_start := true
-    for pos < high {
-      if at_line_start && unindent {
-        pos += indentation_removed(document, pos, count, width)
-        if pos > high {
-          pos = high
-        }
-        at_line_start = false
-        if pos >= high { break }
+  block := rope_block_alloc(capacity)
+  block.refs = 1
+  out_slice := raw_bytes(block.bytes, capacity)
+  pad_fill: u8 = 32
+  if tabs {
+    pad_fill = 9
+  }
+  pos := low
+  at_line_start := true
+  for pos < high {
+    if at_line_start && unindent {
+      pos += indentation_removed(document, pos, count, width)
+      if pos > high {
+        pos = high
       }
-      chunk := chunk_at(document, pos)
-      take := chunk.len
-      if take > high - pos {
-        take = high - pos
-      }
-      off: usize = 0
-      for off < take {
-        if at_line_start {
-          if unindent {
-            if off + count * width <= take {
-              remove: usize = 0
-              for level in 0..count {
-                if chunk[off + remove] == 9 {
-                  remove += 1
-                  continue
-                }
-                removed: usize = 0
-                for removed < width && chunk[off + remove] == 32 {
-                  remove += 1
-                  removed += 1
-                }
-                if removed == 0 { break }
+      at_line_start = false
+      if pos >= high { break }
+    }
+    chunk := chunk_at(document, pos)
+    take := chunk.len
+    if take > high - pos {
+      take = high - pos
+    }
+    off: usize = 0
+    for off < take {
+      if at_line_start {
+        if unindent {
+          if off + count * width <= take {
+            remove: usize = 0
+            for level in 0..count {
+              if chunk[off + remove] == 9 {
+                remove += 1
+                continue
               }
-              off += remove
-              pos += remove
-              at_line_start = false
-              if off >= take { break }
-            } else {
-              break
+              removed: usize = 0
+              for removed < width && chunk[off + remove] == 32 {
+                remove += 1
+                removed += 1
+              }
+              if removed == 0 { break }
+            }
+            off += remove
+            pos += remove
+            at_line_start = false
+            if off >= take { break }
+          } else {
+            break
+          }
+        } else {
+          if spaces <= 8 {
+            for k in 0..spaces {
+              out_slice[written + k] = pad_fill
             }
           } else {
             _ = copy_bytes(&out_slice[written], &padding[0], spaces)
-            written += spaces
-            at_line_start = false
           }
-        }
-        nl := find_byte_in(chunk[..take], off, 10)
-        if nl < take {
-          seg := nl + 1 - off
-          _ = copy_bytes(&out_slice[written], &chunk[off], seg)
-          written += seg
-          off = nl + 1
-          pos += seg
-          at_line_start = true
-        } else {
-          seg := take - off
-          _ = copy_bytes(&out_slice[written], &chunk[off], seg)
-          written += seg
-          pos += seg
-          off = take
+          written += spaces
+          at_line_start = false
         }
       }
+      nl := find_byte_in(chunk[..take], off, 10)
+      if nl < take {
+        seg := nl + 1 - off
+        _ = copy_bytes(&out_slice[written], &chunk[off], seg)
+        written += seg
+        off = nl + 1
+        pos += seg
+        at_line_start = true
+      } else {
+        seg := take - off
+        _ = copy_bytes(&out_slice[written], &chunk[off], seg)
+        written += seg
+        pos += seg
+        off = take
+      }
     }
-    if at_line_start && !unindent {
-      _ = copy_bytes(&out_slice[written], &padding[0], spaces)
-      written += spaces
-    }
-    root = rope_replace(rope_retain(document.root), low, high, out_slice[..written])
   }
+  if at_line_start && !unindent {
+    if spaces <= 8 {
+      for k in 0..spaces {
+        out_slice[written + k] = pad_fill
+      }
+    } else {
+      _ = copy_bytes(&out_slice[written], &padding[0], spaces)
+    }
+    written += spaces
+  }
+  middle := rope_from_block(block, written)
+  rope_block_release(block)
+  head := rope_split(rope_retain(document.root), low)
+  tail := rope_split(head.right, high - low)
+  rope_release(tail.left)
+  root := rope_join(rope_join(head.left, middle), tail.right)
   before_change(document, low, changed_end)
   set_root(document, root)
   result_end := low + written

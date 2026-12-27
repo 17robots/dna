@@ -154,7 +154,11 @@ fn surface_motion_enabled(app: *const App) bool {
 fn rectangle_edges(rect: platform.PixelRect) [4]f32 {
   return [#cast(f32, rect.x), #cast(f32, rect.y), #cast(f32, rect.x + rect.width), #cast(f32, rect.y + rect.height)]
 }
-fn animated_rectangle(app: *App, state: *motion.Rectangle, target: platform.PixelRect) platform.PixelRect {
+struct MotionClock { now: f32, reduced: bool }
+fn motion_clock(app: *const App) MotionClock {
+  return .{ now: app.view.animation.now, reduced: app.view.reduced_motion }
+}
+fn animated_rectangle(state: *motion.Rectangle, target: platform.PixelRect, now: f32, geometry_elapsed: f32, popup_animation_ms: f32, motion_enabled: bool, surfaces_ready: bool, resized: bool, geometry_retargeted: bool, answering: bool, active: *bool, geometry_active: *bool) platform.PixelRect {
   edges := rectangle_edges(target)
   changed := !state.ready
   for axis in 0..4 {
@@ -162,16 +166,15 @@ fn animated_rectangle(app: *App, state: *motion.Rectangle, target: platform.Pixe
       changed = true
     }
   }
-  answering := answering_input(app)
-  immediate := !surface_motion_enabled(app) || !app.view.animation.surfaces_ready || app.view.animation.resized || (state.active && !changed && !app.view.animation.geometry_retargeted && answering)
+  immediate := !motion_enabled || !surfaces_ready || resized || (state.active && !changed && !geometry_retargeted && answering)
   rate: f32 = 70.0
-  if app.config.popup_animation_ms > 0.0 {
-    rate = 2800.0 / app.config.popup_animation_ms
+  if popup_animation_ms > 0.0 {
+    rate = 2800.0 / popup_animation_ms
   }
-  motion.rectangle_step(state, edges, app.view.animation.now, app.view.animation.geometry_elapsed, rate, immediate)
+  motion.rectangle_step(state, edges, now, geometry_elapsed, rate, immediate)
   if state.active {
-    app.view.animation.active = true
-    app.view.animation.geometry_active = true
+    active.* = true
+    geometry_active.* = true
   }
   left := #cast(i32, state.current[0] + 0.5)
   top := #cast(i32, state.current[1] + 0.5)
@@ -263,22 +266,22 @@ fn animated_surface(app: *App, surface: usize, target: platform.Rect, scale: f32
     bottom = #cast(f32, #cast(i32, bottom + 0.5))
   }
   result := platform.Rect{ x: left, y: top, width: right - left, height: bottom - top }
-  placed_rects[surface] = result
-  placed_frames[surface] = app.ui.frame
+  ui_state().placed_rects[surface] = result
+  ui_state().placed_frames[surface] = app.ui.frame
   return result
 }
-fn animated_value(app: *App, tween: *motion.Tween, target: f32, duration: f32, reset: bool) f32 {
-  value := motion.move(tween, target, app.view.animation.now, duration, reset || app.view.reduced_motion || duration <= 0.0)
+fn animated_value(clock: MotionClock, active: *bool, tween: *motion.Tween, target: f32, duration: f32, reset: bool) f32 {
+  value := motion.move(tween, target, clock.now, duration, reset || clock.reduced || duration <= 0.0)
   if tween.active {
-    app.view.animation.active = true
+    active.* = true
   }
   return value
 }
 // Spring motion for scrolling and cursors: continuous through retargets.
-fn animated_follow(app: *App, tween: *motion.Tween, target: f32, duration: f32, reset: bool) f32 {
-  value := motion.follow(tween, target, app.view.animation.now, duration, reset || app.view.reduced_motion || duration <= 0.0)
+fn animated_follow(clock: MotionClock, active: *bool, tween: *motion.Tween, target: f32, duration: f32, reset: bool) f32 {
+  value := motion.follow(tween, target, clock.now, duration, reset || clock.reduced || duration <= 0.0)
   if tween.active {
-    app.view.animation.active = true
+    active.* = true
   }
   return value
 }
@@ -312,10 +315,9 @@ fn corner_y(index: usize, height: f32) f32 {
 }
 // Draws the optional stretched decoration while the caret moves. The caller
 // always draws the primary caret at its logical destination too.
-fn draw_cursor_trail(renderer: rawptr, app: *App, trail: *CursorTrail, target: platform.Rect, cell: f32, snap: bool, color: Rgb) bool {
-  size := app.config.cursor_trail_size
-  duration := app.config.cursor_animation_ms
-  if snap || size <= 0.0 || duration <= 0.0 || app.view.reduced_motion || !trail.corners[0].ready {
+fn draw_cursor_trail(renderer: rawptr, clock: MotionClock, active: *bool, trail: *CursorTrail, target: platform.Rect, cell: f32, snap: bool, color: Rgb, size: f32, base_duration: f32) bool {
+  duration := base_duration
+  if snap || size <= 0.0 || duration <= 0.0 || clock.reduced || !trail.corners[0].ready {
     for index in 0..4 {
       motion.snap(&trail.corners[index * 2], target.x + corner_x(index, target.width))
       motion.snap(&trail.corners[index * 2 + 1], target.y + corner_y(index, target.height))
@@ -361,8 +363,8 @@ fn draw_cursor_trail(renderer: rawptr, app: *App, trail: *CursorTrail, target: p
   moving := false
   vertices: [4]platform.Vertex = [.{}, .{}, .{}, .{}]
   for index in 0..4 {
-    x := animated_follow(app, &trail.corners[index * 2], target.x + corner_x(index, target.width), trail.durations[index], false)
-    y := animated_follow(app, &trail.corners[index * 2 + 1], target.y + corner_y(index, target.height), trail.durations[index], false)
+    x := animated_follow(clock, active, &trail.corners[index * 2], target.x + corner_x(index, target.width), trail.durations[index], false)
+    y := animated_follow(clock, active, &trail.corners[index * 2 + 1], target.y + corner_y(index, target.height), trail.durations[index], false)
     moving = moving || trail.corners[index * 2].active || trail.corners[index * 2 + 1].active
     vertices[index] = .{ x: x, y: y, red: #cast(f32, color.red) / 255.0, green: #cast(f32, color.green) / 255.0, blue: #cast(f32, color.blue) / 255.0, alpha: 1.0 }
   }
@@ -386,8 +388,8 @@ fn editing_scroll_visible(view: *AnimatedView, caret_x, caret_y, cell, line, wid
   }
 }
 
-fn animated_scroll(app: *App, view: *AnimatedView, x: f32, y: f32, height: f32, reset: bool) {
-  reset = reset || !app.config.smooth_scroll
+fn animated_scroll(clock: MotionClock, active: *bool, smooth_scroll: bool, scroll_animation_ms: f32, view: *AnimatedView, x: f32, y: f32, height: f32, reset: bool) {
+  reset = reset || !smooth_scroll
   // Long jumps land near their destination, avoiding a tour through the file.
   if view.y.ready && (y - view.y.value > height || view.y.value - y > height) {
     offset := height * 0.15
@@ -401,8 +403,8 @@ fn animated_scroll(app: *App, view: *AnimatedView, x: f32, y: f32, height: f32, 
   // Every step glides, including the one-line steps of a held key at the
   // scroll margin: the spring keeps its velocity across retargets, so a held
   // key scrolls continuously instead of jumping a line per repeat.
-  _ = animated_follow(app, &view.x, x, app.config.scroll_animation_ms, reset)
-  _ = animated_follow(app, &view.y, y, app.config.scroll_animation_ms, reset)
+  _ = animated_follow(clock, active, &view.x, x, scroll_animation_ms, reset)
+  _ = animated_follow(clock, active, &view.y, y, scroll_animation_ms, reset)
 }
 fn measure_position(doc: *const buffer.Document, typography: *Typography, position: usize) ttf.Substring {
   beginning := buffer.line_start(doc, position)
@@ -488,7 +490,9 @@ fn popup_opacity_step(app: *App, showing: bool) f32 {
   if showing {
     target = 1.0
   }
-  return animated_value(app, &state.popup, target, app.config.popup_animation_ms, app.view.reduced_motion || !app.config.popup_transitions || !showing)
+  clock := motion_clock(app)
+  reset := app.view.reduced_motion || !app.config.popup_transitions || !showing
+  return animated_value(clock, &state.active, &state.popup, target, app.config.popup_animation_ms, reset)
 }
 fn popup_begin(renderer: rawptr, app: *App) {
   state := &app.view.animation

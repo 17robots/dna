@@ -24,12 +24,12 @@ with tempfile.TemporaryDirectory(prefix='dna-typography-',dir=ROOT/'build') as t
     at=source.index('pub fn native_text_cached_bitmap(')
     body=source.index('{',at)
     source=source[:body+1]+'\n if y+#cast(f32,height)>typography_probe_ink_bottom {typography_probe_ink_bottom=y+#cast(f32,height)}\n'+source[body+1:]
-    source+='''\ntypography_probe_ink_bottom:f32
+    source+='''\nthread_local typography_probe_ink_bottom:f32
 pub fn typography_probe_reset(){typography_probe_ink_bottom=0.0}
 pub fn typography_probe_bottom()f32{return typography_probe_ink_bottom}
 '''
     gui.write_text(source)
-    native=stage/'text/native.dyn'
+    native=stage/'text/native_raw.dyn'
     native.write_text(native.read_text()+'''\npub fn typography_probe_uses_fallback(handle:rawptr)bool {
  text:=#cast(*NativeText,handle)
  for glyph in text.store.layout.glyphs {if !glyph.hidden && glyph.font!=#cast(rawptr,text.font) {return true}}

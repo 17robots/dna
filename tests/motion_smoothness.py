@@ -49,13 +49,14 @@ def default(key):
 animation = (ROOT/'src/animation.dyn').read_text()
 view = (ROOT/'src/view.dyn').read_text()
 helpers = ''.join(line+'\n' for line in animation.splitlines() if line.startswith('const '))
-helpers += ''.join(function(animation, name) for name in ('animation_time', 'animated_follow', 'distance', 'cursor_step_snaps', 'cursor_trail_duration', 'corner_x', 'corner_y', 'draw_cursor_trail', 'editing_scroll_visible', 'animated_scroll'))
+helpers += ''.join(function(animation, name) for name in ('animation_time', 'motion_clock', 'animated_follow', 'distance', 'cursor_step_snaps', 'cursor_trail_duration', 'corner_x', 'corner_y', 'draw_cursor_trail', 'editing_scroll_visible', 'animated_scroll'))
 primary_start = view.index('  cursor_target_x :=')
 primary = view[primary_start:view.index('  if focused {\n    draw_extra_cursors', primary_start)]
 
 BASE = '''use motion "./motion"
 use platform "./platform"
 use "std/console"
+struct MotionClock { now: f32, reduced: bool }
 struct Animation { now: f32, line: f32, active: bool, reset: bool }
 struct View { reduced_motion: bool, insert: bool, animation: Animation, scroll_x, scroll_y: f32, refresh_ms: f32 }
 struct Config { smooth_cursor: bool, smooth_scroll: bool, scroll_animation_ms: f32, cursor_animation_ms: f32, cursor_trail_size: f32, cursor_thickness: f32 }
@@ -80,7 +81,8 @@ fn draw_primary(app: *App, visual: *AnimatedView, typography: *Typography, caret
   caret_screen_y := margin + caret_y - app.view.scroll_y
 ''' + primary + '''}
 '''
-PLATFORM = '''pub struct Rect { x, y, width, height: f32 }
+PLATFORM = '''#raw
+pub struct Rect { x, y, width, height: f32 }
 pub struct Vertex { x, y, red, green, blue, alpha, u, v: f32 }
 pub last: Rect
 pub trail: bool
@@ -179,7 +181,7 @@ fn main() {
       if caret_x - 2.0 * typography.cell < app.view.scroll_x { app.view.scroll_x = caret_x - 2.0 * typography.cell }
       if caret_x + 3.0 * typography.cell > app.view.scroll_x + 800.0 { app.view.scroll_x = caret_x + 3.0 * typography.cell - 800.0 }
       if app.view.scroll_x < 0.0 { app.view.scroll_x = 0.0 }
-      animated_scroll(&app, &visual, app.view.scroll_x, app.view.scroll_y, 800.0, first)
+      animated_scroll(motion_clock(&app), &app.view.animation.active, app.config.smooth_scroll, app.config.scroll_animation_ms, &visual, app.view.scroll_x, app.view.scroll_y, 800.0, first)
       if app.view.insert {
         editing_scroll_visible(&visual, caret_x, caret_y, typography.cell, typography.line, 800.0, 800.0, app.view.scroll_x, app.view.scroll_y)
       }

@@ -19,7 +19,7 @@ if not private_display.available():
 ROOT=Path(__file__).resolve().parents[1]
 BACKEND=os.environ.get('DNA_NATIVE_BACKEND','wayland')
 DYN=os.environ['DYN']
-SOURCE=r'''
+SOURCE=r'''#raw
 use "core/slice"
 use "core/c"
 #link("c")
@@ -323,14 +323,16 @@ with tempfile.TemporaryDirectory(prefix='dna-native-gpu-') as directory:
             if types[end]=='}':depth-=1
             end+=1
         declarations.append(types[match.start():end])
-    (stage/'types.dyn').write_text('#link("dna_native")\n'+'\n'.join(re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M))+'\n'+'\n'.join(declarations))
+    (stage/'types.dyn').write_text('#raw\n#link("dna_native")\nstruct Cell { dummy: u8 }\nfn free(pointer: rawptr) { _ = pointer }\n'+'\n'.join(re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M))+'\n'+'\n'.join(declarations))
     gui=patched((ROOT/'src/platform/gui.dyn').read_text(), 'native_gui.direct = !native_software_requested()', 'native_gui.direct=!native_probe_software')
     gui=install_gpu_probe(gui)
     gui+='\nnative_probe_software:bool\n'
     (stage/'platform.dyn').write_text(gui)
+    shutil.copyfile(ROOT/'src/platform/gui_raw.dyn',stage/'gui_raw.dyn')
+    shutil.copyfile(ROOT/'src/platform/platform_raw.dyn',stage/'platform_raw.dyn')
     for module in ('host','cstring'):
         shutil.copytree(ROOT/'src'/module,stage/module)
-    for selection in [*(ROOT/'src/platform').glob('window_*.dyn'), *(ROOT/'src/platform').glob('memory_*.dyn')]:
+    for selection in [*(ROOT/'src/platform').glob('window_*.dyn'), *(ROOT/'src/platform').glob('memory_*.dyn'), *(ROOT/'src/platform').glob('c_*.dyn')]:
         shutil.copyfile(selection,stage/selection.name)
     shutil.copytree(ROOT/'src/platform/native_present',stage/'native_present')
     (stage/'backend').mkdir();shutil.copyfile(ROOT/f'modules/native/platform_{BACKEND}.dyn',stage/'backend/backend.dyn')

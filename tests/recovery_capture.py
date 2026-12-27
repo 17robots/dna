@@ -26,7 +26,8 @@ def block(source, marker):
 
 
 source = (ROOT / "src/persistence.dyn").read_text()
-fixture = '''use buffer "./buffer"
+fixture = '''#raw
+use buffer "./buffer"
 use workspace "./workspace"
 use files "./files"
 use fs "std/fs"
@@ -93,12 +94,15 @@ fn copy_text(output:[]u8,input:[]const u8) usize {
 fn add_text(output:[]u8,used:*usize,input:[]const u8) {
  used.*+=copy_text(output[used.*..],input)
 }
-fn work_acquire(app:*App,work:*Work,capacity:usize,label:[]const u8) bool {
- work.slab.mem=region(block:capacity+4096)
+enum WorkKind { LspReceive, RecoveryEncode }
+fn work_acquire(app:*App,kind:WorkKind,capacity:usize,label:[]const u8) bool {
+ _ = kind
+ app.operations.recovery_encode.slab.mem=region(block:capacity+4096)
  return true
 }
-fn work_finish(app:*App,work:*Work,label:[]const u8) {
- slab_release(&work.slab)
+fn work_finish(app:*App,kind:WorkKind,label:[]const u8) {
+ _ = kind
+ slab_release(&app.operations.recovery_encode.slab)
 }
 fn operation_begin(app:*App) u64 {return 0}
 fn operation_end(app:*App,name:[]const u8,started:u64) {}

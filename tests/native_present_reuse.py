@@ -20,6 +20,9 @@ def function(source,name):
     return source[start:end]
 
 FIXTURE=r'''use testing "std/testing"
+fn gl_bytes_raw(ptr: *const u8) rawptr {
+ return #cast(rawptr, ptr)
+}
 images:u32
 buffers:u32
 parameters:u32
@@ -147,7 +150,7 @@ surface.stride=64
 }
 '''
 source=SOURCE.read_text()
-header='use gl "vendor/opengl"\nuse "core/ui"\nuse "core/ui/software"\nuse "core/io"\n'
+header='#raw\nuse gl "vendor/opengl"\nuse "core/ui"\nuse "core/ui/software"\nuse "core/io"\n'
 header+=re.search(r'pub (?:nocopy )?struct Presenter \{[^\n]+',source).group()+'\n'
 header+='\n'.join(function(source,name) for name in ('healthy','healthy_result','quad','draw','close'))+'\n'
 with tempfile.TemporaryDirectory(prefix='dna-present-reuse-') as temporary:

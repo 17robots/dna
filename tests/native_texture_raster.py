@@ -13,8 +13,10 @@ REFERENCE=ROOT/'tests/fixtures/native_texture_reference.dyn'
 from native_software_source import function
 from source_patch import patched
 
-HEADER='''use "core/ui"
+HEADER='''#raw
+use "core/ui"
 use "core/ui/software"
+fn raw_as<T>(ptr: rawptr) *T { return #cast(*T, ptr) }
 struct PixelRect {x,y,width,height:i32}
 struct Rect {x,y,width,height:f32}
 struct NativeTexture {pixels:[]u8,width,height:i32,alpha:u8}

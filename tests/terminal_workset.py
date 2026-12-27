@@ -42,7 +42,7 @@ if args.expect_bounded:
     bounded = 'if idle != 0 { #panic("file buffers must not enter terminal queries") }'
 else:
     bounded = ''
-model = patched('''
+model = patched('''#raw
 struct TerminalState { handle: rawptr, owner: *App, previous, next: *Slot, escape_pending: bool, escape_time: u64 }
 struct Slot { terminal: TerminalState }
 struct Documents { slots: []*Slot }

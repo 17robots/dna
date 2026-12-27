@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix='dna-clone-save-') as directory:
                      ('fs.copy_range(&origin,', 'test_copy_range(&origin,'),
                      ('dna_fs.resize(&job.transaction.file,', 'test_resize(&job.transaction.file,')):
         source = patched(source, old, new)
-    files_path.write_text(source + HOOKS)
+    files_path.write_text("#raw\n" + source + HOOKS)
     line = b'original line of text\n'
     data = line * ((17 << 20) // len(line))
     middle = len(data)//2

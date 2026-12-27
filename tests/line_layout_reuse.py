@@ -21,7 +21,8 @@ for module in ('buffer',):
  shutil.rmtree(stage/module,ignore_errors=True)
  shutil.copytree(ROOT/'src'/module,stage/module)
 (stage/'ttf').mkdir(exist_ok=True)
-(stage/'ttf/ttf.dyn').write_text('''pub struct Substring {flags:u32,offset:i32,length:i32,line:i32,cluster:i32,x:i32,y:i32,width:i32,height:i32}
+(stage/'ttf/ttf.dyn').write_text('''#raw
+pub struct Substring {flags:u32,offset:i32,length:i32,line:i32,cluster:i32,x:i32,y:i32,width:i32,height:i32}
 pub fn create(engine,font:rawptr,bytes:*const u8,length:usize)rawptr{return #cast(rawptr,1)}
 pub fn destroy(text:rawptr){}
 pub fn set(text:rawptr,bytes:*const u8,length:usize)bool{return true}
@@ -32,7 +33,8 @@ pub fn draw(text:rawptr,x,y:f32)bool{return true}
 pub fn size(text:rawptr,w:*i32,h:*i32)bool{return false}
 pub fn substring(text:rawptr,offset:i32,out:*Substring)bool{return true}
 ''')
-main='''use buffer "./buffer"
+main='''#raw
+use buffer "./buffer"
 use ttf "./ttf"
 struct Typography {font:rawptr,engine:rawptr,line:f32}
 struct Rgb {red:u8,green:u8,blue:u8}

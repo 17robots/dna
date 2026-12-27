@@ -18,7 +18,8 @@ if not private_display.available():
     print('SKIP native_frame_sequence: native windows need a private display; see tests/private_display.py')
     raise SystemExit(0)
 ROOT=Path(__file__).resolve().parents[1]
-FIXTURE=r'''use window_api "vendor/window/wayland"
+FIXTURE=r'''#raw
+use window_api "vendor/window/wayland"
 use "vendor/window/events"
 use "core/ui/software"
 use io "core/io"

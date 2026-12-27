@@ -49,10 +49,8 @@ fn rx_insert(out: *RxOut, at: usize, text: []const u8) {
     out.overflow = true
     return
   }
-  index := out.used
-  for index > at {
-    index -= 1
-    out.bytes[index + text.len] = out.bytes[index]
+  if out.used > at {
+    _ = slice.move(out.bytes[at + text.len..out.used + text.len], out.bytes[at..out.used])
   }
   buffer.copy(out.bytes[at..], text)
   out.used += text.len
@@ -63,9 +61,46 @@ fn rx_one_of(byte: u8, set: []const u8) bool {
   }
   return false
 }
+const RxFlagPcreEsc: u8 = 1
+const RxFlagSpecial: u8 = 2
+const RxFlagMagicPlain: u8 = 4
+fn make_rx_char_table() [256]u8 {
+  table: [256]u8
+  pcre_esc: str = "\\^$.|?*+()[]{}"
+  for i in 0..pcre_esc.len {
+    table[pcre_esc[i]] |= RxFlagPcreEsc
+  }
+  special: str = "()|+?={@%<>.*[~&"
+  for i in 0..special.len {
+    table[special[i]] |= RxFlagSpecial
+  }
+  magic_plain: str = ".*[~"
+  for i in 0..magic_plain.len {
+    table[magic_plain[i]] |= RxFlagMagicPlain
+  }
+  return table
+}
+const RxCharTable: [256]u8 = make_rx_char_table()
+fn make_rx_hex_table() [256]u8 {
+  table: [256]u8
+  for i in 0..256 {
+    table[i] = 99
+  }
+  for b in '0'..='9' {
+    table[b] = #cast(u8, b - '0')
+  }
+  for b in 'a'..='f' {
+    table[b] = #cast(u8, b - 'a' + 10)
+  }
+  for b in 'A'..='F' {
+    table[b] = #cast(u8, b - 'A' + 10)
+  }
+  return table
+}
+const RxHexTable: [256]u8 = make_rx_hex_table()
 // One byte matched literally, escaped when PCRE2 gives it a meaning.
 fn rx_literal(out: *RxOut, byte: u8) {
-  if rx_one_of(byte, "\\^$.|?*+()[]{}") {
+  if (RxCharTable[byte] & RxFlagPcreEsc) != 0 {
     rx_byte(out, '\\')
   }
   rx_byte(out, byte)
@@ -85,16 +120,19 @@ fn rx_token(source: []const u8, at: usize) RxToken {
 // Characters with a pattern meaning in some magic level; ^ and $ depend on
 // their position and are handled apart.
 fn rx_special_set(byte: u8) bool {
-  return rx_one_of(byte, "()|+?={@%<>.*[~&")
+  return (RxCharTable[byte] & RxFlagSpecial) != 0
 }
 // Whether the character has its meaning without a backslash at this level.
 fn rx_plain_special(byte: u8, mode: u8) bool {
-  if mode == 3 { return rx_special_set(byte) }
-  if mode == 2 { return rx_one_of(byte, ".*[~") }
+  if mode == 3 { return (RxCharTable[byte] & RxFlagSpecial) != 0 }
+  if mode == 2 { return (RxCharTable[byte] & RxFlagMagicPlain) != 0 }
   return false
 }
 fn rx_is_special(token: RxToken, mode: u8) bool {
-  return rx_special_set(token.byte) && token.escaped != rx_plain_special(token.byte, mode)
+  flags := RxCharTable[token.byte]
+  if (flags & RxFlagSpecial) == 0 { return false }
+  plain := mode == 3 || (mode == 2 && (flags & RxFlagMagicPlain) != 0)
+  return token.escaped != plain
 }
 // $ means end-of-line only before the end of a branch.
 fn rx_ends_branch(source: []const u8, at: usize, mode: u8) bool {
@@ -161,14 +199,7 @@ fn rx_hex(out: *RxOut, value: usize) {
   rx_add(out, "}")
 }
 fn rx_digit(byte: u8, base: usize) usize {
-  value: usize = 99
-  if byte >= '0' && byte <= '9' {
-    value = byte - '0'
-  } else if byte >= 'a' && byte <= 'f' {
-    value = #cast(usize, byte - 'a') + 10
-  } else if byte >= 'A' && byte <= 'F' {
-    value = #cast(usize, byte - 'A') + 10
-  }
+  value := #cast(usize, RxHexTable[byte])
   if value >= base { return 99 }
   return value
 }
@@ -196,8 +227,10 @@ fn rx_code(source: []const u8, at: usize, kind: u8, value: *usize) usize {
   }
   index := at
   value.* = 0
-  for index < source.len && index - at < limit && rx_digit(source[index], base) != 99 {
-    value.* = value.* * base + rx_digit(source[index], base)
+  for index < source.len && index - at < limit {
+    digit := rx_digit(source[index], base)
+    if digit == 99 { break }
+    value.* = value.* * base + digit
     index += 1
   }
   if value.* > 0x10ffff {
@@ -793,8 +826,8 @@ fn vim_regex_query(source: []const u8, magic: bool, ignore: bool, previous: []co
   }
   // The body was written after room for the prefix; move it into place.
   buffer.copy(output, prefix)
-  for index in 0..length {
-    output[prefix.len + index] = output[10 + index]
+  if length > 0 {
+    _ = slice.move(output[prefix.len..prefix.len + length], output[10..10 + length])
   }
   return prefix.len + length
 }

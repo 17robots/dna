@@ -13,8 +13,8 @@ ROOT=Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='dna-panel-geometry-',dir=ROOT/'build') as temporary:
     work=Path(temporary);stage=work/'src';shutil.copytree(ROOT/'src',stage)
     shutil.copyfile(ROOT/'tests/editor/surface_entrance_smoke.dyn',stage/'surface_entrance_smoke.dyn')
-    platform=stage/'platform/platform.dyn';s=patched(platform.read_text(), 'pub extern fn ticks "dna_ticks"() u64', 'pub fn ticks()u64{return geometry_probe_now}')
-    s+='\ngeometry_probe_now:u64=1000\npub fn geometry_probe_time(now:u64){geometry_probe_now=now}\n';platform.write_text(s)
+    platform=stage/'platform/platform.dyn';s=patched(platform.read_text(), 'pub fn ticks() u64 {\n  return native_ticks()\n}', 'pub fn ticks()u64{return geometry_probe_now}')
+    s+='\nthread_local geometry_probe_now:u64=1000\npub fn geometry_probe_time(now:u64){geometry_probe_now=now}\n';platform.write_text(s)
     gui=stage/'platform/gui.dyn';s=gui.read_text();start=s.index('fn gui_present(');end=s.index('\nfn gui_scale(',start)
     s=s[:start]+'fn gui_present(renderer:rawptr)bool{return true}\n'+s[end:]
     s+='''\npub fn geometry_probe_pixels()[]const u8{return native_gui.surface.pixels}

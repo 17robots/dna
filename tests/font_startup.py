@@ -13,14 +13,17 @@ with tempfile.TemporaryDirectory(prefix='dna-font-startup-') as directory:
     root=Path(directory)
     for module in ('buffer','ttf'):(root/module).mkdir()
     (root/'buffer/buffer.dyn').write_text('use "core/bytes"\npub fn equal(a,b:[]const u8)bool{return bytes.equal(a,b)}\n')
-    (root/'ttf/ttf.dyn').write_text('''pub opens:usize
+    (root/'ttf/ttf.dyn').write_text('''#raw
+pub opens:usize
 pub fn open(path:*const u8,points:f32)rawptr {opens+=1
  return #cast(rawptr,2)}
 ''')
-    (root/'main.dyn').write_text('''use "core/c"
+    (root/'main.dyn').write_text('''#raw
+use "core/c"
 use "core/slice"
 use buffer "./buffer"
 use ttf "./ttf"
+fn raw_bytes_const(ptr: *const u8, length: usize) []const u8 { return #slice(ptr, length) }
 struct Fonts {original_font_path:[4096]u8,original_font_length:usize}
 struct App {fonts:Fonts}
 struct Typography {original_font:rawptr,points,scale:f32}

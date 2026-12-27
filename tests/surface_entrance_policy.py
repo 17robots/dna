@@ -36,7 +36,10 @@ fn frame(app:*App,now,elapsed:f32,cause:u32,changed:bool){
  app.render_pending=cause
 }
 '''
-cases='''fn main() {
+cases='''fn anim_rect(app:*App,state:*motion.Rectangle,target:platform.PixelRect) platform.PixelRect {
+ return animated_rectangle(state,target,app.view.animation.now,app.view.animation.geometry_elapsed,app.config.popup_animation_ms,surface_motion_enabled(app),app.view.animation.surfaces_ready,app.view.animation.resized,app.view.animation.geometry_retargeted,answering_input(app),&app.view.animation.active,&app.view.animation.geometry_active)
+}
+fn main() {
  app:=App{config:Config{popup_animation_ms:40.0,popup_transitions:true}}
  left:=motion.Rectangle{}
  right:=motion.Rectangle{}
@@ -44,36 +47,36 @@ cases='''fn main() {
  first:=platform.PixelRect{width:500,height:600}
  second:=platform.PixelRect{x:500,width:500,height:600}
  frame(&app,0.0,8.0,0,false)
- if animated_rectangle(&app,&left,full).width!=1000 || left.active {#panic("startup must land immediately")}
+ if anim_rect(&app,&left,full).width!=1000 || left.active {#panic("startup must land immediately")}
  app.view.animation.surfaces_ready=true
  motion.rectangle_seed(&right,[1000.0,0.0,1000.0,600.0],0.0)
  frame(&app,0.0,8.0,RenderKey,true)
- a:=animated_rectangle(&app,&left,first)
- b:=animated_rectangle(&app,&right,second)
+ a:=anim_rect(&app,&left,first)
+ b:=anim_rect(&app,&right,second)
  if a.width<=500 || a.width>=1000 || b.width<=0 || b.width>=500 || !app.view.animation.active {#panic("new split must grow spatially from its shared edge")}
  if a.x+a.width!=b.x || b.x+b.width!=1000 {#panic("opening split has a gap or overlap")}
  previous:=b.width
  for i in 1..25 {
   frame(&app,#cast(f32,i)*16.0,16.0,0,false)
-  a=animated_rectangle(&app,&left,first)
-  b=animated_rectangle(&app,&right,second)
+  a=anim_rect(&app,&left,first)
+  b=anim_rect(&app,&right,second)
   if a.x+a.width!=b.x || b.x+b.width!=1000 || b.width<previous {#panic("panel growth is not adjacent and monotonic")}
   previous=b.width
  }
  if left.active || right.active || a.width!=500 || b.width!=500 {#panic("panel edges must settle exactly")}
  // Closing copies the survivor's current geometry, then expands it.
  frame(&app,500.0,8.0,RenderKey,true)
- a=animated_rectangle(&app,&left,full)
+ a=anim_rect(&app,&left,full)
  if a.width<=500 || a.width>=1000 {#panic("closing sibling must expand surviving view")}
  // Another layout command retargets from current edges without jumping.
  old:=left.current[2]
  motion.rectangle_seed(&right,[old,0.0,old,600.0],500.0)
  frame(&app,516.0,16.0,RenderKey,true)
- a=animated_rectangle(&app,&left,first)
- b=animated_rectangle(&app,&right,second)
+ a=anim_rect(&app,&left,first)
+ b=anim_rect(&app,&right,second)
  if a.x+a.width!=b.x || a.width> #cast(i32,old+0.5) {#panic("rapid retarget broke shared boundary or continuity")}
  frame(&app,517.0,1.0,RenderText,false)
- if animated_rectangle(&app,&left,first).width!=500 || left.active {#panic("genuine input must finish existing geometry motion")}
+ if anim_rect(&app,&left,first).width!=500 || left.active {#panic("genuine input must finish existing geometry motion")}
  for reason in 0..6 {
   app.view.reduced_motion=reason==0
   app.config.popup_transitions=reason!=1
@@ -83,7 +86,7 @@ cases='''fn main() {
   platform.terminal=reason==4
   app.view.animation.resized=reason==5
   frame(&app,1000.0,8.0,RenderKey,true)
-  if animated_rectangle(&app,&left,full).width!=1000 || app.view.animation.active {#panic("motion opt-out or interactive resize must snap")}
+  if anim_rect(&app,&left,full).width!=1000 || app.view.animation.active {#panic("motion opt-out or interactive resize must snap")}
  }
 }
 '''
