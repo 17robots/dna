@@ -1,3 +1,19 @@
+# DNA 0.1.0-preview.58
+
+Experimental preview built with the published Dyn **0.1.0-preview.95** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.58`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 57
+
+- **Dyn 0.1.0-preview.95 & `kit v0.11.13` upgrade:**
+  - Updated pinned Dyn SDK to `0.1.0-preview.95` (`mise.toml`, `.github/workflows/site.yml`) and `kit` to `v0.11.13` (`dyn.dcf`, `dyn.lock`, `deps/kit`).
+
+## Verification
+
+- `dyn get --check`, `dyn check .`, `dyn vet` (0 warnings), `just fmt-check`, `just check-targets` (all 12 targets), `tests/site.py`, and `just test`: pass with Dyn `0.1.0-preview.95`.
+
 # DNA 0.1.0-preview.57
 
 Experimental preview built with the published Dyn **0.1.0-preview.94** compiler,
