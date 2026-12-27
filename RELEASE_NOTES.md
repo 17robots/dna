@@ -1,3 +1,19 @@
+# DNA 0.1.0-preview.60
+
+Experimental preview built with the published Dyn **0.1.0-preview.95** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.60`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 59
+
+- **Terminal-only profile build fix (`modules/stubs/text_native.dyn`):** added the missing `ttf_italic` stub so `scripts/profile.py terminal` builds cleanly without the GUI frontend.
+- **Wayland completion smoke fix (`tests/editor/save_smoke.dyn`):** updated completion filtering geometry assertion to match dynamic popup height shrinking while preserving session width and anchor.
+
+## Verification
+
+- `just fmt-check`, `just check-targets`, `tests/site.py`, and CI `Linux checks` (Wayland smoke + multi-distro package checks): pass with Dyn `0.1.0-preview.95`.
+
 # DNA 0.1.0-preview.59
 
 Experimental preview built with the published Dyn **0.1.0-preview.95** compiler,
