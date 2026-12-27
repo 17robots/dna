@@ -12,9 +12,12 @@ from native_software_source import function as software_function
 def function(name):
     return software_function(SOURCE,name)
 
-HEADER='''use io "core/io"
+HEADER='''#raw
+use io "core/io"
 use "core/ui"
 use "core/ui/software"
+fn raw_as<T>(ptr: rawptr) *T { return #cast(*T, ptr) }
+fn raw_const_slice<T>(ptr: *const T, length: usize) []const T { return #slice(ptr, length) }
 struct PixelRect {x,y,width,height:i32}
 struct Rect {x,y,width,height:f32}
 struct Vertex {x,y,red,green,blue,alpha,u,v:f32}

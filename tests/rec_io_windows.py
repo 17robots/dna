@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 
-SOURCE = r'''#link("ucrt")
+SOURCE = r'''#raw
+#link("ucrt")
 extern fn string_length "strlen"(text:*const u8) usize
 extern fn test_read "_read"(fd:i32, output:*u8, length:u32) i32
 extern fn test_handle_info "GetHandleInformation"(handle:rawptr, flags:*u32) i32

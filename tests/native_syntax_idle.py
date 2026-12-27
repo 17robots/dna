@@ -29,13 +29,13 @@ with tempfile.TemporaryDirectory(prefix='dna-syntax-idle-',dir=ROOT/'build') as 
 '''+source[end:]
  start=source.index('fn gui_present(');end=source.index('\nfn gui_scale(',start)
  source=source[:start]+'fn gui_present(renderer:rawptr)bool{return true}\n'+source[end:]
- source+='''\nsyntax_idle_callback:fn(i32)
+ source+='''\nthread_local syntax_idle_callback:fn(i32)
 pub fn syntax_idle_setup(callback:fn(i32)){syntax_idle_callback=callback}
 '''
  gui.write_text(source)
  scheduler=stage/'scheduler.dyn';source=patched(scheduler.read_text(), '  phase.* = (phase.* + 1) % 11', '  syntax_idle_phase(app,phase.*)\n  phase.* = (phase.* + 1) % 11')
  scheduler.write_text(source)
- syntax=stage/'syntax.dyn';source=patched(syntax.read_text(), '  if syntax_colors(slot.syntax,', '  if !syntax_idle_hold_ack && syntax_colors(slot.syntax,')
+ syntax=stage/'syntax.dyn';source=patched(syntax.read_text(), '  if syntax_colors(slot.syntax,', '  if !syntax_idle_holding() && syntax_colors(slot.syntax,')
  syntax.write_text(source)
  env=dict(os.environ,DYN_EDITOR_SMOKE='1',DNA_DEFAULT_SERVERS='0',DNA_RECOVERY='0',DNA_CONFIG=str(work/'missing.toml'),DNA_LANGUAGE_DIR=str(ROOT/'build/test-languages'),XDG_CONFIG_HOME=str(work/'config'),XDG_STATE_HOME=str(work/'state'))
  for mode in os.environ.get('DNA_SMOKE_MODES','debug release').split():

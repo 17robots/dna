@@ -12,9 +12,6 @@
 // and return an owned reference. rope_retain adds a reference for a caller that
 // wants to keep its own; rope_release drops one.
 
-extern fn rope_malloc "malloc"(size: usize) rawptr
-extern fn rope_free "free"(value: rawptr)
-
 // B-tree fanout: non-root internal nodes hold 4..8 children; roots hold 2..8.
 const BranchMin: usize = 4
 const BranchMax: usize = 8
@@ -64,7 +61,7 @@ nocopy struct RopeBranch {
 struct RopePair { left, right: *RopeNode }
 
 fn rope_block_alloc(size: usize) *RopeBlock {
-  block := #cast(*RopeBlock, rope_malloc(#sizeof(RopeBlock)))
+  block := raw_alloc_one<RopeBlock>()
   if block == nil {
     #panic("cannot allocate text block")
   }
@@ -72,7 +69,7 @@ fn rope_block_alloc(size: usize) *RopeBlock {
   if alloc_size == 0 {
     alloc_size = 1
   }
-  block.bytes = #cast(*u8, rope_malloc(alloc_size))
+  block.bytes = raw_alloc_bytes(alloc_size)
   if block.bytes == nil {
     #panic("cannot allocate text block")
   }
@@ -105,7 +102,7 @@ fn rope_block_release(block: *RopeBlock) {
 // Borrow-free, carry-free SWAR newline count for arbitrary byte slices.
 fn swar_count_newlines(data: *const u8, length: usize) usize {
   if length == 0 { return 0 }
-  bytes := #slice(data, length)
+  bytes := raw_const_bytes(data, length)
   count: usize = 0
   at: usize = 0
   for at < length && (#cast(usize, &bytes[at]) & 7) != 0 {
@@ -118,7 +115,7 @@ fn swar_count_newlines(data: *const u8, length: usize) usize {
     acc: u64 = 0
     words: usize = 0
     for words < 31 && at + 8 <= length {
-      word := (#cast(*const u64, &bytes[at])).*
+      word := read_u64_aligned(bytes, at)
       x := word ^ 0x0a0a0a0a0a0a0a0a
       x_low := x & 0x7f7f7f7f7f7f7f7f
       nl_bits := (~#wrapping(x_low + 0x7f7f7f7f7f7f7f7f)) & (~x) & 0x8080808080808080
@@ -140,7 +137,7 @@ fn swar_count_newlines(data: *const u8, length: usize) usize {
 }
 // Offset (0..length-1) of the wanted-th newline (1-based) in data[0..length].
 fn swar_find_nth_newline(data: *const u8, length: usize, wanted: usize) usize {
-  bytes := #slice(data, length)
+  bytes := raw_const_bytes(data, length)
   rem := wanted
   at: usize = 0
   for at < length && (#cast(usize, &bytes[at]) & 7) != 0 {
@@ -151,7 +148,7 @@ fn swar_find_nth_newline(data: *const u8, length: usize, wanted: usize) usize {
     at += 1
   }
   for at + 8 <= length {
-    word := (#cast(*const u64, &bytes[at])).*
+    word := read_u64_aligned(bytes, at)
     x := word ^ 0x0a0a0a0a0a0a0a0a
     x_low := x & 0x7f7f7f7f7f7f7f7f
     nl_bits := (~#wrapping(x_low + 0x7f7f7f7f7f7f7f7f)) & (~x) & 0x8080808080808080
@@ -181,7 +178,7 @@ fn swar_find_nth_newline(data: *const u8, length: usize, wanted: usize) usize {
 }
 // Offset (0..length-1) of the rev_wanted-th newline from the end of data[0..length].
 fn swar_find_nth_newline_rev(data: *const u8, length: usize, rev_wanted: usize) usize {
-  bytes := #slice(data, length)
+  bytes := raw_const_bytes(data, length)
   rem := rev_wanted
   at := length
   for at > 0 && (#cast(usize, &bytes[at - 1]) & 7) != 7 {
@@ -193,7 +190,7 @@ fn swar_find_nth_newline_rev(data: *const u8, length: usize, rev_wanted: usize) 
   }
   for at >= 8 {
     at -= 8
-    word := (#cast(*const u64, &bytes[at])).*
+    word := read_u64_aligned(bytes, at)
     x := word ^ 0x0a0a0a0a0a0a0a0a
     x_low := x & 0x7f7f7f7f7f7f7f7f
     nl_bits := (~#wrapping(x_low + 0x7f7f7f7f7f7f7f7f)) & (~x) & 0x8080808080808080
@@ -223,7 +220,7 @@ fn swar_find_nth_newline_rev(data: *const u8, length: usize, rev_wanted: usize) 
   return 0
 }
 fn rope_leaf_alloc() *RopeLeaf {
-  leaf := #cast(*RopeLeaf, rope_malloc(#sizeof(RopeLeaf)))
+  leaf := raw_alloc_one<RopeLeaf>()
   if leaf == nil {
     #panic("cannot allocate text leaf")
   }
@@ -234,7 +231,7 @@ fn rope_leaf_alloc() *RopeLeaf {
   return leaf
 }
 fn rope_branch_alloc() *RopeBranch {
-  branch := #cast(*RopeBranch, rope_malloc(#sizeof(RopeBranch)))
+  branch := raw_alloc_one<RopeBranch>()
   if branch == nil {
     #panic("cannot allocate text branch")
   }
@@ -264,7 +261,7 @@ fn rope_leaf_index(leaf: *RopeLeaf) {
     if end > length {
       end = length
     }
-    c := swar_count_newlines(&#slice(leaf.data, length)[at], end - at)
+    c := swar_count_newlines(&raw_const_bytes(leaf.data, length)[at], end - at)
     leaf.sublines[sub] = #cast(u16, c)
     total += c
     at = end
@@ -291,19 +288,19 @@ pub fn rope_retain(node: *RopeNode) *RopeNode {
     node.refs += 1
   }
   // RopeNode is malloc-allocated and reference-counted, independent of Document's region.
-  return #cast(*RopeNode, #cast(usize, node))
+  return rope_detach_lifetime(node)
 }
 pub fn rope_release(node: *RopeNode) {
   if node == nil { return }
   node.refs -= 1
   if node.refs != 0 { return }
   if node.height == 0 {
-    leaf := #cast(*RopeLeaf, node)
+    leaf := rope_as_leaf(node)
     rope_block_release(leaf.block)
     rope_node_free(node)
     return
   }
-  branch := #cast(*RopeBranch, node)
+  branch := rope_as_branch(node)
   n := #cast(usize, node.count)
   for i in 0..n {
     rope_release(branch.children[i])
@@ -341,7 +338,7 @@ fn rope_branch_from(items: []*RopeNode, count: usize) *RopeNode {
 }
 // Unpack an owned branch's children into out[0..count] (caller owns them).
 fn rope_branch_take(node: *RopeNode, out: []*RopeNode) usize {
-  branch := #cast(*RopeBranch, node)
+  branch := rope_as_branch(node)
   n := #cast(usize, node.count)
   for i in 0..n {
     out[i] = rope_retain(branch.children[i])
@@ -453,10 +450,10 @@ pub fn rope_split(node: *RopeNode, offset: usize) RopePair {
   if offset == 0 { return .{ right: node } }
   if offset >= node.length { return .{ left: node } }
   if node.height == 0 {
-    leaf := #cast(*RopeLeaf, node)
+    leaf := rope_as_leaf(node)
     pair := RopePair{
       left: rope_leaf(leaf.block, leaf.data, offset),
-      right: rope_leaf(leaf.block, &#slice(leaf.data, node.length)[offset], node.length - offset),
+      right: rope_leaf(leaf.block, &raw_const_bytes(leaf.data, node.length)[offset], node.length - offset),
     }
     rope_release(node)
     return pair
@@ -495,12 +492,12 @@ pub fn rope_from(text: []const u8) *RopeNode {
   return result
 }
 fn rope_slab_alloc(leaf_count: usize, branch_count: usize) *RopeSlab {
-  slab := #cast(*RopeSlab, rope_malloc(#sizeof(RopeSlab)))
+  slab := raw_alloc_one<RopeSlab>()
   if slab == nil {
     #panic("cannot allocate text slab")
   }
   byte_size := leaf_count * #sizeof(RopeLeaf) + branch_count * #sizeof(RopeBranch)
-  bytes := #cast(*u8, rope_malloc(byte_size))
+  bytes := raw_alloc_bytes(byte_size)
   if bytes == nil {
     #panic("cannot allocate text slab")
   }
@@ -536,8 +533,8 @@ fn rope_build_slab(block: *RopeBlock, data: *const u8, total: usize, first: usiz
   branch_count := rope_count_branches(count)
   slab := rope_slab_alloc(count, branch_count)
   leaf_bytes := count * #sizeof(RopeLeaf)
-  leaves := #slice(#cast(*RopeLeaf, slab.bytes), count)
-  branches := #slice(#cast(*RopeBranch, &#slice(slab.bytes, leaf_bytes + branch_count * #sizeof(RopeBranch))[leaf_bytes]), branch_count)
+  leaves := rope_slab_leaves(slab, count)
+  branches := rope_slab_branches(slab, leaf_bytes, branch_count)
   level: [SlabLeafLimit]*RopeNode
   for i in 0..count {
     leaf := &leaves[i]
@@ -553,9 +550,9 @@ fn rope_build_slab(block: *RopeBlock, data: *const u8, total: usize, first: usiz
     leaf.head.length = high - low
     block.refs += 1
     leaf.block = block
-    leaf.data = &#slice(data, total)[low]
+    leaf.data = &raw_const_bytes(data, total)[low]
     if meta != nil {
-      m := &#slice(meta, first + i + 1)[first + i]
+      m := &raw_const_slice(meta, first + i + 1)[first + i]
       leaf.head.lines = m.lines
       leaf.sublines = m.sublines
     } else {
@@ -614,14 +611,14 @@ fn rope_build_small(block: *RopeBlock, data: *const u8, total: usize, first: usi
       leaf := rope_leaf_alloc()
       block.refs += 1
       leaf.block = block
-      leaf.data = &#slice(data, total)[low]
+      leaf.data = &raw_const_bytes(data, total)[low]
       leaf.head.length = high - low
-      m := &#slice(meta, first + i + 1)[first + i]
+      m := &raw_const_slice(meta, first + i + 1)[first + i]
       leaf.head.lines = m.lines
       leaf.sublines = m.sublines
       level[i] = &leaf.head
     } else {
-      level[i] = rope_leaf(block, &#slice(data, total)[low], high - low)
+      level[i] = rope_leaf(block, &raw_const_bytes(data, total)[low], high - low)
     }
   }
   n := count
@@ -658,7 +655,7 @@ pub fn rope_run(node: *const RopeNode, offset: usize) RopeRun {
   current := node
   base: usize = 0
   for current.height > 0 {
-    branch := #cast(*const RopeBranch, current)
+    branch := rope_as_const_branch(current)
     rem := offset - base
     n := #cast(usize, current.count)
     i: usize = 0
@@ -669,18 +666,18 @@ pub fn rope_run(node: *const RopeNode, offset: usize) RopeRun {
     }
     current = branch.children[i]
   }
-  leaf := #cast(*const RopeLeaf, current)
+  leaf := rope_as_const_leaf(current)
   return .{ data: leaf.data, block: leaf.block, low: base, high: base + current.length }
 }
 // Bytes low..high that live in private storage rather than a file mapping.
 fn rope_private_bytes_walk(node: *const RopeNode, low: usize, high: usize) usize {
   if node == nil || low >= high { return 0 }
   if node.height == 0 {
-    leaf := #cast(*const RopeLeaf, node)
+    leaf := rope_as_const_leaf(node)
     if leaf.block.mapped == 0 { return high - low }
     return 0
   }
-  branch := #cast(*const RopeBranch, node)
+  branch := rope_as_const_branch(node)
   n := #cast(usize, node.count)
   total: usize = 0
   base: usize = 0
@@ -711,15 +708,15 @@ fn rope_private_bytes(node: *const RopeNode, low: usize, high: usize) usize {
 fn rope_copy_walk(node: *const RopeNode, low: usize, high: usize, output: *u8) {
   if node == nil || low >= high { return }
   if node.height == 0 {
-    leaf := #cast(*const RopeLeaf, node)
-    _ = copy_bytes(output, &#slice(leaf.data, node.length)[low], high - low)
+    leaf := rope_as_const_leaf(node)
+    _ = copy_bytes(output, &raw_const_bytes(leaf.data, node.length)[low], high - low)
     return
   }
-  branch := #cast(*const RopeBranch, node)
+  branch := rope_as_const_branch(node)
   n := #cast(usize, node.count)
   written: usize = 0
   base: usize = 0
-  out_slice := #slice(output, high - low)
+  out_slice := raw_bytes(output, high - low)
   for i in 0..n {
     clen := branch.child_len[i]
     end := base + clen
@@ -754,7 +751,7 @@ pub fn rope_newlines_before(node: *const RopeNode, offset: usize) usize {
       if current.lines == 0 { return count }
       wanted := offset - base
       if wanted >= current.length { return count + current.lines }
-      leaf := #cast(*const RopeLeaf, current)
+      leaf := rope_as_const_leaf(current)
       full := wanted / SubBlock
       for i in 0..full {
         count += leaf.sublines[i]
@@ -768,12 +765,12 @@ pub fn rope_newlines_before(node: *const RopeNode, offset: usize) usize {
       }
       rem := wanted - sub_start
       if rem <= (sub_end - sub_start) / 2 {
-        return count + swar_count_newlines(&#slice(leaf.data, current.length)[sub_start], rem)
+        return count + swar_count_newlines(&raw_const_bytes(leaf.data, current.length)[sub_start], rem)
       }
-      after := swar_count_newlines(&#slice(leaf.data, current.length)[wanted], sub_end - wanted)
+      after := swar_count_newlines(&raw_const_bytes(leaf.data, current.length)[wanted], sub_end - wanted)
       return count + sub_total - after
     }
-    branch := #cast(*const RopeBranch, current)
+    branch := rope_as_const_branch(current)
     rem := offset - base
     n := #cast(usize, current.count)
     i: usize = 0
@@ -795,7 +792,7 @@ pub fn rope_after_newline(node: *const RopeNode, wanted: usize) usize {
   base: usize = 0
   remaining := wanted
   for current.height > 0 {
-    branch := #cast(*const RopeBranch, current)
+    branch := rope_as_const_branch(current)
     n := #cast(usize, current.count)
     i: usize = 0
     for i + 1 < n && remaining > branch.child_lines[i] {
@@ -805,7 +802,7 @@ pub fn rope_after_newline(node: *const RopeNode, wanted: usize) usize {
     }
     current = branch.children[i]
   }
-  leaf := #cast(*const RopeLeaf, current)
+  leaf := rope_as_const_leaf(current)
   sub: usize = 0
   for sub < SubBlocks && remaining > leaf.sublines[sub] {
     remaining -= leaf.sublines[sub]
@@ -819,9 +816,9 @@ pub fn rope_after_newline(node: *const RopeNode, wanted: usize) usize {
   sub_total := #cast(usize, leaf.sublines[sub])
   pos: usize = 0
   if remaining <= sub_total / 2 {
-    pos = sub_start + swar_find_nth_newline(&#slice(leaf.data, current.length)[sub_start], sub_end - sub_start, remaining)
+    pos = sub_start + swar_find_nth_newline(&raw_const_bytes(leaf.data, current.length)[sub_start], sub_end - sub_start, remaining)
   } else {
-    pos = sub_start + swar_find_nth_newline_rev(&#slice(leaf.data, current.length)[sub_start], sub_end - sub_start, sub_total - remaining + 1)
+    pos = sub_start + swar_find_nth_newline_rev(&raw_const_bytes(leaf.data, current.length)[sub_start], sub_end - sub_start, sub_total - remaining + 1)
   }
   if base + pos + 1 > node.length { return node.length }
   return base + pos + 1
@@ -853,7 +850,7 @@ pub fn rope_replace(root: *RopeNode, low: usize, high: usize, text: []const u8) 
       // Build directly into the final RopeBlock (one allocation, one copy).
       block := rope_block_alloc(size)
       block.refs = 1
-      dst := #slice(block.bytes, size)
+      dst := raw_bytes(block.bytes, size)
       if low > first {
         rope_copy(root, first, low, &dst[0])
       }
@@ -888,7 +885,7 @@ fn rope_cursor_seek(cursor: *RopeCursor, root: *const RopeNode, target: usize) {
   current := root
   rem := target
   for current.height > 0 {
-    branch := #cast(*const RopeBranch, current)
+    branch := rope_as_const_branch(current)
     n := #cast(usize, current.count)
     i: usize = 0
     for i + 1 < n && rem >= branch.child_len[i] {
@@ -900,7 +897,7 @@ fn rope_cursor_seek(cursor: *RopeCursor, root: *const RopeNode, target: usize) {
     cursor.depth += 1
     current = branch.children[i]
   }
-  cursor.leaf = #cast(*const RopeLeaf, current)
+  cursor.leaf = rope_as_const_leaf(current)
   cursor.offset = rem
 }
 fn rope_cursor_next_leaf(cursor: *RopeCursor) {
@@ -912,13 +909,13 @@ fn rope_cursor_next_leaf(cursor: *RopeCursor) {
       cursor.indices[top] = #cast(u8, next_idx)
       current := branch.children[next_idx]
       for current.height > 0 {
-        b := #cast(*const RopeBranch, current)
+        b := rope_as_const_branch(current)
         cursor.branches[cursor.depth] = b
         cursor.indices[cursor.depth] = 0
         cursor.depth += 1
         current = b.children[0]
       }
-      cursor.leaf = #cast(*const RopeLeaf, current)
+      cursor.leaf = rope_as_const_leaf(current)
       cursor.offset = 0
       return
     }
@@ -946,8 +943,8 @@ fn rope_equal_cursor(a: *const RopeNode, a_low: usize, b: *const RopeNode, b_low
     if size - done < step {
       step = size - done
     }
-    first := &#slice(ca.leaf.data, a_len)[ca.offset]
-    second := &#slice(cb.leaf.data, b_len)[cb.offset]
+    first := &raw_const_bytes(ca.leaf.data, a_len)[ca.offset]
+    second := &raw_const_bytes(cb.leaf.data, b_len)[cb.offset]
     // Shared storage is equal without reading it.
     if first != second && compare_bytes(first, second, step) != 0 { return false }
     done += step
@@ -966,8 +963,8 @@ fn rope_equal_trees(a: *const RopeNode, b: *const RopeNode) bool {
   if a == b { return true }
   if a == nil || b == nil || a.length != b.length || a.lines != b.lines { return false }
   if a.height > 0 && b.height > 0 && a.count == b.count {
-    ab := #cast(*const RopeBranch, a)
-    bb := #cast(*const RopeBranch, b)
+    ab := rope_as_const_branch(a)
+    bb := rope_as_const_branch(b)
     n := #cast(usize, a.count)
     aligned := true
     for i in 0..n {
@@ -999,10 +996,10 @@ fn rope_equal_bytes_walk(node: *const RopeNode, low: usize, text: []const u8) bo
   if text.len == 0 { return true }
   if node == nil { return false }
   if node.height == 0 {
-    leaf := #cast(*const RopeLeaf, node)
-    return compare_bytes(&#slice(leaf.data, node.length)[low], &text[0], text.len) == 0
+    leaf := rope_as_const_leaf(node)
+    return compare_bytes(&raw_const_bytes(leaf.data, node.length)[low], &text[0], text.len) == 0
   }
-  branch := #cast(*const RopeBranch, node)
+  branch := rope_as_const_branch(node)
   n := #cast(usize, node.count)
   high := low + text.len
   matched: usize = 0

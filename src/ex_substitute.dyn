@@ -168,7 +168,9 @@ fn vim_ex_substitute(app: *App, typography: *Typography, doc: *buffer.Document, 
   } else {
     job.source_length = copy_text(job.source[..], source)
   }
-  effective := job.source[..job.source_length]
+  effective_buf: [4096]u8
+  effective_len := copy_text(effective_buf[..], job.source[..job.source_length])
+  effective := effective_buf[..effective_len]
   state.pattern_length = copy_text(state.pattern[..], effective)
   state.pattern_valid = true
   vim_set_last_search(app, effective)
@@ -181,7 +183,11 @@ fn vim_ex_substitute(app: *App, typography: *Typography, doc: *buffer.Document, 
   job.compiled = vim_compile(app, effective, flags.case, &job.regex)
   if !job.compiled.valid {
     pattern.close(&job.compiled)
-    if !job.regex.valid { return vim_ex_fail(app, job.regex.message) }
+    if !job.regex.valid {
+      err_buf: [256]u8
+      err_len := copy_text(err_buf[..], job.regex.message)
+      return vim_ex_fail(app, err_buf[..err_len])
+    }
     return vim_ex_fail(app, "Invalid substitute pattern.")
   }
   job.cursor = buffer.head(doc)
@@ -209,19 +215,25 @@ fn vim_ex_substitute(app: *App, typography: *Typography, doc: *buffer.Document, 
 }
 // Whether a match starting at position satisfies the pattern's \% filters.
 // Where a \% position item stands in the pattern, the matcher calls back.
-struct VimCallout { app: *App, doc: *buffer.Document, regex: *VimRegex, cursor: usize, base: usize }
-fn vim_callout(block: rawptr, data: rawptr) i32 {
-  context := #cast(*VimCallout, data)
+struct VimVisualSnapshot { valid: bool, anchor: usize, head: usize, mode: VimMode }
+fn vim_visual_snapshot(app: *const App) VimVisualSnapshot {
+  return .{ valid: app.vim.last_valid, anchor: app.vim.last_anchor, head: app.vim.last_head, mode: app.vim.last_mode }
+}
+struct VimCallout { visual: VimVisualSnapshot, doc: *buffer.Document, regex: *VimRegex, cursor: usize, base: usize }
+fn vim_callout(block: rawptr, context: *VimCallout) i32 {
   number := #cast(usize, pattern.callout_number(block))
   if number == 0 || number > context.regex.filter_count { return 0 }
   position := context.base + pattern.callout_position(block)
-  if vim_filter_check(context.app, context.doc, context.regex.filters[number - 1], position, context.cursor) {
+  if vim_filter_check_visual(context.visual, context.doc, context.regex.filters[number - 1], position, context.cursor) {
     return 0
   }
   return 1
 }
 // Whether one \% item holds at position. cursor is where . and \%# mean.
-fn vim_filter_check(app: *App, doc: *buffer.Document, filter: VimRegexFilter, position: usize, cursor: usize) bool {
+fn vim_filter_check(app: *const App, doc: *buffer.Document, filter: VimRegexFilter, position: usize, cursor: usize) bool {
+  return vim_filter_check_visual(vim_visual_snapshot(app), doc, filter, position, cursor)
+}
+fn vim_filter_check_visual(visual: VimVisualSnapshot, doc: *buffer.Document, filter: VimRegexFilter, position: usize, cursor: usize) bool {
   row := buffer.row_at(doc, position)
   column := position - buffer.row_start(doc, row)
   for once in 0..1 {
@@ -229,21 +241,21 @@ fn vim_filter_check(app: *App, doc: *buffer.Document, filter: VimRegexFilter, po
     wanted := filter.value
     case filter.kind {
       'V' => {
-        if !app.vim.last_valid { return false }
-        low := app.vim.last_anchor
-        high := app.vim.last_head
+        if !visual.valid { return false }
+        low := visual.anchor
+        high := visual.head
         if high < low {
-          low = app.vim.last_head
-          high = app.vim.last_anchor
+          low = visual.head
+          high = visual.anchor
         }
-        if app.vim.last_mode == .Visual {
+        if visual.mode == .Visual {
           if position < low || position > high { return false }
           continue
         }
         first_row := buffer.row_at(doc, low)
         last_row := buffer.row_at(doc, high)
         if row < first_row || row > last_row { return false }
-        if app.vim.last_mode == .VisualBlock {
+        if visual.mode == .VisualBlock {
           left := low - buffer.row_start(doc, first_row)
           right := high - buffer.row_start(doc, last_row)
           if right < left {
@@ -262,20 +274,20 @@ fn vim_filter_check(app: *App, doc: *buffer.Document, filter: VimRegexFilter, po
       'm' => {
         mark_row: usize = 0
         mark := #cast(u8, filter.value)
-        if !vim_mark_row(app, doc, mark, &mark_row) { return false }
+        if !vim_mark_row_visual(visual, doc, mark, &mark_row) { return false }
         // Marks compare by position; '< and '> by their visual ends.
         target := buffer.row_start(doc, mark_row)
         if mark >= 'a' && mark <= 'z' {
           target = doc.marks[buffer.NamedMarkBase + (mark - 'a')]
         } else if mark == '<' {
-          target = app.vim.last_anchor
-          if app.vim.last_head < target {
-            target = app.vim.last_head
+          target = visual.anchor
+          if visual.head < target {
+            target = visual.head
           }
         } else {
-          target = app.vim.last_anchor
-          if app.vim.last_head > target {
-            target = app.vim.last_head
+          target = visual.anchor
+          if visual.head > target {
+            target = visual.head
           }
         }
         actual = position
@@ -323,9 +335,15 @@ fn vim_virtual_column(doc: *buffer.Document, low: usize, position: usize) usize 
   return column
 }
 // The next match from job.at whose start lies in the range, or not found.
-fn vim_sub_find(app: *App, doc: *buffer.Document, job: *VimSub) pattern.Match {
-  callout := VimCallout{ app: app, doc: doc, regex: &job.regex, cursor: job.cursor }
-  pattern.set_callout(&job.compiled, vim_callout, #cast(rawptr, &callout))
+fn vim_sub_find(app: *App) pattern.Match {
+  visual := vim_visual_snapshot(app)
+  doc := vim_doc(app)
+  job := &app.vim.ex.job
+  return vim_sub_find_job(visual, doc, job)
+}
+fn vim_sub_find_job(visual: VimVisualSnapshot, doc: *buffer.Document, job: *VimSub) pattern.Match {
+  callout := VimCallout{ visual: visual, doc: doc, regex: &job.regex, cursor: job.cursor }
+  pattern.set_callout_typed(&job.compiled, vim_callout, &callout)
   for {
     if job.at > doc.length { return .{} }
     row := buffer.row_at(doc, job.at)
@@ -566,7 +584,8 @@ fn vim_sub_count(job: *VimSub, doc: *buffer.Document, start: usize) {
     job.counted_row = row
   }
 }
-fn vim_sub_report(app: *App, job: *VimSub, noun: []const u8) {
+fn vim_sub_report(app: *App, noun: []const u8) {
+  job := &app.vim.ex.job
   message: [128]u8
   used: usize = 0
   add_number(message[..], &used, job.count)
@@ -583,9 +602,10 @@ fn vim_sub_report(app: *App, job: *VimSub, noun: []const u8) {
   }
   notice(app, message[..used])
 }
-fn vim_sub_not_found(app: *App, job: *VimSub) {
+fn vim_sub_not_found(app: *App) {
   if app.vim.ex.flags.quiet || app.vim.ex.batch { return }
   macro_fail(app)
+  job := &app.vim.ex.job
   message: [1200]u8
   used := copy_text(message[..], "E486: Pattern not found: ")
   add_text(message[..], &used, job.source[..job.source_length])
@@ -603,7 +623,7 @@ fn vim_sub_run(app: *App, doc: *buffer.Document) bool {
     copied: usize = 0
     last_new: usize = 0
     for {
-      found := vim_sub_find(app, doc, job)
+      found := vim_sub_find(app)
       if found.error {
         notice(app, "Substitute pattern exceeded its work limit.")
         return false
@@ -634,11 +654,11 @@ fn vim_sub_run(app: *App, doc: *buffer.Document) bool {
       vim_sub_advance(doc, job, found.start, found.end, found.start == found.end)
     }
     if job.count == 0 {
-      vim_sub_not_found(app, job)
+      vim_sub_not_found(app)
       return false
     }
     if job.count_only {
-      vim_sub_report(app, job, "match")
+      vim_sub_report(app, "match")
       return true
     }
     if low == VimRxNone { return true }
@@ -680,7 +700,7 @@ fn vim_confirm_next(app: *App) {
   state := &app.vim.ex
   job := &state.job
   doc := vim_doc(app)
-  found := vim_sub_find(app, doc, job)
+  found := vim_sub_find(app)
   if found.error || !found.found {
     vim_confirm_finish(app, found.error)
     return
@@ -768,7 +788,7 @@ fn vim_confirm_finish(app: *App, failed: bool) {
     vim_place(app, job.cursor)
   }
   if job.count == 0 && !failed && state.confirm_start == VimRxNone {
-    vim_sub_not_found(app, job)
+    vim_sub_not_found(app)
   }
 }
 // Keys while a :s///c waits. Returns true: every key belongs to the prompt.
@@ -807,7 +827,7 @@ fn vim_confirm_key(app: *App, typography: *Typography, key: u32, modifiers: u16)
   } else if character == 'a' {
     for {
       if !vim_confirm_replace(app) { break }
-      found := vim_sub_find(app, vim_doc(app), &app.vim.ex.job)
+      found := vim_sub_find(app)
       if !found.found { break }
       app.vim.ex.confirm_start = found.start
       app.vim.ex.confirm_end = found.end

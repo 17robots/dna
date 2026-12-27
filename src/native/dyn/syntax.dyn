@@ -1,7 +1,10 @@
+#raw
 // Tree-sitter worker. UI publishes coalesced snapshots; worker owns mutable
 // trees. Immutable copies allow navigation without waiting for parsing.
 use "std/thread"
 use "core/sync/atomic"
+use syntax_bytes "core/bytes"
+use syntax_bin "core/encoding/binary"
 
 struct SyntaxPoint { row, column: u32 }
 struct SyntaxEdit { start_byte, old_end_byte, new_end_byte: u32, start_point, old_end_point, new_end_point: SyntaxPoint }
@@ -45,7 +48,7 @@ struct SyntaxInput { text: []u8, length: u32, revision: u64 }
 // [line_low, line_high) covers the whole lines the edit touched.
 struct SyntaxKeep { low, old_high, high, old_length, line_low, line_high: u32 }
 struct SyntaxCursor { tree, id: rawptr, context: [3]u32 }
-struct SyntaxDeadline { worker: *SyntaxWorker, end: u64 }
+struct SyntaxDeadline { worker: *SyntaxWorker, end: u64, ticks: u32 }
 struct SyntaxLibraryInfo { filename: *const u8, base: rawptr, symbol: *const u8, address: rawptr }
 extern fn syntax_allocator "ts_set_allocator"(allocate: fn(usize) rawptr, zero: fn(usize, usize) rawptr, resize: fn(rawptr, usize) rawptr, release: fn(rawptr))
 extern fn syntax_parser_new "ts_parser_new"() rawptr
@@ -264,12 +267,14 @@ fn syntax_query_objects(worker: *SyntaxWorker, tree: rawptr, deadline: *SyntaxDe
   return atomic.load_u32(&worker.cancel, atomic.SeqCst) == 0
 }
 fn syntax_cooperate(deadline: *SyntaxDeadline) bool {
-  if atomic.load_u32(&deadline.worker.cancel, atomic.SeqCst) != 0 { return true }
+  if atomic.load_u32(&deadline.worker.cancel, atomic.Relaxed) != 0 { return true }
+  deadline.ticks += 1
+  if (deadline.ticks & 63) != 0 { return false }
   if syntax_millis() >= deadline.end {
     thread.yield_now()
     deadline.end = syntax_millis() + 2
   }
-  return atomic.load_u32(&deadline.worker.cancel, atomic.SeqCst) != 0
+  return atomic.load_u32(&deadline.worker.cancel, atomic.Relaxed) != 0
 }
 fn syntax_read(context: rawptr, byte: u32, position: SyntaxPoint, length: *u32) *const u8 {
   input := #cast(*SyntaxInput, context)
@@ -306,13 +311,16 @@ fn syntax_style(name: []const u8) i32 {
   return 0
 }
 fn syntax_point(point: *SyntaxPoint, bytes: []const u8) {
-  for byte in bytes {
-    if byte == 10 {
-      point.row += 1
-      point.column = 0
-    } else {
-      point.column += 1
+  at: usize = 0
+  for at < bytes.len {
+    hit := syntax_bytes.find_byte(bytes[at..], 10) catch bytes.len
+    if hit >= bytes.len - at {
+      point.column += #cast(u32, bytes.len - at)
+      return
     }
+    point.row += 1
+    point.column = 0
+    at += hit + 1
   }
 }
 fn syntax_worker(context: rawptr) i32 {
@@ -394,16 +402,37 @@ fn syntax_worker(context: rawptr) i32 {
         old_end = change.old_high
         new_end = change.high
       } else {
-        for prefix < old_end && prefix < new_end && previous.text[prefix] == input.text[prefix] {
-          prefix += 1
+        limit := old_end
+        if new_end < limit {
+          limit = new_end
         }
+        p := #cast(usize, prefix)
+        lim := #cast(usize, limit)
+        for p + 8 <= lim && syntax_bin.load_u64_le(previous.text[p..p + 8]) == syntax_bin.load_u64_le(input.text[p..p + 8]) {
+          p += 8
+        }
+        for p < lim && previous.text[p] == input.text[p] {
+          p += 1
+        }
+        prefix = #cast(u32, p)
       }
       for prefix > 0 && prefix < input.length && (input.text[prefix] & 192) == 128 {
         prefix -= 1
       }
-      for !hinted && old_end > prefix && new_end > prefix && previous.text[old_end - 1] == input.text[new_end - 1] {
-        old_end -= 1
-        new_end -= 1
+      if !hinted {
+        oe := #cast(usize, old_end)
+        ne := #cast(usize, new_end)
+        p := #cast(usize, prefix)
+        for oe >= p + 8 && ne >= p + 8 && syntax_bin.load_u64_le(previous.text[oe - 8..oe]) == syntax_bin.load_u64_le(input.text[ne - 8..ne]) {
+          oe -= 8
+          ne -= 8
+        }
+        for oe > p && ne > p && previous.text[oe - 1] == input.text[ne - 1] {
+          oe -= 1
+          ne -= 1
+        }
+        old_end = #cast(u32, oe)
+        new_end = #cast(u32, ne)
       }
       for new_end < input.length && (input.text[new_end] & 192) == 128 {
         old_end += 1
@@ -826,28 +855,52 @@ pub fn dna_syntax_colors_kept(worker: *SyntaxWorker, output: *u8, length: u32, r
     low := keep.line_low
     high := keep.line_high
     changed := false
-    for at in 0..keep.line_low {
-      if shown[at] != latest[at] {
-        low = at
+    pre_at: usize = 0
+    pre_end := #cast(usize, keep.line_low)
+    for pre_at + 8 <= pre_end && syntax_bin.load_u64_le(shown[pre_at..pre_at + 8]) == syntax_bin.load_u64_le(latest[pre_at..pre_at + 8]) {
+      pre_at += 8
+    }
+    for pre_at < pre_end {
+      if shown[pre_at] != latest[pre_at] {
+        low = #cast(u32, pre_at)
         changed = true
         break
       }
+      pre_at += 1
     }
-    at := length
-    for at > keep.line_high {
+    at := #cast(usize, length)
+    suf_stop := #cast(usize, keep.line_high)
+    suf_shift := #cast(isize, keep.old_high) - #cast(isize, keep.high)
+    for at >= suf_stop + 8 {
+      s_end := #cast(usize, #cast(isize, at) + suf_shift)
+      if syntax_bin.load_u64_le(shown[s_end - 8..s_end]) != syntax_bin.load_u64_le(latest[at - 8..at]) { break }
+      at -= 8
+    }
+    for at > suf_stop {
       at -= 1
-      if shown[at - keep.high + keep.old_high] != latest[at] {
-        high = at + 1
+      s_at := #cast(usize, #cast(isize, at) + suf_shift)
+      if shown[s_at] != latest[at] {
+        high = #cast(u32, at + 1)
         changed = true
         break
       }
     }
     text := worker.published_text
-    for low > 0 && text[low - 1] != 10 {
-      low -= 1
+    if low > 0 {
+      prev_nl := syntax_bytes.find_last_byte(text[..low], 10) catch low
+      if prev_nl < low {
+        low = #cast(u32, prev_nl + 1)
+      } else {
+        low = 0
+      }
     }
-    for high < length && text[high] != 10 {
-      high += 1
+    if high < length {
+      next_nl := syntax_bytes.find_byte(text[high..length], 10) catch length
+      if next_nl < length - high {
+        high = #cast(u32, #cast(usize, high) + next_nl)
+      } else {
+        high = length
+      }
     }
     kept = changed && syntax_error_between(worker.published, low, high)
   }

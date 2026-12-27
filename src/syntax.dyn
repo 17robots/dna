@@ -1,13 +1,7 @@
 use "std/sync"
 use "core/sync/atomic"
 
-extern fn syntax_open_named "dna_syntax_open_named"(root: *const u8, name: *const u8) rawptr
-extern fn syntax_name "dna_syntax_name"(syntax: rawptr) *const u8
-extern fn syntax_open "dna_syntax_open"(root: *const u8, filename: *const u8) rawptr
-extern fn syntax_update "dna_syntax_update"(syntax: rawptr, text: *const u8, length: u32, revision: u64)
 struct SyntaxChange { revision: u64, low, old_high, high, old_length, row, column: u32 }
-extern fn syntax_update_begin "dna_syntax_update_begin"(syntax: rawptr, length: u32, revision: u64) *u8
-extern fn syntax_update_commit "dna_syntax_update_commit"(syntax: rawptr, length: u32, revision: u64, change: *const SyntaxChange)
 struct SyntaxPoint { row, column: u32 }
 struct SyntaxEdit { start_byte, old_end_byte, new_end_byte: u32, start_point, old_end_point, new_end_point: SyntaxPoint }
 struct SyntaxStream {
@@ -17,9 +11,6 @@ struct SyntaxStream {
   length, low, high: u32,
   revision, document_revision: u64,
 }
-extern fn syntax_stream "dna_syntax_stream"(syntax: rawptr, request: *const SyntaxStream) i32
-extern fn syntax_stream_edit "dna_syntax_stream_edit"(syntax: rawptr, request: *const SyntaxStream, edit: *const SyntaxEdit, edit_revision: u64, edit_old_length: u32) i32
-extern fn syntax_stream_needed "dna_syntax_stream_needed"(syntax: rawptr, revision: u64) i32
 // Rope reference counts belong to the UI thread. Workers only mark sources
 // done; collection releases snapshots after their last read has finished.
 nocopy struct SyntaxSnapshot {
@@ -28,19 +19,8 @@ nocopy struct SyntaxSnapshot {
   text: buffer.TextSnapshot,
   done: atomic.AtomicU32,
 }
-syntax_snapshots: *SyntaxSnapshot = nil
-fn syntax_snapshot_read(context: rawptr, byte: u32, length: *u32) *const u8 {
-  source := #cast(*SyntaxSnapshot, context)
-  bytes := buffer.snapshot_chunk(&source.text, byte)
-  length.* = #cast(u32, bytes.len)
-  if bytes.len == 0 { return nil }
-  return &bytes[0]
-}
-fn syntax_snapshot_done(context: rawptr) {
-  atomic.store_u32(&#cast(*SyntaxSnapshot, context).done, 1, atomic.SeqCst)
-}
 fn syntax_snapshot_collect() {
-  link := &syntax_snapshots
+  link := &ui_state().syntax_snapshots
   for link.* != nil {
     source := link.*
     if atomic.load_u32(&source.done, atomic.SeqCst) == 0 {
@@ -52,18 +32,9 @@ fn syntax_snapshot_collect() {
     slab_release(&source.slab)
   }
 }
-extern fn syntax_colors "dna_syntax_colors"(syntax: rawptr, output: *u8, length: u32, revision: u64) i32
 // The shown colors' revision maps onto the new one through this edit;
 // [line_low, line_high) are the whole lines it touched.
 struct SyntaxKeep { low, old_high, high, old_length, line_low, line_high: u32 }
-extern fn syntax_colors_kept "dna_syntax_colors_kept"(syntax: rawptr, output: *u8, length: u32, revision: u64, keep: *const SyntaxKeep) i32
-extern fn syntax_close "dna_syntax_close"(syntax: rawptr)
-extern fn syntax_retire "dna_syntax_retire"(syntax: rawptr) i32
-extern fn syntax_collect "dna_syntax_collect"(wait: i32)
-extern fn language_helper "dna_language_helper"(output: *u8, capacity: usize) i32
-extern fn syntax_object "dna_syntax_object"(syntax: rawptr, revision: u64, low: u32, high: u32, kind: u32, count: u32, start: *u32, end: *u32) i32
-extern fn syntax_indent "dna_syntax_indent"(syntax: rawptr) u32
-extern fn syntax_select "dna_syntax_select"(syntax: rawptr, revision: u64, low: u32, high: u32, mode: u32, start: *u32, end: *u32) i32
 
 fn language_root(app: *App) {
   storage: [4096]u8
@@ -221,11 +192,7 @@ fn syntax_uses_stream(slot: *const Slot) bool {
   if slot.document.length < SyntaxStreamThreshold { return false }
   if slot.document.length < SyntaxInjectStreamThreshold && syntax_real(slot.syntax) {
     name := syntax_name(slot.syntax)
-    nlen: usize = 0
-    for nlen < 65 && #slice(name, 65)[nlen] != 0 {
-      nlen += 1
-    }
-    lang := #slice(name, nlen)
+    lang := raw_bytes_const(name, c.string_length(name, 65))
     if buffer.equal(lang, "markdown") || buffer.equal(lang, "html") || buffer.equal(lang, "vue") || buffer.equal(lang, "svelte") {
       return false
     }
@@ -430,8 +397,8 @@ fn syntax_window_tick(slot: *Slot) bool {
       slab_release(&source.slab)
       return false
     }
-    source.next = syntax_snapshots
-    syntax_snapshots = source
+    source.next = ui_state().syntax_snapshots
+    ui_state().syntax_snapshots = source
     if slot.syntax_pending_snapshot_valid {
       buffer.snapshot_release(&slot.syntax_pending_snapshot)
     }
@@ -474,7 +441,7 @@ fn syntax_copy(syntax: rawptr, doc: *const buffer.Document, change: *const Synta
   if doc.length >= buffer.LargeFile { return }
   target := syntax_update_begin(syntax, #cast(u32, doc.length), doc.revision)
   if target == nil { return }
-  buffer.copy_range(doc, 0, doc.length, #slice(target, doc.length + 1))
+  buffer.copy_range(doc, 0, doc.length, raw_bytes_mut(target, doc.length + 1))
   syntax_update_commit(syntax, #cast(u32, doc.length), doc.revision, change)
 }
 fn syntax_tick(app: *App) bool {
@@ -557,8 +524,7 @@ struct SyntaxDisplayInk {
   offset: usize,
   palette: [7]u32,
 }
-fn syntax_display_ink(data: rawptr, offset: usize) u32 {
-  state := #cast(*SyntaxDisplayInk, data)
+fn syntax_display_ink(state: *SyntaxDisplayInk, offset: usize) u32 {
   at := state.offset + offset
   style: u8 = 0
   if state.semantic != nil {
@@ -643,7 +609,7 @@ fn draw_syntax(renderer: rawptr, app: *App, typography: *Typography, viewport: T
   for index in 0..arranged.count {
     state.offset = arranged.origins[index]
     text := arranged.lines[arranged.rows[index]].text
-    if !ttf.draw_colored(text, x, y + arranged.row_y[index], syntax_display_ink, #cast(rawptr, &state)) {
+    if !ttf.draw_colored_typed(text, x, y + arranged.row_y[index], syntax_display_ink, &state) {
       #panic("syntax line draw")
     }
   }
@@ -699,7 +665,7 @@ fn filetype_name(slot: *Slot) []const u8 {
   if slot.filetype_length > 0 { return slot.filetype[..slot.filetype_length] }
   if syntax_real(slot.syntax) {
     name := syntax_name(slot.syntax)
-    return #slice(name, c.string_length(name, 65))
+    return raw_bytes_const(name, c.string_length(name, 65))
   }
   return filetype_path(files.name(&slot.file))
 }

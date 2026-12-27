@@ -106,7 +106,7 @@ struct FrameCapture {
   header: [32]u8,
   frames: u32,
 }
-frame_capture: FrameCapture
+thread_local frame_capture: FrameCapture
 fn capture_now_us() i64 {
   return time.elapsed(frame_capture.started, time.monotonic_now()) / 1000
 }
@@ -394,9 +394,9 @@ fn frame_capture_meta(app: *App) {
   capture_field(text[..], &used, "sx", #cast(i64, animation.file.x.value))
   capture_field(text[..], &used, "sy", #cast(i64, animation.file.y.value))
   for surface in 6..8 {
-    rect := placed_rects[surface]
+    rect := ui_state().placed_rects[surface]
     live: i64 = 0
-    if placed_frames[surface] == app.ui.frame {
+    if ui_state().placed_frames[surface] == app.ui.frame {
       live = 1
     }
     prefix := "c"
@@ -464,7 +464,7 @@ def stage_sources(stage, source=None):
     # from a real scancode.
     text = patched(text, '  return native_backend.character(&native_gui.window, scancode, modifiers, native_gui.character)',
                    '  if frame_capture.scripted { return native_gui.character }\n  return native_backend.character(&native_gui.window, scancode, modifiers, native_gui.character)')
-    gui.write_text(text + GUI_CAPTURE)
+    gui.write_text("#raw\n" + text + GUI_CAPTURE)
     view = stage/'view.dyn'
     view.write_text(patched(view.read_text(), '  present_pacing(app, renderer)\n', '  frame_capture_meta(app)\n  present_pacing(app, renderer)\n'))
     meta = META

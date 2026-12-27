@@ -392,11 +392,38 @@ fn lsp_markup(out: []u8, used: *usize, value: *const json.Value) {
 // Parse an LSP JSON payload directly into the caller-owned work region.
 // Retained results transfer ownership of `work_mem` to `app.lsp.results.slab`,
 // so the parsed DOM remains live until `lsp_results_release` frees it.
+fn lsp_handle_rpc(app: *App, index: usize, size: usize) bool {
+  server := &app.lsp.servers[index]
+  work_mem := &app.operations.lsp_receive.slab.mem
+  bytes: []u8
+  in work_mem {
+    bytes = #alloc([]u8, size + 1)
+  }
+  taken := rpc_take(server.process, &bytes[0], size + 1)
+  if taken <= 0 { return false }
+  root: *const json.Value = nil
+  in work_mem {
+    root = json.parse_borrowed_bytes(bytes[..size]) catch nil
+  }
+  return lsp_handle_parsed(app, index, root, nil)
+}
+fn lsp_handle_receive(app: *App, index: usize, source: []const u8) bool {
+  work_mem := &app.operations.lsp_receive.slab.mem
+  root: *const json.Value = nil
+  in work_mem {
+    root = json.parse_borrowed_bytes(source) catch nil
+  }
+  return lsp_handle_parsed(app, index, root, nil)
+}
 fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bool {
   root: *const json.Value = nil
   in work_mem {
     root = json.parse_borrowed_bytes(source) catch nil
   }
+  return lsp_handle_parsed(app, index, root, work_mem)
+}
+fn lsp_handle_parsed(app: *App, index: usize, root: *const json.Value, custom_mem: *region) bool {
+  server := &app.lsp.servers[index]
   if root == nil {
     lsp_note(app, "Malformed JSON from language server; stopped.")
     lsp_stop(app, index)
@@ -469,12 +496,13 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
     return false
   }
   if !id.valid { return false }
-  server := &app.lsp.servers[index]
   result := json.object_get(root, "result")
   if id.value == 1 && !server.ready {
     if !json.is_missing(json.object_get(root, "error")) || !json.is_object(result) {
       lsp_failure(app, "Language server initialization failed.")
-      lsp_failure_record(app, server.language[..server.length], "initialization failed")
+      lang_buf: [65]u8
+      lang_len := copy_text(lang_buf[..], server.language[..server.length])
+      lsp_failure_record(app, lang_buf[..lang_len], "initialization failed")
       lsp_stop(app, index)
       return false
     }
@@ -482,7 +510,9 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
     encoding := #cast(str, json_text(caps, "positionEncoding"))
     if encoding.len > 0 && encoding != "utf-16" {
       lsp_failure(app, "Server did not negotiate UTF-16 positions.")
-      lsp_failure_record(app, server.language[..server.length], "did not negotiate UTF-16 positions")
+      lang_buf: [65]u8
+      lang_len := copy_text(lang_buf[..], server.language[..server.length])
+      lsp_failure_record(app, lang_buf[..lang_len], "did not negotiate UTF-16 positions")
       lsp_stop(app, index)
       return false
     }
@@ -519,8 +549,8 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
     if json.is_missing(err_obj) {
       inlay_hints_handle_response(app, result)
     } else {
-      code := lsp.number(json.object_get(err_obj, "code"))
-      if code.valid && (code.value == #cast(usize, -32801) || code.value == #cast(usize, -32802)) && app.lsp.inlay_slot < app.documents.slots.len {
+      code := lsp.signed_number(json.object_get(err_obj, "code"))
+      if code.valid && (code.value == -32801 || code.value == -32802) && app.lsp.inlay_slot < app.documents.slots.len {
         target_slot := app.documents.slots[app.lsp.inlay_slot]
         if target_slot.identity == app.lsp.inlay_identity && target_slot.inlay_hints != nil {
           target_slot.inlay_hints.requested_revision = ~#cast(u64, 0)
@@ -535,8 +565,8 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
     if json.is_missing(err_obj) {
       semantic_tokens_handle_response(app, index, result)
     } else {
-      code := lsp.number(json.object_get(err_obj, "code"))
-      if code.valid && (code.value == #cast(usize, -32801) || code.value == #cast(usize, -32802)) && app.lsp.semantic_slot < app.documents.slots.len {
+      code := lsp.signed_number(json.object_get(err_obj, "code"))
+      if code.valid && (code.value == -32801 || code.value == -32802) && app.lsp.semantic_slot < app.documents.slots.len {
         target_slot := app.documents.slots[app.lsp.semantic_slot]
         if target_slot.identity == app.lsp.semantic_identity && target_slot.semantic_tokens != nil {
           target_slot.semantic_tokens.requested_revision = ~#cast(u64, 0)
@@ -556,7 +586,10 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
     }
     lsp_note(app, json_text(json.object_get(root, "error"), "message"))
     if app.prompt_state.panel == .None && !app.lsp.automatic {
-      notice(app, app.lsp.log[..app.lsp.log_length])
+      region {
+        log_copy := #clone(app.lsp.log[..app.lsp.log_length])
+        notice(app, log_copy)
+      }
       render_request(app, RenderLsp)
     }
     return false
@@ -628,7 +661,11 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
   }
   lsp_results_release(app)
   state := &app.lsp.results
-  state.slab.mem = #take(work_mem)
+  if custom_mem != nil {
+    state.slab.mem = #take(custom_mem)
+  } else {
+    state.slab.mem = #take(&app.operations.lsp_receive.slab.mem)
+  }
   state.owned = true
   state.kind = app.lsp.kind
   state.server = index
@@ -665,7 +702,9 @@ fn lsp_handle(app: *App, index: usize, source: []const u8, work_mem: *region) bo
     app.prompt_state.panel = .LspResults
     if app.lsp.symbol_requery && state.kind == .WorkspaceSymbol {
       app.lsp.symbol_requery = false
-      lsp_request(app, .WorkspaceSymbol, app.lsp.symbol_query[..app.lsp.symbol_query_length])
+      query_buf: [256]u8
+      query_len := copy_text(query_buf[..], app.lsp.symbol_query[..app.lsp.symbol_query_length])
+      lsp_request(app, .WorkspaceSymbol, query_buf[..query_len])
     }
     return true
   }
@@ -747,7 +786,9 @@ fn lsp_tick(app: *App) bool {
     if server.process != nil {
       if server.deadline > 0 && platform.ticks() >= server.deadline {
         lsp_failure(app, "Language server initialization timed out.")
-        lsp_failure_record(app, server.language[..server.length], "initialization timed out")
+        lang_buf: [65]u8
+        lang_len := copy_text(lang_buf[..], server.language[..server.length])
+        lsp_failure_record(app, lang_buf[..lang_len], "initialization timed out")
         changed = true
         lsp_stop(app, index)
         index += 1
@@ -774,23 +815,13 @@ fn lsp_tick(app: *App) bool {
           break
         }
         size := #cast(usize, length)
-        work := &app.operations.lsp_receive
         budget := lsp_receive_budget(size)
-        if budget == 0 || !work_acquire(app, work, budget, "lsp_receive") {
+        if budget == 0 || !work_acquire(app, .LspReceive, budget, "lsp_receive") {
           lsp_stop(app, index)
           break
         }
-        work_mem := &work.slab.mem
-        bytes: []u8
-        in work_mem {
-          bytes = #alloc([]u8, size + 1)
-        }
-        taken := rpc_take(server.process, &bytes[0], size + 1)
-        retained: bool = false
-        if taken > 0 {
-          retained = lsp_handle(app, index, bytes[..size], work_mem)
-        }
-        lsp_receive_finish(app, work, retained)
+        retained := lsp_handle_rpc(app, index, size)
+        lsp_receive_finish(app, retained)
         count += 1
       }
     }

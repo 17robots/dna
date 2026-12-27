@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 
-FIXTURE = r'''
+FIXTURE = r'''#raw
 #link("ucrt")
 use "std/sync"
 use "core/sync/atomic"

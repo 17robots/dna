@@ -10,7 +10,8 @@ import private_display  # hides the desktop display; see tests/private_display.p
 
 ROOT = Path(__file__).resolve().parents[1]
 DYN = os.environ.get('DYN', 'dyn')
-BASE = """#link("c")
+BASE = """#raw
+#link("c")
 extern fn probe_reset "probe_reset"(mode:i32)
 """
 SHIM = r"""

@@ -20,14 +20,15 @@ def function(source,name):
     return source[start:end]+'\n'
 BASE='''use motion "./motion"
 use platform "./platform"
+struct MotionClock { now:f32, reduced:bool }
 struct Animation { now:f32, line:f32, active:bool, reset:bool, panel:Panel }
 enum Panel { None }
 struct View { reduced_motion:bool, insert:bool, animation:Animation, scroll_x,scroll_y:f32 }
-struct Config {popup_animation_ms:f32,smooth_cursor:bool,smooth_scroll:bool,scroll_animation_ms:f32,cursor_animation_ms:f32,cursor_thickness:f32}
+struct Config {popup_animation_ms:f32,smooth_cursor:bool,smooth_scroll:bool,scroll_animation_ms:f32,cursor_animation_ms:f32,cursor_trail_size:f32,cursor_thickness:f32}
 struct Explorer {insert:bool,scroll_x,scroll_y:f32}
-struct App { view:View, config:Config, explorer:Explorer }
 struct UiBox { hot:motion.Tween, selected:motion.Tween }
 struct UiState { boxes:[1]UiBox, menu_open:motion.Tween }
+struct App { view:View, config:Config, explorer:Explorer, ui:UiState }
 struct Typography {cell:f32,line:f32,points:f32,scale:f32}
 struct CursorTrail { unused:u32 }
 struct Visual { cursor_x:motion.Tween, cursor_y:motion.Tween, trail:CursorTrail }
@@ -39,7 +40,7 @@ trail_snapped:bool=false
 hovered:bool=false
 fn theme() Theme { return Theme{} }
 fn paint(renderer:rawptr,color:Rgb) bool { return true }
-fn draw_cursor_trail(renderer:rawptr,app:*App,trail:*CursorTrail,target:platform.Rect,cell:f32,snap:bool,color:Rgb) bool {trail_snapped=snap
+fn draw_cursor_trail(renderer:rawptr,clock:MotionClock,active:*bool,trail:*CursorTrail,target:platform.Rect,cell:f32,snap:bool,color:Rgb,size:f32,base_duration:f32) bool {trail_snapped=snap
  return trail_active}
 fn ui_hovered(ui:*UiState,index:usize) bool { return hovered }
 fn key_menu_is(panel:Panel) bool { return false }
@@ -56,7 +57,7 @@ animation=(ROOT/'src/animation.dyn').read_text()
 ui=(ROOT/'src/ui.dyn').read_text()
 picker=(ROOT/'src/picker_view.dyn').read_text()
 view=(ROOT/'src/view.dyn').read_text()
-helpers=''.join(function(animation,name) for name in ('animation_time','animated_value','animated_follow','distance','cursor_step_snaps','animated_scroll'))
+helpers=''.join(function(animation,name) for name in ('animation_time','motion_clock','animated_value','animated_follow','distance','cursor_step_snaps','animated_scroll'))
 if 'fn editing_scroll_visible(' in animation:helpers+=function(animation,'editing_scroll_visible')
 # Popup paint/hit geometry is covered by popup_surface_motion.py.
 primary_start=view.index('  cursor_target_x :=')
@@ -94,18 +95,17 @@ CASES={
 ''',
 'selection':function(ui,'ui_animate')+'''fn main() {
  app:=App{}
- ui:=UiState{}
- ui_animate(&app,&ui,0,false)
+ ui_animate(&app,0,false)
  app.view.animation.now=20.0
  hovered=true
- ui_animate(&app,&ui,0,true)
- if ui.boxes[0].selected.value!=1.0 {#panic("logical selection highlight waits for animation")}
- if ui.boxes[0].hot.value!=0.0 || !ui.boxes[0].hot.active {#panic("hover decoration lost its configured transition")}
+ ui_animate(&app,0,true)
+ if app.ui.boxes[0].selected.value!=1.0 {#panic("logical selection highlight waits for animation")}
+ if app.ui.boxes[0].hot.value!=0.0 || !app.ui.boxes[0].hot.active {#panic("hover decoration lost its configured transition")}
  app.view.animation.now=40.0
- ui_animate(&app,&ui,0,true)
- if ui.boxes[0].hot.value<=0.0 || ui.boxes[0].hot.value>=1.0 {#panic("hover decoration timing")}
- ui_animate(&app,&ui,0,false)
- if ui.boxes[0].selected.value!=0.0 {#panic("old logical selection lingers")}
+ ui_animate(&app,0,true)
+ if app.ui.boxes[0].hot.value<=0.0 || app.ui.boxes[0].hot.value>=1.0 {#panic("hover decoration timing")}
+ ui_animate(&app,0,false)
+ if app.ui.boxes[0].selected.value!=0.0 {#panic("old logical selection lingers")}
 }
 ''',
 'primary_caret':'''fn draw_primary(app:*App,visual:*Visual,typography:*Typography) {
@@ -183,7 +183,7 @@ fn main() {
  if captured_x!=80.0 || captured_y!=120.0 {#panic("terminal primary caret lags")}
 }
 '''
-start=view.index('  animated_scroll(app, visual, app.view.scroll_x')
+start=view.index('  animated_scroll(motion_clock(app), &app.view.animation.active')
 end=view.index('  scroll_x := visual.x.value',start)
 CASES['editing_viewport']='''fn draw_edit_scroll(app:*App,visual:*AnimatedView,focused:bool,caret_x,caret_y:f32) {
  visible_width:f32=100.0
@@ -202,7 +202,7 @@ fn main() {
  motion.snap(&visual.y,0.0)
  motion.snap(&reference.x,0.0)
  motion.snap(&reference.y,0.0)
- animated_scroll(&app,&reference,100.0,200.0,500.0,false)
+ animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&reference,100.0,200.0,500.0,false)
  draw_edit_scroll(&app,&visual,true,150.0,400.0)
  if visual.x.value!=100.0 {#panic("edited text is clipped by lagging horizontal scroll")}
  if visual.y.value!=reference.y.value || !visual.y.active {#panic("visible nonoffending axis lost animation")}
@@ -223,7 +223,7 @@ fn main() {
  if visual.y.value!=200.0 || visual.x.value!=0.0 {#panic("vertical edit visibility guard")}
 }
 '''
-start=explorer.index('  animated_scroll(app, visual, app.explorer.scroll_x')
+start=explorer.index('  animated_scroll(motion_clock(app), &app.view.animation.active')
 end=explorer.index('  scroll_x := visual.x.value',start)
 CASES['editing_explorer_viewport']='''fn main() {
  app_value:=App{config:Config{popup_animation_ms:40.0,smooth_cursor:true,smooth_scroll:true,scroll_animation_ms:100.0,cursor_animation_ms:100.0,cursor_thickness:2.0}}
@@ -252,12 +252,12 @@ CASES['scroll_continuation']='''fn main() {
  visual:=AnimatedView{}
  motion.snap(&visual.x,0.0)
  motion.snap(&visual.y,0.0)
- animated_scroll(&app,&visual,160.0,200.0,500.0,false)
+ animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&visual,160.0,200.0,500.0,false)
  first_x:=visual.x.value
  first_y:=visual.y.value
  if !visual.x.active || !visual.y.active {#panic("page scroll must start a transition")}
  app.view.animation.now=8.0
- animated_scroll(&app,&visual,160.0,200.0,500.0,false)
+ animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&visual,160.0,200.0,500.0,false)
  if visual.x.value<=first_x || visual.x.value>=160.0 || !visual.x.active {#panic("unchanged horizontal target truncates scroll on second frame")}
  if visual.y.value<=first_y || visual.y.value>=200.0 || !visual.y.active {#panic("unchanged vertical target truncates scroll on second frame")}
  // A held key retargets by a line per repeat: the glide continues from
@@ -265,23 +265,23 @@ CASES['scroll_continuation']='''fn main() {
  before_x:=visual.x.value
  before_y:=visual.y.value
  app.view.animation.now=16.0
- animated_scroll(&app,&visual,170.0,220.0,500.0,false)
+ animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&visual,170.0,220.0,500.0,false)
  if visual.x.value<=before_x || visual.x.value>=170.0 || visual.y.value<=before_y || visual.y.value>=220.0 || !visual.y.active {#panic("small scroll steps must glide continuously")}
  for frame in 0..40 {
   app.view.animation.now=16.0+#cast(f32,frame+1)*16.0
-  animated_scroll(&app,&visual,170.0,220.0,500.0,false)
+  animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&visual,170.0,220.0,500.0,false)
  }
  if visual.x.value!=170.0 || visual.y.value!=220.0 || visual.y.active {#panic("small scroll steps must settle exactly")}
  // A distant jump starts near its destination, then preserves that short glide.
  app.view.animation.now=24.0
- animated_scroll(&app,&visual,170.0,2000.0,500.0,false)
+ animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&visual,170.0,2000.0,500.0,false)
  first_y=visual.y.value
  if first_y<1925.0 || first_y>=2000.0 {#panic("long jump must land close to destination")}
  app.view.animation.now=32.0
- animated_scroll(&app,&visual,170.0,2000.0,500.0,false)
+ animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&visual,170.0,2000.0,500.0,false)
  if visual.y.value<=first_y || visual.y.value>=2000.0 || !visual.y.active {#panic("long jump continuation must not snap on second frame")}
  app.config.smooth_scroll=false
- animated_scroll(&app,&visual,170.0,2200.0,500.0,false)
+ animated_scroll(motion_clock(&app),&app.view.animation.active,app.config.smooth_scroll,app.config.scroll_animation_ms,&visual,170.0,2200.0,500.0,false)
  if visual.y.value!=2200.0 || visual.y.active {#panic("disabled smooth scroll must snap immediately")}
 }
 '''
@@ -329,7 +329,7 @@ CASES['settings']='''fn main() {
  if fast.value<=slow.value || slow.value<=0.0 {#panic("custom motion durations were ignored")}
  app:=App{}
  app.view.reduced_motion=true
- if animated_follow(&app,&slow,-80.0,500.0,false)!= -80.0 || slow.active || app.view.animation.active {
+ if animated_follow(motion_clock(&app),&app.view.animation.active,&slow,-80.0,500.0,false)!= -80.0 || slow.active || app.view.animation.active {
   #panic("reduced motion must interrupt immediately and idle")
  }
 }

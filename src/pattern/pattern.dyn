@@ -1,27 +1,6 @@
-#link("pcre2-8")
 use "../buffer"
+use pat_bytes "core/bytes"
 use "core/slice"
-// Opaque PCRE2 handles; no native structures escape this module.
-extern fn compile "pcre2_compile_8"(bytes: *const u8, length: usize, options: u32, error: *i32, offset: *usize, context: rawptr) rawptr
-extern fn jit_compile "pcre2_jit_compile_8"(code: rawptr, options: u32) i32
-extern fn code_free "pcre2_code_free_8"(code: rawptr)
-extern fn data_create "pcre2_match_data_create_from_pattern_8"(code: rawptr, context: rawptr) rawptr
-extern fn data_free "pcre2_match_data_free_8"(data: rawptr)
-extern fn context_create "pcre2_match_context_create_8"(general: rawptr) rawptr
-extern fn context_free "pcre2_match_context_free_8"(context: rawptr)
-extern fn match_limit "pcre2_set_match_limit_8"(context: rawptr, limit: u32) i32
-extern fn depth_limit "pcre2_set_depth_limit_8"(context: rawptr, limit: u32) i32
-extern fn heap_limit "pcre2_set_heap_limit_8"(context: rawptr, limit: u32) i32
-extern fn match "pcre2_match_8"(code: rawptr, bytes: *const u8, length: usize, offset: usize, options: u32, data: rawptr, context: rawptr) i32
-extern fn offsets "pcre2_get_ovector_pointer_8"(data: rawptr) *usize
-extern fn offset_count "pcre2_get_ovector_count_8"(data: rawptr) u32
-extern fn callout_set "pcre2_set_callout_8"(context: rawptr, callout: fn(rawptr, rawptr) i32, data: rawptr) i32
-// The start of pcre2_callout_block (PCRE2 10.x), as far as it is read here.
-struct CalloutBlock {
-  version, callout_number, capture_top, capture_last: u32,
-  offset_vector, mark, subject: rawptr,
-  subject_length, start_match, current_position: usize,
-}
 
 // base: where the text of the last find_document call starts in the
 // document, for callouts that need document positions.
@@ -42,31 +21,33 @@ pub struct Match { found, error: bool, start, end: usize }
 // partial: a match may start at or after offset but needs text past the end.
 pub struct Window { found, partial, error: bool, start, end: usize }
 
-// Plain printable ASCII without regex syntax runs directly via memchr/slice.equal
+fn make_plain_literal_table() [256]bool {
+  table: [256]bool
+  for b in 32..=126 {
+    table[b] = true
+  }
+  syntax: str = "\\.^$|?*+()[]{}"
+  for i in 0..syntax.len {
+    table[syntax[i]] = false
+  }
+  return table
+}
+const PlainLiteralTable: [256]bool = make_plain_literal_table()
+
+// Plain printable ASCII without regex syntax runs directly via SIMD bytes.find
 // instead of compiling and interpreting PCRE2 bytecode.
 fn pattern_plain_literal(text: []const u8) bool {
   if text.len == 0 || text.len > 256 { return false }
-  syntax: []const u8 = "\\.^$|?*+()[]{}"
   for byte in text {
-    if byte < 32 || byte > 126 { return false }
-    for special in syntax {
-      if byte == special { return false }
-    }
+    if !PlainLiteralTable[byte] { return false }
   }
   return true
 }
 fn literal_find(text: []const u8, offset: usize, needle: []const u8) usize {
   if needle.len == 0 || offset + needle.len > text.len { return text.len }
-  first := needle[0]
-  limit := text.len - needle.len + 1
-  at := offset
-  for at < limit {
-    hit := buffer.find_byte_in(text[..limit], at, first)
-    if hit >= limit { return text.len }
-    if needle.len == 1 || slice.equal(text[hit + 1..hit + needle.len], needle[1..]) { return hit }
-    at = hit + 1
-  }
-  return text.len
+  hit := pat_bytes.find(text[offset..], needle) catch text.len
+  if hit >= text.len - offset { return text.len }
+  return offset + hit
 }
 fn literal_find_document(doc: *const buffer.Document, offset: usize, needle: []const u8) Match {
   if needle.len == 0 || offset + needle.len > doc.length { return .{} }
@@ -75,25 +56,35 @@ fn literal_find_document(doc: *const buffer.Document, offset: usize, needle: []c
   for at + needle.len <= doc.length {
     chunk := buffer.chunk_at(doc, at)
     if chunk.len == 0 { break }
-    pos: usize = 0
-    for pos < chunk.len {
-      hit := buffer.find_byte_in(chunk, pos, first)
-      if hit >= chunk.len { break }
-      doc_pos := at + hit
-      if doc_pos + needle.len > doc.length { return .{} }
-      if needle.len == 1 { return .{ found: true, start: doc_pos, end: doc_pos + 1 } }
-      if hit + needle.len <= chunk.len {
-        if slice.equal(chunk[hit + 1..hit + needle.len], needle[1..]) {
-          return .{ found: true, start: doc_pos, end: doc_pos + needle.len }
-        }
-      } else {
-        scratch: [256]u8
-        buffer.copy_range(doc, doc_pos, doc_pos + needle.len, scratch[..needle.len])
-        if slice.equal(scratch[..needle.len], needle) {
-          return .{ found: true, start: doc_pos, end: doc_pos + needle.len }
-        }
+    if needle.len == 1 {
+      hit := pat_bytes.find_byte(chunk, first) catch chunk.len
+      if hit < chunk.len { return .{ found: true, start: at + hit, end: at + hit + 1 } }
+      at += chunk.len
+      continue
+    }
+    if chunk.len >= needle.len {
+      found := pat_bytes.find(chunk, needle) catch chunk.len
+      if found < chunk.len {
+        return .{ found: true, start: at + found, end: at + found + needle.len }
       }
-      pos = hit + 1
+    }
+    // Check only the tail positions that cross into the next leaf chunk.
+    cross_start: usize = 0
+    if chunk.len + 1 > needle.len {
+      cross_start = chunk.len + 1 - needle.len
+    }
+    pos := cross_start
+    for pos < chunk.len {
+      hit := pat_bytes.find_byte(chunk[pos..], first) catch chunk.len
+      if hit >= chunk.len - pos { break }
+      doc_pos := at + pos + hit
+      if doc_pos + needle.len > doc.length { return .{} }
+      scratch: [256]u8
+      buffer.copy_range(doc, doc_pos, doc_pos + needle.len, scratch[..needle.len])
+      if pat_bytes.equal(scratch[..needle.len], needle) {
+        return .{ found: true, start: doc_pos, end: doc_pos + needle.len }
+      }
+      pos += hit + 1
     }
     at += chunk.len
   }
@@ -183,7 +174,7 @@ fn find_options(pattern: *Pattern, text: []const u8, offset: usize, options: u32
   result := match(pattern.code, bytes, text.len, offset, options, pattern.data, pattern.context)
   if result == -1 { return .{} }
   if result < 0 { return .{ error: true } }
-  vector := #slice(offsets(pattern.data), 2)
+  vector := ovector_slice(pattern.data, 2)
   return .{ found: true, start: vector[0], end: vector[1] }
 }
 // Capture group index of the last successful find on this pattern, relative
@@ -199,7 +190,7 @@ pub fn group(pattern: *const Pattern, index: usize) Match {
   }
   count := #cast(usize, offset_count(pattern.data))
   if index >= count { return .{} }
-  vector := #slice(offsets(pattern.data), 2 * count)
+  vector := ovector_slice(pattern.data, 2 * count)
   // PCRE2_UNSET is the all-ones offset.
   if vector[2 * index] == #max(usize) || vector[2 * index] > vector[2 * index + 1] { return .{} }
   return .{ found: true, start: vector[2 * index], end: vector[2 * index + 1] }
@@ -227,7 +218,7 @@ fn find_window_options(pattern: *Pattern, text: []const u8, offset: usize, optio
       start_tail = text.len - (needle.len - 1)
     }
     for tail in start_tail..text.len {
-      if slice.equal(text[tail..], needle[..text.len - tail]) {
+      if pat_bytes.equal(text[tail..], needle[..text.len - tail]) {
         return .{ partial: true, start: tail }
       }
     }
@@ -241,11 +232,11 @@ fn find_window_options(pattern: *Pattern, text: []const u8, offset: usize, optio
   result := match(pattern.code, bytes, text.len, offset, 0x00000020 | options, pattern.data, pattern.context)
   if result == -1 { return .{} }
   if result == -2 {
-    vector := #slice(offsets(pattern.data), 2)
+    vector := ovector_slice(pattern.data, 2)
     return .{ partial: true, start: vector[0] }
   }
   if result < 0 { return .{ error: true } }
-  vector := #slice(offsets(pattern.data), 2)
+  vector := ovector_slice(pattern.data, 2)
   return .{ found: true, start: vector[0], end: vector[1] }
 }
 
@@ -257,15 +248,6 @@ const SearchLookback: usize = 4096
 const SearchWindowCacheCap: usize = SearchWindow + SearchLookback + 64
 const SearchWindowLimit: usize = 67108864
 nocopy struct SearchWindowOwner { mem: region, bytes: []u8 }
-search_window_owner: *SearchWindowOwner = nil
-search_window_bytes: []u8 = search_window_empty[..0]
-search_window_empty: [1]u8 = [0]
-search_window_doc_id: usize = 0
-search_window_root: usize = 0
-search_window_length: usize = 0
-search_window_revision: u64 = 0
-search_window_low: usize = 0
-search_window_high: usize = 0
 pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: usize) Match {
   compiled.base = 0
   if !compiled.valid || offset > doc.length { return .{ error: true } }
@@ -277,7 +259,8 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
     return found
   }
   if doc.length <= SearchWindow { return find_options(compiled, buffer.all(doc), offset, Checked) }
-  if search_window_owner == nil {
+  sw := search_window()
+  if sw.owner == nil {
     box: region
     owner: *SearchWindowOwner = nil
     bytes: []u8
@@ -287,8 +270,8 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
     }
     owner.mem = #take(&box)
     owner.bytes = bytes
-    search_window_owner = owner
-    search_window_bytes = bytes
+    sw.owner = owner
+    sw.bytes = bytes
   }
   at := offset
   size := SearchWindow
@@ -306,7 +289,7 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
       }
     }
     span := high - low
-    if span > search_window_bytes.len {
+    if span > sw.bytes.len {
       // Rare oversized partial match: allocate a transient window for this retry
       // so the process never retains a permanent 64 MiB buffer.
       region {
@@ -341,20 +324,20 @@ pub fn find_document(compiled: *Pattern, doc: *const buffer.Document, offset: us
       }
     }
     // Repeated searches (backward search walks every match) reuse the copy.
-    cached := search_window_doc_id == #cast(usize, doc) && search_window_root == #cast(usize, doc.root) && search_window_length == doc.length && search_window_revision == doc.revision && search_window_low <= low && at < search_window_high && search_window_high - search_window_low >= size
+    cached := sw.doc_id == #cast(usize, doc) && sw.root == #cast(usize, doc.root) && sw.length == doc.length && sw.revision == doc.revision && sw.low <= low && at < sw.high && sw.high - sw.low >= size
     if cached {
-      low = search_window_low
-      high = search_window_high
+      low = sw.low
+      high = sw.high
     } else {
-      buffer.copy_range(doc, low, high, search_window_bytes)
-      search_window_doc_id = #cast(usize, doc)
-      search_window_root = #cast(usize, doc.root)
-      search_window_length = doc.length
-      search_window_revision = doc.revision
-      search_window_low = low
-      search_window_high = high
+      buffer.copy_range(doc, low, high, sw.bytes)
+      sw.doc_id = #cast(usize, doc)
+      sw.root = #cast(usize, doc.root)
+      sw.length = doc.length
+      sw.revision = doc.revision
+      sw.low = low
+      sw.high = high
     }
-    text := search_window_bytes[..high - low]
+    text := sw.bytes[..high - low]
     compiled.base = low
     if high == doc.length {
       // The window reaches the real end: anchors there are genuine.
@@ -393,11 +376,4 @@ pub fn set_callout(pattern: *Pattern, callout: fn(rawptr, rawptr) i32, data: raw
   if pattern.context != nil {
     _ = callout_set(pattern.context, callout, data)
   }
-}
-pub fn callout_number(block: rawptr) u32 {
-  return #cast(*const CalloutBlock, block).callout_number
-}
-// The callout's position, relative to the text passed to find.
-pub fn callout_position(block: rawptr) usize {
-  return #cast(*const CalloutBlock, block).current_position
 }

@@ -1,5 +1,9 @@
+#raw
 use "core/io"
 use "core/sync/atomic"
+use search_bytes "core/bytes"
+use search_bin "core/encoding/binary"
+use search_utf8 "core/unicode/utf8"
 // One worker owns traversal/regex state
 // Generation changes cancel stale work.
 #link("pcre2-8")
@@ -118,17 +122,26 @@ fn search_copy_text(output: []u8, input: *const u8) {
   _ = copy(&output[0], input, length)
   output[length] = 0
 }
+fn make_search_literal_table() [256]bool {
+  table: [256]bool
+  for b in 32..=126 {
+    table[b] = true
+  }
+  syntax: str = "\\.^$|?*+()[]{}"
+  for i in 0..syntax.len {
+    table[syntax[i]] = false
+  }
+  return table
+}
+const SearchLiteralTable: [256]bool = make_search_literal_table()
+
 // Accept only nonempty printable ASCII without regex syntax. Unicode, escapes,
 // flags, anchors and all other patterns retain the existing PCRE2 path.
 fn search_plain_literal(query: *const u8, length: usize) bool {
   if length == 0 { return false }
-  syntax: []const u8 = "\\.^$|?*+()[]{}"
-  for i in 0..length {
-    byte := #slice(query, length)[i]
-    if byte < 32 || byte > 126 { return false }
-    for special in syntax {
-      if byte == special { return false }
-    }
+  raw := #slice(query, length)
+  for byte in raw {
+    if !SearchLiteralTable[byte] { return false }
   }
   return true
 }
@@ -140,6 +153,8 @@ fn search_literal_match(scan: *SearchScan, bytes: *const u8, length: usize, star
   needle := scan.literal_query
   nlen := scan.literal_length
   if nlen == 0 || start + nlen > length { return nil }
+  hay := #slice(bytes, length)
+  pat := #slice(needle, nlen)
   if !scan.literal_ci {
     at := start
     for at < length && !search_cancelled(scan) {
@@ -148,17 +163,14 @@ fn search_literal_match(scan: *SearchScan, bytes: *const u8, length: usize, star
       if chunk > limit {
         chunk = limit
       }
-      found := pred_find(&#slice(bytes, length)[at], chunk, needle, nlen)
-      if found != nil { return found }
+      found := search_bytes.find(hay[at..at + chunk], pat) catch chunk
+      if found < chunk { return #cast(rawptr, &hay[at + found]) }
       if chunk < limit { break }
       at += 65536
     }
     return nil
   }
   // ASCII case-insensitive literal search (used for smartcase (?i) queries).
-  hay := #slice(bytes, length)
-  pat := #slice(needle, nlen)
-  use_lower_buf := nlen <= 256
   first_lo := search_ascii_lower(pat[0])
   first_hi := first_lo
   if first_lo >= 'a' && first_lo <= 'z' {
@@ -174,29 +186,19 @@ fn search_literal_match(scan: *SearchScan, bytes: *const u8, length: usize, star
     i := at
     if first_lo == first_hi {
       for i < chunk_end {
-        hit := search_byte(&hay[i], first_lo, chunk_end - i)
-        if hit == nil { break }
-        pos := #cast(usize, hit) - #cast(usize, bytes)
-        ok := true
-        for j in 1..nlen {
-          want := search_ascii_lower(pat[j])
-          if use_lower_buf {
-            want = scan.literal_lower[j]
-          }
-          if search_ascii_lower(hay[pos + j]) != want {
-            ok = false
-            break
-          }
+        hit := search_bytes.find_byte(hay[i..chunk_end], first_lo) catch chunk_end
+        if hit >= chunk_end - i { break }
+        pos := i + hit
+        if nlen == 1 || search_bytes.equal_ascii_fold(hay[pos + 1..pos + nlen], pat[1..]) {
+          return #cast(rawptr, &hay[pos])
         }
-        if ok { return hit }
         i = pos + 1
       }
     } else {
       first_splat := #wrapping(#cast(u64, first_lo) * 0x0101010101010101)
       for i < chunk_end {
         for i + 8 <= chunk_end {
-          word: u64 = 0
-          _ = copy(#cast(*u8, &word), &hay[i], 8)
+          word := search_bin.load_u64_le(hay[i..i + 8])
           x := (word | 0x2020202020202020) ^ first_splat
           x_low := x & 0x7f7f7f7f7f7f7f7f
           if ((~#wrapping(x_low + 0x7f7f7f7f7f7f7f7f)) & (~x) & 0x8080808080808080) != 0 { break }
@@ -205,18 +207,9 @@ fn search_literal_match(scan: *SearchScan, bytes: *const u8, length: usize, star
         if i >= chunk_end { break }
         b := hay[i]
         if b == first_lo || b == first_hi {
-          ok := true
-          for j in 1..nlen {
-            want := search_ascii_lower(pat[j])
-            if use_lower_buf {
-              want = scan.literal_lower[j]
-            }
-            if search_ascii_lower(hay[i + j]) != want {
-              ok = false
-              break
-            }
+          if nlen == 1 || search_bytes.equal_ascii_fold(hay[i + 1..i + nlen], pat[1..]) {
+            return #cast(rawptr, &hay[i])
           }
-          if ok { return #cast(rawptr, &hay[i]) }
         }
         i += 1
       }
@@ -226,39 +219,7 @@ fn search_literal_match(scan: *SearchScan, bytes: *const u8, length: usize, star
   return nil
 }
 fn search_valid_utf8(bytes: *const u8, length: usize) bool {
-  raw := #slice(bytes, length)
-  i: usize = 0
-  for i < length {
-    b := raw[i]
-    if b < 0x80 {
-      i += 1
-      continue
-    }
-    if b >= 0xC2 && b <= 0xDF {
-      if i + 1 >= length || (raw[i + 1] & 0xC0) != 0x80 { return false }
-      i += 2
-    } else if b >= 0xE0 && b <= 0xEF {
-      if i + 2 >= length { return false }
-      b1 := raw[i + 1]
-      b2 := raw[i + 2]
-      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
-      if b == 0xE0 && b1 < 0xA0 { return false }
-      if b == 0xED && b1 >= 0xA0 { return false }
-      i += 3
-    } else if b >= 0xF0 && b <= 0xF4 {
-      if i + 3 >= length { return false }
-      b1 := raw[i + 1]
-      b2 := raw[i + 2]
-      b3 := raw[i + 3]
-      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
-      if b == 0xF0 && b1 < 0x90 { return false }
-      if b == 0xF4 && b1 >= 0x90 { return false }
-      i += 4
-    } else {
-      return false
-    }
-  }
-  return true
+  return search_utf8.valid(#slice(bytes, length))
 }
 fn search_file(scan: *SearchScan, parent: i32, leaf: *const u8, path: *const u8) {
   fd := install_openat(parent, leaf, 655360 | 2048, 0)
@@ -531,6 +492,18 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: cstr, depth: usize) {
     _ = install_closedir(directory)
   }
   parent := search_dirfd(directory)
+  // Pre-filter ignore rules that can apply to this directory once instead of per entry.
+  active_rules: [512]u16
+  active_count: usize = 0
+  if scan.ignore != nil && scan.ignore.count > 0 {
+    dir_rel := #slice(raw_prefix, prefix_len)
+    for ri in 0..scan.ignore.count {
+      if picker_rule_applies_to_dir(scan.ignore, &scan.ignore.rules[ri], dir_rel) {
+        active_rules[active_count] = #cast(u16, ri)
+        active_count += 1
+      }
+    }
+  }
   for !search_cancelled(scan) {
     entry := install_readdir(directory)
     if entry == nil { break }
@@ -585,7 +558,7 @@ fn search_walk(scan: *SearchScan, fd: i32, prefix: cstr, depth: usize) {
         is_reg = true
       }
     }
-    if picker_ignored(scan.ignore, #slice(&path[0], length + separator + name_length), #slice(name, name_length), is_dir) {
+    if picker_ignored_active(scan.ignore, active_rules[..active_count], #slice(&path[0], length + separator + name_length), #slice(name, name_length), is_dir) {
       continue
     }
     if is_dir {

@@ -9,8 +9,6 @@ use "core/sync/atomic"
 // The worker is a raw thread without libc thread state, so it must not call
 // malloc. Window copies use the task's own arena, and PCRE2 gets memory
 // functions that bump-allocate from it as well.
-extern fn general_create "pcre2_general_context_create_8"(allocate: fn(usize, rawptr) rawptr, release: fn(rawptr, rawptr), data: rawptr) rawptr
-extern fn general_free "pcre2_general_context_free_8"(context: rawptr)
 
 // PCRE2 memory: the heap frame limit (4 MiB) plus match data, with room for
 // the vector to grow by doubling.
@@ -20,17 +18,6 @@ const LiteralTaskStack: usize = 131072
 pub const BackgroundMinimum: usize = 16777216
 
 struct TaskHeapState { bytes: *u8, used, capacity: usize }
-fn task_allocate(size: usize, data: rawptr) rawptr {
-  heap := #cast(*TaskHeapState, data)
-  start := (heap.used + 15) & ~#cast(usize, 15)
-  if size > heap.capacity - start || start > heap.capacity { return nil }
-  heap.used = start + size
-  return #cast(rawptr, &#slice(heap.bytes, heap.capacity)[start])
-}
-fn task_release(pointer: rawptr, data: rawptr) {
-  _ = pointer
-  _ = data
-}
 
 nocopy struct TaskThread {
   mem: region,
@@ -120,7 +107,7 @@ fn task_create(text: []const u8, document: *const buffer.Document) *SearchTask {
   }
   task.mem = #take(&box)
   task.heap = .{ bytes: &heap[0], capacity: TaskHeap }
-  task.general = general_create(task_allocate, task_release, #cast(rawptr, &task.heap))
+  task.general = raw_general_create_for_heap(&task.heap)
   if task.general == nil {
     task_free(task)
     return nil
@@ -147,7 +134,7 @@ fn task_launch(task: *SearchTask) *SearchTask {
     stack_size = LiteralTaskStack
   }
   in task.thread.mem {
-    task.thread.worker = thread.spawn(task_run, task, thread.SpawnOptions{ stack_size: stack_size }) catch nil
+    task.thread.worker = raw_spawn_search_task(task_run, task, thread.SpawnOptions{ stack_size: stack_size }) catch nil
   }
   if task.thread.worker == nil {
     task_free(task)
@@ -216,7 +203,7 @@ fn task_run(task: *SearchTask) {
     task.status = task_ranges(task)
   }
   atomic.store_u32(&task.done, 1, atomic.SeqCst)
-  wake := #cast(fn(), atomic.load_usize(&pattern_wake_fn, atomic.Acquire))
+  wake := raw_load_pattern_wake_fn(&pattern_wake_fn)
   if wake != nil {
     wake()
   }
@@ -249,26 +236,43 @@ fn task_find_literal(task: *SearchTask, from: usize, limit: usize) Match {
     if at + scan_len > limit {
       scan_len = limit - at
     }
-    scan := chunk[..scan_len]
-    pos: usize = 0
-    for pos < scan.len {
-      hit := buffer.find_byte_in(scan, pos, first)
-      if hit >= scan.len { break }
-      doc_pos := at + hit
-      if doc_pos >= limit || doc_pos + needle.len > length { return .{} }
-      if needle.len == 1 { return .{ found: true, start: doc_pos, end: doc_pos + 1 } }
-      if hit + needle.len <= chunk.len {
-        if slice.equal(chunk[hit + 1..hit + needle.len], needle[1..]) {
-          return .{ found: true, start: doc_pos, end: doc_pos + needle.len }
-        }
-      } else {
-        scratch: [256]u8
-        buffer.snapshot_copy(&task.snapshot, doc_pos, doc_pos + needle.len, &scratch[0])
-        if slice.equal(scratch[..needle.len], needle) {
-          return .{ found: true, start: doc_pos, end: doc_pos + needle.len }
-        }
+    if at + scan_len > length {
+      scan_len = length - at
+    }
+    if needle.len == 1 {
+      hit := pat_bytes.find_byte(chunk[..scan_len], first) catch scan_len
+      if hit < scan_len { return .{ found: true, start: at + hit, end: at + hit + 1 } }
+      at += scan_len
+      continue
+    }
+    // SIMD search completely inside this leaf chunk.
+    in_chunk_end := chunk.len
+    if at + in_chunk_end > length {
+      in_chunk_end = length - at
+    }
+    if in_chunk_end >= needle.len {
+      found := pat_bytes.find(chunk[..in_chunk_end], needle) catch in_chunk_end
+      if found < in_chunk_end && found < scan_len {
+        return .{ found: true, start: at + found, end: at + found + needle.len }
       }
-      pos = hit + 1
+    }
+    // Check only tail positions that cross into the next leaf chunk.
+    cross_start: usize = 0
+    if in_chunk_end + 1 > needle.len {
+      cross_start = in_chunk_end + 1 - needle.len
+    }
+    pos := cross_start
+    for pos < scan_len {
+      hit := pat_bytes.find_byte(chunk[pos..scan_len], first) catch scan_len
+      if hit >= scan_len - pos { break }
+      doc_pos := at + pos + hit
+      if doc_pos >= limit || doc_pos + needle.len > length { return .{} }
+      scratch: [256]u8
+      buffer.snapshot_copy(&task.snapshot, doc_pos, doc_pos + needle.len, &scratch[0])
+      if pat_bytes.equal(scratch[..needle.len], needle) {
+        return .{ found: true, start: doc_pos, end: doc_pos + needle.len }
+      }
+      pos += hit + 1
     }
     at += scan_len
   }
@@ -361,8 +365,49 @@ fn task_find(task: *SearchTask, from: usize, limit: usize) Match {
   }
   return .{}
 }
+fn literal_self_overlaps(needle: []const u8) bool {
+  for k in 1..needle.len {
+    if pat_bytes.equal(needle[k..], needle[..needle.len - k]) { return true }
+  }
+  return false
+}
+// Reverse SIMD search for non-self-overlapping literals in low..high.
+fn task_last_literal(task: *SearchTask, low: usize, high: usize) Match {
+  needle := task.pattern.literal[..task.pattern.literal_len]
+  length := task.subject_high
+  if needle.len == 0 || low >= high || low + needle.len > length { return .{} }
+  max_start := length - needle.len
+  end := high
+  if end > max_start + 1 {
+    end = max_start + 1
+  }
+  win_buf: [32768]u8
+  step := win_buf.len - needle.len
+  for end > low {
+    if task_cancelled(task) { return .{} }
+    win_start := low
+    if end - low > step {
+      win_start = end - step
+    }
+    win_end := end - 1 + needle.len
+    if win_end > length {
+      win_end = length
+    }
+    buffer.snapshot_copy(&task.snapshot, win_start, win_end, &win_buf[0])
+    win_len := win_end - win_start
+    hit := pat_bytes.find_last(win_buf[..win_len], needle) catch win_len
+    if hit < win_len && hit < end - win_start {
+      return .{ found: true, start: win_start + hit, end: win_start + hit + needle.len }
+    }
+    end = win_start
+  }
+  return .{}
+}
 // Last match starting in low..high, walking windows back from high.
 fn task_last(task: *SearchTask, low: usize, high: usize) Match {
+  if task.pattern.literal_len > 0 && task.pattern.code == nil && !literal_self_overlaps(task.pattern.literal[..task.pattern.literal_len]) {
+    return task_last_literal(task, low, high)
+  }
   end := high
   for end > low {
     start := low

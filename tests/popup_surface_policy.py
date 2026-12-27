@@ -30,8 +30,9 @@ const RenderMouse:u32=8
 const RenderIme:u32=32
 const RenderWindow:u32=16
 fn answering_input(app:*const App)bool{return (app.render_pending&(RenderKey|RenderText|RenderMouse|RenderIme|RenderWindow))!=0}
-placed_rects:[9]platform.Rect
-placed_frames:[9]u64
+struct UiCaches {placed_rects:[9]platform.Rect,placed_frames:[9]u64}
+ui_caches:UiCaches
+fn ui_state() *UiCaches {return &ui_caches}
 fn place_of(app:*const App,surface:usize)settings.Placement{return app.config.placement}
 '''+function(s,'surface_motion_enabled')+function(s,'animated_surface')+'''
 fn equal(a,b:platform.Rect) bool {return a.x==b.x && a.y==b.y && a.width==b.width && a.height==b.height}
@@ -66,7 +67,7 @@ fn dock_case(side:settings.PlaceSide) {
   if side==.Right && shown.x!=#cast(f32,#cast(i32,pane.current[2]+0.5)) {#panic("right dock lost shared animated boundary")}
   if side==.Top && shown.y+shown.height!=#cast(f32,#cast(i32,pane.current[1]+0.5)) {#panic("top dock lost shared animated boundary")}
   if side==.Bottom && shown.y!=#cast(f32,#cast(i32,pane.current[3]+0.5)) {#panic("bottom dock lost shared animated boundary")}
-  if !equal(shown,placed_rects[3]) {#panic("docked placement hits differ from paint")}
+  if !equal(shown,ui_state().placed_rects[3]) {#panic("docked placement hits differ from paint")}
  }
 }
 fn main() {
@@ -81,7 +82,7 @@ fn main() {
  app.render_pending=RenderKey
  first:=animated_surface(&app,1,target,1.0)
  if first.width>=target.width || first.height>=target.height || !app.view.animation.active {#panic("new surface must settle spatially despite its opening key")}
- if !equal(first,placed_rects[1]) || placed_frames[1]!=2 {#panic("placement hit bounds must match drawn popup")}
+ if !equal(first,ui_state().placed_rects[1]) || ui_state().placed_frames[1]!=2 {#panic("placement hit bounds must match drawn popup")}
  // Sizing queries may request the same surface twice while building one frame.
  repeated:=animated_surface(&app,1,target,1.0)
  if !equal(first,repeated) {#panic("same-frame sizing query advanced surface twice")}

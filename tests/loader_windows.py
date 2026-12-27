@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 
-FIXTURE = r'''
+FIXTURE = r'''#raw
 #link("kernel32")
 #link("ucrt")
 extern fn string_length "strlen"(text:*const u8) usize

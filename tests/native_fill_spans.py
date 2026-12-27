@@ -11,7 +11,8 @@ ROOT=Path(__file__).resolve().parents[1];SOURCE=ROOT/'src/platform/gui.dyn';REFE
 from native_software_source import function
 from source_patch import patched
 
-HEADER=patched('''use "core/ui"
+HEADER=patched('''#raw
+use "core/ui"
 use "core/ui/software"
 struct PixelRect {x,y,width,height:i32}
 struct Rect {x,y,width,height:f32}

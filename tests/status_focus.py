@@ -28,7 +28,7 @@ const UiMuted:u32=512
 const UiAxisX:usize=0
 const UiAxisY:usize=1
 const StatusBase:usize=1000000
-struct App {view:View}
+struct App {view:View,ui:UiState}
 struct View {focused:usize}
 struct Rgb {red,green,blue:u8}
 struct Theme {selection:Rgb}
@@ -41,25 +41,24 @@ fn ui_make(ui:*UiState,key:u64,flags:u32) usize {ui.boxes[1].flags=flags
  return 1}
 fn ui_text_set(ui:*UiState,index:usize,text:[]const u8) {}
 fn ui_size(ui:*UiState,index,axis:usize,kind:UiSizeKind,value,strict:f32) {}
-fn ui_animate(app:*App,ui:*UiState,index:usize,selected:bool) {}
+fn ui_animate(app:*App,index:usize,selected:bool) {}
 ''' + function((ROOT / 'src/chrome.dyn').read_text(), 'status_segment') + '''
 fn main() {
- app:=App{}
- ui:=UiState{cell:8.0}
- status_segment(&app,&ui,0,"mode","NORMAL",0,0)
- if (ui.boxes[1].flags & UiBackground)==0 || ui.boxes[1].fill.red!=53 {#panic("focused mode has no selection background")}
- if (ui.boxes[1].flags & UiMuted)!=0 {#panic("focused mode is muted")}
- status_segment(&app,&ui,1,"mode","NORMAL",0,0)
- if (ui.boxes[1].flags & UiMuted)==0 {#panic("inactive mode is as bright as focused mode")}
- if (ui.boxes[1].flags & UiBackground)!=0 {#panic("inactive mode retains focus background")}
- status_segment(&app,&ui,1,"message","diagnostic",80,UiClip)
+ app:=App{ui:UiState{cell:8.0}}
+ status_segment(&app,0,"mode","NORMAL",0,0)
+ if (app.ui.boxes[1].flags & UiBackground)==0 || app.ui.boxes[1].fill.red!=53 {#panic("focused mode has no selection background")}
+ if (app.ui.boxes[1].flags & UiMuted)!=0 {#panic("focused mode is muted")}
+ status_segment(&app,1,"mode","NORMAL",0,0)
+ if (app.ui.boxes[1].flags & UiMuted)==0 {#panic("inactive mode is as bright as focused mode")}
+ if (app.ui.boxes[1].flags & UiBackground)!=0 {#panic("inactive mode retains focus background")}
+ status_segment(&app,1,"message","diagnostic",80,UiClip)
  expected:=UiText|UiClip|UiClickable|UiHover|UiMuted
- if ui.boxes[1].flags!=expected || ui.boxes[1].value!=1001080 || ui.boxes[1].padding[0]!=8.0 {#panic("inactive status lost click, clip or spacing")}
+ if app.ui.boxes[1].flags!=expected || app.ui.boxes[1].value!=1001080 || app.ui.boxes[1].padding[0]!=8.0 {#panic("inactive status lost click, clip or spacing")}
  app.view.focused=1
- status_segment(&app,&ui,1,"file","main.dyn",21,0)
- if ui.boxes[1].flags!=(UiText|UiClickable|UiHover) {#panic("newly focused file does not regain normal ink")}
- status_segment(&app,&ui,1,"mode","INSERT REC",0,0)
- if ui.boxes[1].flags!=(UiText|UiBackground) {#panic("recording mode loses focus background")}
+ status_segment(&app,1,"file","main.dyn",21,0)
+ if app.ui.boxes[1].flags!=(UiText|UiClickable|UiHover) {#panic("newly focused file does not regain normal ink")}
+ status_segment(&app,1,"mode","INSERT REC",0,0)
+ if app.ui.boxes[1].flags!=(UiText|UiBackground) {#panic("recording mode loses focus background")}
 }
 '''
 with tempfile.TemporaryDirectory(prefix='dna-status-focus-') as temporary:

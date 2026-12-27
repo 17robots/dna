@@ -22,14 +22,20 @@ def bytes_literal(value):
 
 
 source = (ROOT / 'src/language_server.dyn').read_text()
-helpers = source[source.index('// Preflight the complete encoding'):source.index('extern fn rpc_open')]
-fixture = '''use "core/encoding/json"
+helpers = source[source.index('// Preflight the complete encoding'):source.index('nocopy struct LspDocument')]
+fixture = '''#raw
+use "core/encoding/json"
 use "core/io"
 use "std/thread"
 use "std/sync"
 use "core/parse"
 use "core/math"
 use buffer "./buffer"
+fn raw_bytes_mut(ptr: *u8, length: usize) []u8 { return #slice(ptr, length) }
+fn raw_bytes_const(ptr: *const u8, length: usize) []const u8 { return #slice(ptr, length) }
+fn raw_spawn_lsp_escape(entry: fn(*LspEscapeJob), job: *LspEscapeJob, options: thread.SpawnOptions) *thread.Thread!io.IoErr in region {
+  return try thread.spawn_raw(#cast(fn(rawptr), entry), #cast(rawptr, job), options)
+}
 ''' + helpers + '''
 fn same(a: []const u8, b: []const u8) bool {
   if a.len != b.len { return false }
@@ -77,7 +83,7 @@ fn aliased(input: []const u8) {
   if lsp_json_encode(output[..64], &value).len != 0 || !same(output[..], saved[..]) { #panic("key alias") }
 }
 fn expect_write_fail(state: *LspJsonOutput, source: []const u8) {
-  _ = lsp_json_write(#cast(rawptr, state), source) catch { return }
+  _ = lsp_json_write(state, source) catch { return }
   #panic("expected callback failure")
 }
 fn main() {

@@ -25,14 +25,37 @@ pub fn offset(text: []const u8, target: Position) Offset {
   cursor := text_position.cursor(#cast(str, text))
   return resolve(&cursor, target)
 }
+pub struct SignedOffset { value: i64, valid: bool }
+
 pub fn number(value: *const json.Value) Offset {
-  if !json.is_number(value) || value.text.len == 0 || value.text.len > 9 { return .{} }
-  n: usize = 0
+  if !json.is_number(value) || value.text.len == 0 || value.text.len > 10 { return .{} }
+  n: u64 = 0
   for byte in value.text {
     if byte < 48 || byte > 57 { return .{} }
     n = n * 10 + (byte - 48)
   }
-  return .{ value: n, valid: true }
+  if n > 4294967295 { return .{} }
+  return .{ value: #cast(usize, n), valid: true }
+}
+pub fn signed_number(value: *const json.Value) SignedOffset {
+  if !json.is_number(value) || value.text.len == 0 || value.text.len > 19 { return .{} }
+  text := value.text
+  negative := text[0] == '-'
+  start: usize = 0
+  if negative {
+    start = 1
+    if text.len == 1 { return .{} }
+  }
+  n: u64 = 0
+  for i in start..text.len {
+    byte := text[i]
+    if byte < 48 || byte > 57 { return .{} }
+    digit: u64 = byte - 48
+    if n > (9223372036854775807 - digit) / 10 { return .{} }
+    n = n * 10 + digit
+  }
+  if negative { return .{ value: -#cast(i64, n), valid: true } }
+  return .{ value: #cast(i64, n), valid: true }
 }
 // Paths are below 4096 bytes; percent-encoding at most triples them.
 const UriScratch: usize = 16384
@@ -81,10 +104,12 @@ fn json_position(value: *const json.Value, output: *Position) bool {
 }
 pub fn edits(source: []const u8, changes: *const json.Value, output: []u8) Offset {
   if !json.is_array(changes) || json.count(changes) > 1024 { return .{} }
-  // Sort by position first (stable, so same-position inserts keep order),
-  // then resolve offsets in one forward pass instead of one scan per edit.
+  // Collect edits, then stably sort by start position (O(N log N) merge sort,
+  // with O(N) fast paths for already-sorted or reverse-sorted server responses).
   pending: [1024]PendingEdit
   count: usize = 0
+  ascending := true
+  descending := true
   item := changes.first
   for item != nil {
     range := json.object_get(item, "range")
@@ -94,14 +119,62 @@ pub fn edits(source: []const u8, changes: *const json.Value, output: []u8) Offse
       return .{}
     }
     next.text = text.text
-    insertion := count
-    for insertion > 0 && position_before(next.start, pending[insertion - 1].start) {
-      pending[insertion] = pending[insertion - 1]
-      insertion -= 1
+    if count > 0 {
+      prev := pending[count - 1].start
+      if position_before(next.start, prev) {
+        ascending = false
+      }
+      if !position_before(next.start, prev) {
+        descending = false
+      }
     }
-    pending[insertion] = next
+    pending[count] = next
     count += 1
     item = item.next
+  }
+  if !ascending {
+    if descending {
+      slice.reverse(pending[..count])
+    } else {
+      scratch: [1024]PendingEdit
+      width: usize = 1
+      for width < count {
+        left: usize = 0
+        for left < count {
+          mid := left + width
+          if mid > count {
+            mid = count
+          }
+          right := left + width * 2
+          if right > count {
+            right = count
+          }
+          a := left
+          b := mid
+          out := left
+          for a < mid && b < right {
+            if position_before(pending[b].start, pending[a].start) {
+              scratch[out] = pending[b]
+              b += 1
+            } else {
+              scratch[out] = pending[a]
+              a += 1
+            }
+            out += 1
+          }
+          if a < mid {
+            _ = slice.copy(scratch[out..], pending[a..mid])
+            out += mid - a
+          }
+          if b < right {
+            _ = slice.copy(scratch[out..], pending[b..right])
+          }
+          left += width * 2
+        }
+        _ = slice.copy(pending[..count], scratch[..count])
+        width *= 2
+      }
+    }
   }
   plan: [1024]Edit
   line := text_position.cursor(#cast(str, source))

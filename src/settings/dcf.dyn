@@ -1,3 +1,5 @@
+use dcf_bytes "core/bytes"
+use dcf_slice "core/slice"
 // DCF 0.4 configuration support: normalizes DCF syntax (blocks, dotted keys,
 // bare words, // comments, lists, and duration literals) into the line-oriented
 // form parsed by settings.parse_layer and settings.project_section_next.
@@ -32,9 +34,13 @@ fn dcf_put(w: *DcfWriter, byte: u8) {
 }
 
 fn dcf_put_slice(w: *DcfWriter, text: []const u8) {
-  for byte in text {
-    dcf_put(w, byte)
+  if text.len == 0 { return }
+  if w.used + text.len > w.output.len {
+    w.overflow = true
+    return
   }
+  _ = dcf_slice.copy(w.output[w.used..w.used + text.len], text)
+  w.used += text.len
 }
 
 fn dcf_put_u64(w: *DcfWriter, value: u64) {
@@ -77,34 +83,67 @@ fn dcf_fail(p: *DcfParser) bool {
   return false
 }
 
+const DcfAlpha: u8 = 1
+const DcfDigit: u8 = 2
+const DcfKeyStart: u8 = 4
+const DcfKeyCont: u8 = 8
+const DcfWordStart: u8 = 16
+const DcfWordCont: u8 = 32
+const DcfDelim: u8 = 64
+
+fn make_dcf_char_table() [256]u8 {
+  table: [256]u8
+  for b in 'a'..='z' { table[b] |= DcfAlpha | DcfKeyStart | DcfKeyCont | DcfWordStart | DcfWordCont }
+  for b in 'A'..='Z' { table[b] |= DcfAlpha | DcfKeyStart | DcfKeyCont | DcfWordStart | DcfWordCont }
+  for b in '0'..='9' { table[b] |= DcfDigit | DcfKeyCont | DcfWordCont }
+  table['_'] |= DcfKeyStart | DcfKeyCont | DcfWordStart | DcfWordCont
+  table['/'] |= DcfWordStart | DcfWordCont
+  table['.'] |= DcfWordStart | DcfWordCont
+  word_extra: str = "-:@+"
+  for i in 0..word_extra.len { table[word_extra[i]] |= DcfWordCont }
+  delims: str = " \t\r\n,]}"
+  for i in 0..delims.len { table[delims[i]] |= DcfDelim }
+  return table
+}
+const DcfCharTable: [256]u8 = make_dcf_char_table()
+
+fn make_dcf_hex_table() [256]i8 {
+  table: [256]i8
+  for i in 0..256 { table[i] = -1 }
+  for b in '0'..='9' { table[b] = #cast(i8, b - '0') }
+  for b in 'a'..='f' { table[b] = #cast(i8, 10 + (b - 'a')) }
+  for b in 'A'..='F' { table[b] = #cast(i8, 10 + (b - 'A')) }
+  return table
+}
+const DcfHexTable: [256]i8 = make_dcf_hex_table()
+
 fn dcf_is_alpha(b: u8) bool {
-  return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+  return (DcfCharTable[b] & DcfAlpha) != 0
 }
 
 fn dcf_is_digit(b: u8) bool {
-  return b >= '0' && b <= '9'
+  return (DcfCharTable[b] & DcfDigit) != 0
 }
 
 fn dcf_is_key_start(b: u8) bool {
-  return dcf_is_alpha(b) || b == '_'
+  return (DcfCharTable[b] & DcfKeyStart) != 0
 }
 
 fn dcf_is_key_cont(b: u8) bool {
-  return dcf_is_alpha(b) || dcf_is_digit(b) || b == '_'
+  return (DcfCharTable[b] & DcfKeyCont) != 0
 }
 
 fn dcf_is_word_start(b: u8) bool {
-  return dcf_is_alpha(b) || b == '_' || b == '/' || b == '.'
+  return (DcfCharTable[b] & DcfWordStart) != 0
 }
 
 fn dcf_is_word_cont(b: u8) bool {
-  return dcf_is_alpha(b) || dcf_is_digit(b) || b == '_' || b == '-' || b == '.' || b == '/' || b == ':' || b == '@' || b == '+'
+  return (DcfCharTable[b] & DcfWordCont) != 0
 }
 
 fn dcf_is_delim(p: *const DcfParser, idx: usize) bool {
   if idx >= p.source.len { return true }
-  b := p.source[idx]
-  return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ']' || b == '}'
+  return (DcfCharTable[p.source[idx]] & DcfDelim) != 0
 }
 
 fn dcf_skip_hspace(p: *DcfParser) {
@@ -116,8 +155,11 @@ fn dcf_skip_hspace(p: *DcfParser) {
 fn dcf_skip_comment(p: *DcfParser) bool {
   if p.at + 1 < p.source.len && p.source[p.at] == '/' && p.source[p.at + 1] == '/' {
     p.at += 2
-    for p.at < p.source.len && p.source[p.at] != '\n' {
-      p.at += 1
+    nl := dcf_bytes.find_byte(p.source[p.at..], '\n') catch p.source.len
+    if nl < p.source.len - p.at {
+      p.at += nl
+    } else {
+      p.at = p.source.len
     }
     return true
   }
@@ -142,10 +184,7 @@ fn dcf_skip_ws_and_comments(p: *DcfParser) {
 }
 
 fn dcf_hex_digit(b: u8) i32 {
-  if b >= '0' && b <= '9' { return b - '0' }
-  if b >= 'a' && b <= 'f' { return 10 + (b - 'a') }
-  if b >= 'A' && b <= 'F' { return 10 + (b - 'A') }
-  return -1
+  return DcfHexTable[b]
 }
 
 fn dcf_append_utf8(out: []u8, len: *usize, cp: u32) bool {

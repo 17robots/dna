@@ -25,8 +25,11 @@ current=args.candidate
 from native_software_source import function
 from source_patch import patched
 
-HEADER='''use "core/ui"
+HEADER='''#raw
+use "core/ui"
 use "core/ui/software"
+fn raw_const_slice<T>(ptr: *const T, length: usize) []const T { return #slice(ptr, length) }
+fn raw_as<T>(ptr: rawptr) *T { return #cast(*T, ptr) }
 struct PixelRect {x,y,width,height:i32}
 struct Vertex {x,y,red,green,blue,alpha,u,v:f32}
 struct NativeTexture {pixels:[]u8,width,height:i32}

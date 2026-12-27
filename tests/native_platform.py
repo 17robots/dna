@@ -15,7 +15,8 @@ BACKEND=os.environ.get('DNA_NATIVE_BACKEND','x11')
 if BACKEND not in ('x11','wayland'):
     raise SystemExit('DNA_NATIVE_BACKEND must be x11 or wayland')
 DYN=str(Path(os.environ.get('DYN',ROOT.parent/'dyn/compiler/build/dyn-release')).resolve())
-SOURCE=r'''extern fn probe_keycode "XKeysymToKeycode"(display:rawptr,symbol:usize) u8
+SOURCE=r'''#raw
+extern fn probe_keycode "XKeysymToKeycode"(display:rawptr,symbol:usize) u8
 extern fn probe_character "XkbKeycodeToKeysym"(display:rawptr,code:u8,group,level:i32) usize
 
 fn native_check(ok:bool,reason:[]const u8) { if !ok { #panic(reason) } }
@@ -195,7 +196,7 @@ fn main() {
 }
 '''
 if BACKEND=='wayland':
-    SOURCE=SOURCE[SOURCE.index('fn native_check'):]
+    SOURCE='#raw\n'+SOURCE[SOURCE.index('fn native_check'):]
     start=SOURCE.index(' digit_code:=')
     end=SOURCE.index(' source=events.Event{kind:events.Kind.FocusLost}',start)
     SOURCE=SOURCE[:start]+r''' // Capture a shifted digit before a later queued modifier release. The
@@ -229,11 +230,13 @@ with tempfile.TemporaryDirectory(prefix='dna-native-platform-') as directory:
         declarations.append(types[match.start():end])
     # Every event constant the native GUI uses lives with these records.
     constants=re.findall(r'^pub const [A-Za-z_]+\s*:\s*u32\s*=\s*[0-9]+$',types,re.M)
-    (stage/'types.dyn').write_text('#link("dna_native")\n'+'\n'.join(constants)+'\n'+'\n'.join(declarations))
+    (stage/'types.dyn').write_text('#raw\n#link("dna_native")\nstruct Cell { dummy: u8 }\nfn free(pointer: rawptr) { _ = pointer }\n'+'\n'.join(constants)+'\n'+'\n'.join(declarations))
     shutil.copyfile(ROOT/'src/platform/gui.dyn',stage/'platform.dyn')
+    shutil.copyfile(ROOT/'src/platform/gui_raw.dyn',stage/'gui_raw.dyn')
+    shutil.copyfile(ROOT/'src/platform/platform_raw.dyn',stage/'platform_raw.dyn')
     for module in ('host','cstring'):
         shutil.copytree(ROOT/'src'/module,stage/module)
-    for selection in [*(ROOT/'src/platform').glob('window_*.dyn'), *(ROOT/'src/platform').glob('memory_*.dyn')]:
+    for selection in [*(ROOT/'src/platform').glob('window_*.dyn'), *(ROOT/'src/platform').glob('memory_*.dyn'), *(ROOT/'src/platform').glob('c_*.dyn')]:
         shutil.copyfile(selection,stage/selection.name)
     shutil.copytree(ROOT/'src/platform/native_present',stage/'native_present')
     (stage/'backend').mkdir()

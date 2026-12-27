@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from dyn_path import real_dyn
 
 NATIVE = ROOT / 'src/native/dyn'
-NATIVE_MAIN = r'''
+NATIVE_MAIN = r'''#raw
 #link("System")
 extern fn rec_malloc "malloc"(size: usize) *u8
 extern fn rec_free "free"(value: rawptr)

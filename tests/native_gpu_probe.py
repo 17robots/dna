@@ -93,6 +93,8 @@ fn native_probe_destroy() {
 }
 '''
 def install(source):
+    if not source.lstrip().startswith('#raw'):
+        source = '#raw\n' + source
     # Frame tests swap in a compact gui_present; presenting through it makes the
     # next readback fetch fresh pixels. native_gpu.py keeps the real one.
     source=source.replace("fn gui_present(renderer:rawptr)bool{", "fn gui_present(renderer:rawptr)bool{native_probe_dirty=true\n")

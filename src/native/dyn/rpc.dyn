@@ -1,3 +1,4 @@
+#raw
 // Bounded main-thread LSP framing. Bytes belong to this handle until take/close.
 use jsonrpc "core/encoding/jsonrpc"
 
@@ -28,6 +29,7 @@ nocopy struct RpcTransport {
   build_later: bool,
   later: *u8,
   later_length: usize,
+  later_capacity: usize,
   log_length: usize,
 }
 
@@ -148,13 +150,24 @@ pub fn dna_rpc_send_begin(state: *RpcTransport, capacity: usize) *u8 {
   }
   if state.parked || state.later_length > 0 {
     if state.later_length > RpcOutgoingLimit + 8192 - capacity - 64 { return nil }
-    later := proc_realloc(state.later, state.later_length + capacity + 64)
-    if later == nil { return nil }
-    state.later = later
+    need := state.later_length + capacity + 64
+    if need > state.later_capacity {
+      next_cap := state.later_capacity * 2
+      if next_cap < need {
+        next_cap = need
+      }
+      if next_cap > RpcOutgoingLimit + 8192 {
+        next_cap = RpcOutgoingLimit + 8192
+      }
+      later := proc_realloc(state.later, next_cap)
+      if later == nil { return nil }
+      state.later = later
+      state.later_capacity = next_cap
+    }
     state.building = true
     state.build_later = true
     state.build_capacity = capacity
-    return &#slice(later, state.later_length + capacity + 64)[state.later_length + 64]
+    return &#slice(state.later, state.later_capacity)[state.later_length + 64]
   }
   if state.pending - state.sent > RpcOutgoingLimit + 8192 - capacity - 64 { return nil }
   remaining := rpc_compact(state)
@@ -277,11 +290,12 @@ fn rpc_flush(state: *RpcTransport) {
     if state.parked || state.later_length == 0 || (state.building && state.build_later) { return }
     rec_free(#cast(rawptr, state.queue))
     state.queue = state.later
-    state.queue_capacity = state.later_length
+    state.queue_capacity = state.later_capacity
     state.sent = 0
     state.pending = state.later_length
     state.later = nil
     state.later_length = 0
+    state.later_capacity = 0
   }
   amount := state.pending - state.sent
   if amount > 65536 {

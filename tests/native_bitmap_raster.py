@@ -13,8 +13,10 @@ REFERENCE=ROOT/'tests/fixtures/native_bitmap_reference.dyn'
 from native_software_source import function
 from source_patch import patched
 
-HEADER='''use "core/ui"
+HEADER='''#raw
+use "core/ui"
 use "core/ui/software"
+fn raw_const_slice(ptr: *const u8, length: usize) []const u8 { return #slice(ptr, length) }
 struct PixelRect {x,y,width,height:i32}
 struct NativeTexture {pixels:[]u8,width,height:i32}
 struct Gui {surface:software.Surface,target:*NativeTexture,viewport,clip:PixelRect,clipped:bool,draw_alpha:u8,sx,sy:f32}

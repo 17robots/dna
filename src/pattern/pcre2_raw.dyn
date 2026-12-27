@@ -1,0 +1,90 @@
+#raw
+#link("pcre2-8")
+use "core/io"
+use "core/sync/atomic"
+use "std/thread"
+
+// Opaque PCRE2 handles; no native structures escape this module.
+extern fn compile "pcre2_compile_8"(bytes: *const u8, length: usize, options: u32, error: *i32, offset: *usize, context: rawptr) rawptr
+extern fn jit_compile "pcre2_jit_compile_8"(code: rawptr, options: u32) i32
+extern fn code_free "pcre2_code_free_8"(code: rawptr)
+extern fn data_create "pcre2_match_data_create_from_pattern_8"(code: rawptr, context: rawptr) rawptr
+extern fn data_free "pcre2_match_data_free_8"(data: rawptr)
+extern fn context_create "pcre2_match_context_create_8"(general: rawptr) rawptr
+extern fn context_free "pcre2_match_context_free_8"(context: rawptr)
+extern fn match_limit "pcre2_set_match_limit_8"(context: rawptr, limit: u32) i32
+extern fn depth_limit "pcre2_set_depth_limit_8"(context: rawptr, limit: u32) i32
+extern fn heap_limit "pcre2_set_heap_limit_8"(context: rawptr, limit: u32) i32
+extern fn match "pcre2_match_8"(code: rawptr, bytes: *const u8, length: usize, offset: usize, options: u32, data: rawptr, context: rawptr) i32
+extern fn offsets "pcre2_get_ovector_pointer_8"(data: rawptr) *usize
+extern fn offset_count "pcre2_get_ovector_count_8"(data: rawptr) u32
+extern fn callout_set "pcre2_set_callout_8"(context: rawptr, callout: fn(rawptr, rawptr) i32, data: rawptr) i32
+extern fn general_create "pcre2_general_context_create_8"(allocate: fn(usize, rawptr) rawptr, release: fn(rawptr, rawptr), data: rawptr) rawptr
+extern fn general_free "pcre2_general_context_free_8"(context: rawptr)
+
+// The start of pcre2_callout_block (PCRE2 10.x), as far as it is read here.
+struct CalloutBlock {
+  version, callout_number, capture_top, capture_last: u32,
+  offset_vector, mark, subject: rawptr,
+  subject_length, start_match, current_position: usize,
+}
+
+fn ovector_slice(data: rawptr, count: usize) []const usize {
+  return #slice(offsets(data), count)
+}
+
+pub fn set_callout_typed<T>(pattern: *Pattern, callout: fn(rawptr, *T) i32, data: *T) {
+  set_callout(pattern, #cast(fn(rawptr, rawptr) i32, callout), #cast(rawptr, data))
+}
+
+pub fn callout_number(block: rawptr) u32 {
+  return #cast(*const CalloutBlock, block).callout_number
+}
+
+// The callout's position, relative to the text passed to find.
+pub fn callout_position(block: rawptr) usize {
+  return #cast(*const CalloutBlock, block).current_position
+}
+
+fn task_allocate(size: usize, data: rawptr) rawptr {
+  heap := #cast(*TaskHeapState, data)
+  start := (heap.used + 15) & ~#cast(usize, 15)
+  if size > heap.capacity - start || start > heap.capacity { return nil }
+  heap.used = start + size
+  return #cast(rawptr, &#slice(heap.bytes, heap.capacity)[start])
+}
+
+fn task_release(pointer: rawptr, data: rawptr) {
+  _ = pointer
+  _ = data
+}
+
+fn raw_general_create_for_heap(heap: *TaskHeapState) rawptr {
+  return general_create(task_allocate, task_release, #cast(rawptr, heap))
+}
+
+fn raw_spawn_search_task(entry: fn(*SearchTask), task: *SearchTask, options: thread.SpawnOptions) *thread.Thread!io.IoErr in region {
+  return try thread.spawn_raw(#cast(fn(rawptr), entry), #cast(rawptr, task), options)
+}
+
+fn raw_load_pattern_wake_fn(wake: *atomic.AtomicUsize) fn() {
+  return #cast(fn(), atomic.load_usize(wake, atomic.Acquire))
+}
+
+// Main-thread document search window cache; kept out of thread_local because
+// Apple ld-prime drops in-place addends on Mach-O __thread_vars relocations.
+struct SearchWindowState {
+  owner: *SearchWindowOwner,
+  bytes: []u8,
+  doc_id: usize,
+  root: usize,
+  length: usize,
+  revision: u64,
+  low: usize,
+  high: usize,
+}
+search_window_state: SearchWindowState
+
+fn search_window() *SearchWindowState {
+  return &search_window_state
+}

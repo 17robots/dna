@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 
-SOURCE = r'''#link("ucrt")
+SOURCE = r'''#raw
+#link("ucrt")
 use parse "core/parse"
 use sync "std/sync"
 use "std/thread"
@@ -41,7 +42,7 @@ fn dna_tty_enter() i32 { if !tty_enter_host() { return 0 }
   return 1 }
 read_result:i32=100
 read_started:atomic.AtomicU32
-fn read_worker(context:*u8) {
+fn read_worker(context:u8) {
   _=context
   bytes:[64]u8
   atomic.store_u32(&read_started,1, atomic.SeqCst)
@@ -195,7 +196,7 @@ fn main() {
   _=flush_input(input)
   region {
     worker_context:u8=0
-    worker:=thread.spawn(read_worker,&worker_context,thread.SpawnOptions{ stack_size: 1048576 }) catch { #panic("pending reader thread") }
+    worker:=thread.spawn(read_worker,worker_context,thread.SpawnOptions{ stack_size: 1048576 }) catch { #panic("pending reader thread") }
     for atomic.load_u32(&read_started, atomic.SeqCst)==0 { sleep(1) }
     deadline:=win_tty_api.ticks()+1000
     for {

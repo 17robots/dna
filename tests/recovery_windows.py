@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from windows_target import SDK_ARCH, link_arguments
 from dyn_path import real_dyn
 
-FIXTURE = r'''#link("ucrt")
+FIXTURE = r'''#raw
+#link("ucrt")
 extern fn string_length "strlen"(text:*const u8)usize
 extern fn copy "memcpy"(output:*u8,input:*const u8,length:usize)rawptr
 fn dna_notify() {}
