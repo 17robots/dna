@@ -3,25 +3,31 @@
 A native modal editor written in [Dyn](https://github.com/17robots/dyn). The
 window shows your document, with line numbers and a slim status line.
 Commands, search, files and buffer switching open as keyboard popups. It runs
-as a native window (Wayland or X11, OpenGL) or in a terminal (`--tui`), with no
-web runtime. Helix-style and Vim keymaps are built in.
+as a native window (Linux Wayland/X11, macOS Cocoa, Windows Win32; OpenGL) or
+in a terminal (`--tui`), with no web runtime. Helix-style and Vim keymaps are
+built in.
 
 DNA is an **experimental preview**. Read [PRERELEASE.md](PRERELEASE.md) for
 the known limitations before relying on it.
 
 ## Install
 
-The preview package is for Linux x86-64 and needs **glibc 2.38 or newer**
-(Ubuntu 24.04, Debian 13, Fedora 39 and later), a monospace font, and desktop
-graphics libraries for the window frontend.
+Release bundles are published for **Linux x86-64** (needs **glibc 2.38 or
+newer**, e.g. Ubuntu 24.04, Debian 13, Fedora 39+, Arch), **macOS ARM64**, and
+**Windows x64**. The window frontend uses a system monospace font and the host's
+desktop graphics libraries.
 
 ```sh
-mise use -g 'github:17robots/dna[prerelease=true,strip_components=1,bin_path=.]@0.1.0-preview.58'
+mise use -g 'github:17robots/dna[prerelease=true,strip_components=1,bin_path=.]@0.1.0-preview.59'
 dna path/to/file.dyn
+dna path/to/file.dyn:42 other.dyn
 dna path/to/project
 ```
 
-Language servers are installed separately. Desktop menu entries, older
+Passing multiple files opens each in its own buffer (with optional `:LINE` or
+`:LINE:COL` jumps); nonexistent paths in an existing directory open as named
+empty buffers, and file/directory symlinks follow to their targets safely on
+save. Language servers are installed separately. Desktop menu entries, older
 releases and the extracted package are covered in
 [docs/install.md](docs/install.md).
 

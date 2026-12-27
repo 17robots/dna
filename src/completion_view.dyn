@@ -37,14 +37,8 @@ fn draw_completion(renderer: rawptr, app: *App, typography: *Typography, width: 
   if shown < 1 {
     shown = 1
   }
-  // Start compact, then retain the session's size while results narrow.
-  if opening {
-    ui.completion_rows = shown
-  }
-  if shown > ui.completion_rows {
-    ui.completion_rows = shown
-  }
-  shown = ui.completion_rows
+  // Fit the visible match count so narrowing leaves no trailing empty rows.
+  ui.completion_rows = shown
   // Size to the widest visible label and detail, within the pane. Cache the
   // measurement per result set so navigation/redraw frames skip re-measuring.
   if !state.decoded_valid {
@@ -183,6 +177,173 @@ fn draw_completion(renderer: rawptr, app: *App, typography: *Typography, width: 
   ui.completion_hash = result_hash
   ui_layout(ui)
   ui_render(renderer, ui, typography, width, height)
+  if count > 0 && selected < count {
+    doc_raw := completion_doc_trim(state.decoded[selected].documentation)
+    if doc_raw.len > 0 {
+      draw_completion_doc(renderer, ui, typography, width, height, place, top, bottom, padding, scale, line, ui.completion_above, doc_raw)
+    }
+  }
+}
+fn completion_doc_trim(raw: []const u8) []const u8 {
+  start: usize = 0
+  for start < raw.len && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\n' || raw[start] == '\r') {
+    start += 1
+  }
+  end := raw.len
+  for end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\n' || raw[end - 1] == '\r') {
+    end -= 1
+  }
+  return raw[start..end]
+}
+fn completion_doc_bound(text: []const u8, limit: usize) []const u8 {
+  if text.len <= limit { return text }
+  end := limit
+  for end > 0 && (text[end] & 192) == 128 {
+    end -= 1
+  }
+  return text[..end]
+}
+// Documentation preview box for the selected completion item, placed beside
+// (or stacked below/above when narrow) the completion list without overlapping it.
+fn draw_completion_doc(renderer: rawptr, ui: *UiState, typography: *Typography, width, height: i32, place: platform.Rect, top, bottom, padding, scale, line: f32, above: bool, doc_raw: []const u8) {
+  edge := 4.0 * scale
+  gap_x := 4.0 * scale
+  gap_y := 4.0 * scale
+  if platform.tui_active() {
+    gap_x = platform.CellWidth
+    gap_y = platform.CellHeight * 2.0
+  }
+  win_left := edge
+  win_right := #cast(f32, width) - edge
+  right_x := place.x + place.width + gap_x
+  right_room := win_right - right_x
+  left_room := (place.x - gap_x) - win_left
+  min_side := typography.cell * 18.0 + padding * 2.0
+  max_side := 420.0 * scale
+  if platform.tui_active() {
+    max_side = platform.CellWidth * 44.0 + padding * 2.0
+  }
+  // 0 = none, 1 = right, 2 = left, 3 = below, 4 = above
+  side: u8 = 0
+  avail_w: f32 = 0.0
+  avail_h := bottom - top
+  if right_room >= min_side {
+    side = 1
+    avail_w = right_room
+  } else if left_room >= min_side {
+    side = 2
+    avail_w = left_room
+  } else {
+    min_stack := line * 2.0 + padding * 2.0
+    below_room := bottom - (place.y + place.height + gap_y)
+    above_room := (place.y - gap_y) - top
+    if !above && below_room >= min_stack {
+      side = 3
+      avail_w = win_right - place.x
+      avail_h = below_room
+    } else if above_room >= min_stack {
+      side = 4
+      avail_w = win_right - place.x
+      avail_h = above_room
+    }
+  }
+  if side == 0 || avail_h < line + padding * 2.0 { return }
+  if avail_w > max_side {
+    avail_w = max_side
+  }
+  pad_x := padding
+  if platform.tui_active() {
+    pad_x = platform.CellWidth * 2.0
+  }
+  if avail_w <= pad_x * 2.0 + typography.cell * 6.0 { return }
+  doc_slice := completion_doc_bound(doc_raw, typography.palette_bytes.len - 1)
+  wrap := #cast(i32, (avail_w - pad_x * 2.0))
+  if wrap < 1 {
+    wrap = 1
+  }
+  if !buffer.equal(doc_slice, typography.palette_bytes[..typography.palette_length]) {
+    if doc_slice.len > 0 && !ttf.set(typography.palette, &doc_slice[0], doc_slice.len) {
+      #panic("completion doc text update")
+    }
+    typography.palette_length = copy_text(typography.palette_bytes[..], doc_slice)
+    typography.palette_updates += 1
+  }
+  if typography.palette_wrap != wrap {
+    if !ttf.wrap(typography.palette, wrap) {
+      #panic("completion doc wrap")
+    }
+    typography.palette_wrap = wrap
+  }
+  text_width: i32 = 0
+  text_height: i32 = 0
+  if !ttf.size(typography.palette, &text_width, &text_height) {
+    #panic("completion doc measure")
+  }
+  doc_w := #cast(f32, text_width) + pad_x * 2.0
+  min_w := typography.cell * 10.0 + pad_x * 2.0
+  if doc_w < min_w {
+    doc_w = min_w
+  }
+  if doc_w > avail_w {
+    doc_w = avail_w
+  }
+  max_doc_h := line * 8.0 + padding * 2.0
+  if avail_h < max_doc_h {
+    max_doc_h = avail_h
+  }
+  doc_h := #cast(f32, text_height) + padding * 2.0
+  if doc_h < line + padding * 2.0 {
+    doc_h = line + padding * 2.0
+  }
+  if doc_h > max_doc_h {
+    doc_h = max_doc_h
+  }
+  doc_x := place.x
+  doc_y := place.y
+  case side {
+    1 => {
+      doc_x = right_x
+    }
+    2 => {
+      doc_x = place.x - gap_x - doc_w
+    }
+    3 => {
+      doc_y = place.y + place.height + gap_y
+    }
+    _ => {
+      doc_y = place.y - gap_y - doc_h
+    }
+  }
+  if doc_x + doc_w > win_right {
+    doc_x = win_right - doc_w
+  }
+  if doc_x < win_left {
+    doc_x = win_left
+  }
+  if doc_y + doc_h > bottom {
+    doc_y = bottom - doc_h
+  }
+  if doc_y < top {
+    doc_y = top
+  }
+  doc_rect := platform.Rect{ x: doc_x, y: doc_y, width: doc_w, height: doc_h }
+  _ = ui_frame(ui, "completion_doc", doc_rect, pad_x, padding, scale)
+  ui_pop(ui)
+  ui_layout(ui)
+  ui_render(renderer, ui, typography, width, height)
+  inner := platform.Rect{
+    x: doc_rect.x + pad_x,
+    y: doc_rect.y + padding,
+    width: doc_rect.width - pad_x * 2.0,
+    height: doc_rect.height - padding * 2.0,
+  }
+  if inner.width > 0.0 && inner.height > 0.0 {
+    ui_clip_rect(renderer, inner)
+    if !tint(typography.palette, theme().text) || !ttf.draw(typography.palette, inner.x, inner.y) {
+      #panic("completion doc draw")
+    }
+    ui_clip_reset(renderer)
+  }
 }
 // Click accepts a row. A click elsewhere closes the list and returns false so
 // the click still reaches the document.
@@ -197,6 +358,8 @@ fn completion_mouse(app: *App, x: f32, y: f32, pressed: bool, moved: bool) bool 
   if hit == 0 {
     frame := ui_make_lookup(ui, ui_hash(0, "completion"))
     if frame != 0 && ui_contains(ui.boxes[frame].rect, x, y) { return true }
+    doc_frame := ui_make_lookup(ui, ui_hash(0, "completion_doc"))
+    if doc_frame != 0 && ui_contains(ui.boxes[doc_frame].rect, x, y) { return true }
     app.prompt_state.panel = .None
     lsp_results_release(app)
     return false

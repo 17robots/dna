@@ -17,6 +17,9 @@ use "core/slice"
 use byte_ops "core/bytes"
 pub struct Substring { flags:u32, offset:i32, length:i32, line:i32, cluster:i32, x:i32, y:i32, width:i32, height:i32 }
 fn check(ok:bool) { if !ok { #panic("native text contract") } }
+fn italic_ink(_data: rawptr, _offset: usize) u32 { return 0x01FFFFFF }
+fn bold_ink(_data: rawptr, _offset: usize) u32 { return 0x02FFFFFF }
+fn bold_italic_ink(_data: rawptr, _offset: usize) u32 { return 0x03FFFFFF }
 fn main() {
  path: [4096]u8
  name: []const u8 = "FONT_PATH"
@@ -94,6 +97,15 @@ fn main() {
  check(ttf_size(text,&width,&height) && width>0 && height>0)
  before:=width
  check(ttf_draw(text,2.0,3.0))
+ ttf_italic(text,true)
+ check(ttf_draw(text,2.0,3.0))
+ check(real_font.italic_glyph_cache!=nil)
+ ttf_italic(text,false)
+ check(ttf_draw_colored(text,2.0,3.0,italic_ink,nil))
+ check(ttf_draw_colored(text,2.0,3.0,bold_ink,nil))
+ check(real_font.bold_glyph_cache!=nil)
+ check(ttf_draw_colored(text,2.0,3.0,bold_italic_ink,nil))
+ check(real_font.bold_italic_glyph_cache!=nil)
  check(!dna_native_text_attach(nil))
  missing_callbacks:=NativeTextCallbacks{}
  check(!dna_native_text_attach(&missing_callbacks))

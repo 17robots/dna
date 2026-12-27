@@ -85,6 +85,7 @@ CHECKS = [
     'tests/native_sync.py',
     'tests/native_clock.py',
     'tests/tui_storage.py',
+    'tests/tui_clipboard.py',
     'tests/line_layout_reuse.py',
     'tests/motion_policy.py',
     'tests/motion_smoothness.py',

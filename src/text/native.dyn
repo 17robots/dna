@@ -55,6 +55,9 @@ nocopy struct NativeFont {
   fallbacks: [16]*NativeFont,
   fallback_count: usize,
   glyph_cache: *FontGlyphCache,
+  italic_glyph_cache: *FontGlyphCache,
+  bold_glyph_cache: *FontGlyphCache,
+  bold_italic_glyph_cache: *FontGlyphCache,
   ascii_ready: bool,
   ascii_complex: [2]u64,
   ascii_glyphs: [96]AsciiGlyph,
@@ -76,6 +79,7 @@ nocopy struct NativeText {
   wrap: i32,
   simple_ltr: bool,
   ltr_single_line: bool,
+  italic: bool,
   red: u8, green: u8, blue: u8, alpha: u8,
 }
 nocopy struct NativeLibraries {
@@ -387,18 +391,23 @@ fn finish_ttf_open(font: *NativeFont, contents: []const u8) bool {
   native_libs().fonts += 1
   return true
 }
+fn native_glyph_cache_clear(cache: *FontGlyphCache) {
+  if cache == nil { return }
+  for i in 0..256 {
+    cache.pages[i] = nil
+  }
+  {
+    dropped := #take(&cache.mem)
+    _ = dropped
+  }
+}
 fn ttf_close(handle: rawptr) {
   if handle == nil { return }
   font := native_raw_as<NativeFont>(handle)
-  if font.glyph_cache != nil {
-    for i in 0..256 {
-      font.glyph_cache.pages[i] = nil
-    }
-    {
-      d_glyph := #take(&font.glyph_cache.mem)
-      _ = d_glyph
-    }
-  }
+  native_glyph_cache_clear(font.glyph_cache)
+  native_glyph_cache_clear(font.italic_glyph_cache)
+  native_glyph_cache_clear(font.bold_glyph_cache)
+  native_glyph_cache_clear(font.bold_italic_glyph_cache)
   if font.measure_cache != nil {
     font.measure_cache.text = ""
     {
@@ -431,15 +440,10 @@ fn ttf_font_size(handle: rawptr, points: f32) bool {
     }
     font.points = points
     native_shape_size(font)
-    if font.glyph_cache != nil {
-      for i in 0..256 {
-        font.glyph_cache.pages[i] = nil
-      }
-      {
-        dropped := #take(&font.glyph_cache.mem)
-        _ = dropped
-      }
-    }
+    native_glyph_cache_clear(font.glyph_cache)
+    native_glyph_cache_clear(font.italic_glyph_cache)
+    native_glyph_cache_clear(font.bold_glyph_cache)
+    native_glyph_cache_clear(font.bold_italic_glyph_cache)
     font.revision += 1
   }
   return true
@@ -759,13 +763,131 @@ fn native_raster(font: *NativeFont, index: u16) font_api.Bitmap! in region {
   }
   return .{ pixels: pixels, width: #cast(usize, value.width), height: #cast(usize, value.height), x_offset: value.left, y_offset: 0 - value.top, advance: #cast(i32, value.advance_x / 64) }
 }
-fn native_draw_glyph(font: *NativeFont, index: u16, renderer: rawptr, gx, gy: f32, red, green, blue, alpha: u8) bool {
+// Synthetic 1px horizontal emboldening for bold glyph roles.
+fn native_bitmap_bold(src: *const font_api.Bitmap) font_api.Bitmap in region out {
+  if src.width == 0 || src.height == 0 {
+    return .{ x_offset: src.x_offset, y_offset: src.y_offset, advance: src.advance }
+  }
+  out_w := src.width + 1
+  out_h := src.height
+  in out {
+    pixels := #alloc([]u8, out_w * out_h)
+    for row in 0..out_h {
+      src_row := row * src.width
+      dst_row := row * out_w
+      prev: u32 = 0
+      for col in 0..out_w {
+        cur: u32 = 0
+        if col < src.width {
+          cur = src.pixels[src_row + col]
+        }
+        v := cur + (prev * 3 + 2) / 4
+        if v > 255 {
+          v = 255
+        }
+        pixels[dst_row + col] = #cast(u8, v)
+        prev = cur
+      }
+    }
+    return .{ pixels: pixels, width: out_w, height: out_h, x_offset: src.x_offset, y_offset: src.y_offset, advance: src.advance }
+  }
+}
+// Synthetic ~12-degree oblique shear (tan(12°) ≈ 0.21256) anchored at the
+// baseline with linear horizontal resampling for crisp antialiased italics.
+fn native_bitmap_italic(src: *const font_api.Bitmap) font_api.Bitmap in region out {
+  if src.width == 0 || src.height == 0 {
+    return .{ x_offset: src.x_offset, y_offset: src.y_offset, advance: src.advance }
+  }
+  slope: f64 = 0.21255656
+  shift_top := 0.0 - slope * src.y_offset
+  shift_bot := 0.0 - slope * (src.y_offset + #cast(i32, src.height) - 1)
+  min_shift := #cast(i32, math.floor(shift_bot))
+  max_shift := #cast(i32, math.ceil(shift_top))
+  if max_shift < min_shift {
+    max_shift = min_shift
+  }
+  out_w := src.width + #cast(usize, max_shift - min_shift)
+  out_h := src.height
+  in out {
+    pixels := #alloc([]u8, out_w * out_h)
+    for row in 0..out_h {
+      shift := 0.0 - slope * (src.y_offset + #cast(i32, row))
+      src_row := row * src.width
+      dst_row := row * out_w
+      for dst_x in 0..out_w {
+        src_f := (#cast(i32, dst_x) + min_shift) - shift
+        x0 := #cast(i32, math.floor(src_f))
+        frac := src_f - x0
+        c0: f64 = 0.0
+        c1: f64 = 0.0
+        if x0 >= 0 && #cast(usize, x0) < src.width {
+          c0 = src.pixels[src_row + #cast(usize, x0)]
+        }
+        if x0 + 1 >= 0 && #cast(usize, x0 + 1) < src.width {
+          c1 = src.pixels[src_row + #cast(usize, x0 + 1)]
+        }
+        val := #cast(i32, math.floor(c0 * (1.0 - frac) + c1 * frac + 0.5))
+        if val < 0 {
+          val = 0
+        } else if val > 255 {
+          val = 255
+        }
+        pixels[dst_row + dst_x] = #cast(u8, val)
+      }
+    }
+    return .{ pixels: pixels, width: out_w, height: out_h, x_offset: src.x_offset + min_shift, y_offset: src.y_offset, advance: src.advance }
+  }
+}
+fn native_glyph_cache_for(font: *NativeFont, italic, bold: bool) *FontGlyphCache {
+  if !italic && !bold { return font.glyph_cache }
+  if italic && !bold {
+    if font.italic_glyph_cache == nil {
+      in font.owner.mem {
+        font.italic_glyph_cache = #alloc(FontGlyphCache)
+      }
+    }
+    return font.italic_glyph_cache
+  }
+  if !italic && bold {
+    if font.bold_glyph_cache == nil {
+      in font.owner.mem {
+        font.bold_glyph_cache = #alloc(FontGlyphCache)
+      }
+    }
+    return font.bold_glyph_cache
+  }
+  if font.bold_italic_glyph_cache == nil {
+    in font.owner.mem {
+      font.bold_italic_glyph_cache = #alloc(FontGlyphCache)
+    }
+  }
+  return font.bold_italic_glyph_cache
+}
+fn native_raster_styled(font: *NativeFont, index: u16, italic, bold: bool) font_api.Bitmap! in region out {
+  if !italic && !bold {
+    in out {
+      return try native_raster(font, index)
+    }
+  }
+  region scratch {
+    base := try native_raster(font, index)
+    styled := base
+    if bold && italic {
+      styled = native_bitmap_bold(&base)
+    }
+    in out {
+      if italic { return native_bitmap_italic(&styled) }
+      return native_bitmap_bold(&styled)
+    }
+  }
+}
+fn native_draw_glyph(font: *NativeFont, index: u16, renderer: rawptr, gx, gy: f32, red, green, blue, alpha: u8, italic, bold: bool) bool {
   page_index := #cast(usize, index) >> 8
   offset := #cast(usize, index) & 255
-  cache := font.glyph_cache
+  cache := native_glyph_cache_for(font, italic, bold)
   if cache.pages[page_index] == nil || cache.pages[page_index].values[offset] == nil {
     in cache.mem {
-      bitmap := native_raster(font, index) catch { return false }
+      bitmap := native_raster_styled(font, index, italic, bold) catch { return false }
       if cache.pages[page_index] == nil {
         cache.pages[page_index] = #alloc(NativeGlyphPage)
       }
@@ -1086,6 +1208,10 @@ fn ttf_color(handle: rawptr, red, green, blue, alpha: u8) bool {
   text.alpha = alpha
   return true
 }
+fn ttf_italic(handle: rawptr, italic: bool) {
+  if handle == nil { return }
+  native_raw_as<NativeText>(handle).italic = italic
+}
 fn ttf_size(handle: rawptr, width, height: *i32) bool {
   if handle == nil { return false }
   text := native_raw_as<NativeText>(handle)
@@ -1259,13 +1385,21 @@ fn ttf_draw_colored(handle: rawptr, x, y: f32, color: fn(rawptr, usize)u32, data
     red := text.red
     green := text.green
     blue := text.blue
+    glyph_italic := text.italic
+    glyph_bold := false
     if color != nil {
       ink := color(data, glyph.start)
       red = (ink >> 16) & 255
       green = (ink >> 8) & 255
       blue = ink & 255
+      if ((ink >> 24) & 1) != 0 {
+        glyph_italic = true
+      }
+      if ((ink >> 25) & 1) != 0 {
+        glyph_bold = true
+      }
     }
-    if !native_draw_glyph(font, #cast(u16, glyph.id), text.renderer, x + #cast(f32, glyph.x + glyph.x_offset), y + #cast(f32, glyph.y + glyph.y_offset + baseline), red, green, blue, text.alpha) {
+    if !native_draw_glyph(font, #cast(u16, glyph.id), text.renderer, x + #cast(f32, glyph.x + glyph.x_offset), y + #cast(f32, glyph.y + glyph.y_offset + baseline), red, green, blue, text.alpha, glyph_italic, glyph_bold) {
       return false
     }
   }

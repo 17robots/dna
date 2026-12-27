@@ -1,4 +1,8 @@
 // Terminal ANSI frame presenter and raw TTY input/mouse decoder.
+use clip_fs "std/fs"
+use clip_proc "std/process"
+use clip_str "core/strings"
+use clip_time "std/time"
 
 // Present: write what changed since the last frame.
 
@@ -340,10 +344,164 @@ pub fn tui_title(title: *const u8, length: usize) {
     at += 1
   }
   emit("\x1b\\")
-  tty_write(&tui_state().output[0], tui_state().output_used)
-  tui_state().output_used = 0
+  if tui_state().output_used > 0 {
+    tty_write(&tui_state().output[0], tui_state().output_used)
+    tui_state().output_used = 0
+  }
 }
-// OSC 52 copies to the terminal's clipboard; DNA keeps its own copy to read.
+fn tui_clipboard_env() []str in region {
+  list: [..]str
+  keys: [12]str = [
+    "PATH",
+    "HOME",
+    "USER",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+  ]
+  #reserve(&list, keys.len)
+  for k in keys {
+    val := clip_proc.environment(k) catch { continue }
+    #push(&list, clip_str.format("{}={}", k, val))
+  }
+  return list[..]
+}
+fn tui_pipe_close_input(pipe: *clip_proc.Pipe) {
+  if pipe.input >= 0 {
+    clip_proc.close_pipe(pipe.input)
+    pipe.input = -1
+  }
+}
+fn tui_pipe_close_output(pipe: *clip_proc.Pipe) {
+  if pipe.output >= 0 {
+    clip_proc.close_pipe(pipe.output)
+    pipe.output = -1
+  }
+}
+fn tui_clipboard_run_get(program: str, argv: []const str) *const u8 {
+  region {
+    exe := clip_proc.find_executable(program) catch { return nil }
+    if exe.len == 0 { return nil }
+    eof_pipe := clip_proc.open_pipe(.{}) catch { return nil }
+    tui_pipe_close_output(&eof_pipe)
+    cap := clip_proc.capture_text(
+      exe,
+      argv,
+      .{ input: clip_proc.redirect(eof_pipe.input), environment: tui_clipboard_env(), group: true },
+      .{ timeout: 500 * clip_time.Millisecond, output_limit: 4 * 1024 * 1024, error_limit: 16 * 1024 },
+    ) catch {
+      tui_pipe_close_input(&eof_pipe)
+      return nil
+    }
+    tui_pipe_close_input(&eof_pipe)
+    if !cap.exit.finished || cap.exit.code != 0 || cap.timed_out || cap.limit_reached || cap.output.len == 0 {
+      return nil
+    }
+    copy := heap_alloc(cap.output.len + 1)
+    if copy == nil { return nil }
+    target := raw_bytes_from_raw(copy, cap.output.len + 1)
+    _ = slice.copy(target[..cap.output.len], cap.output)
+    target[cap.output.len] = 0
+    return raw_const_as<u8>(copy)
+  }
+}
+fn tui_clipboard_os_get() *const u8 {
+  storage: [256]u8
+  if environment_value("WAYLAND_DISPLAY", storage[..]).len > 0 {
+    text := tui_clipboard_run_get("wl-paste", ["wl-paste", "-n"])
+    if text != nil { return text }
+  }
+  if environment_value("DISPLAY", storage[..]).len > 0 {
+    text := tui_clipboard_run_get("xclip", ["xclip", "-o", "-selection", "clipboard"])
+    if text != nil { return text }
+    text = tui_clipboard_run_get("xsel", ["xsel", "-ob"])
+    if text != nil { return text }
+  }
+  return tui_clipboard_run_get("pbpaste", ["pbpaste"])
+}
+fn tui_clipboard_run_set(program: str, argv: []const str, bytes: []const u8) bool {
+  region {
+    exe := clip_proc.find_executable(program) catch { return false }
+    if exe.len == 0 { return false }
+    null_file := clip_fs.append("/dev/null") catch clip_fs.File{}
+    if !clip_fs.is_open(&null_file) { return false }
+    in_pipe := clip_proc.open_pipe(.{}) catch {
+      clip_fs.close(&null_file)
+      return false
+    }
+    // group: false so wl-copy / xclip / xsel background daemons survive exit.
+    child := clip_proc.spawn(exe, argv, .{
+      input: clip_proc.redirect(in_pipe.input),
+      output: clip_proc.redirect(null_file.descriptor),
+      error: clip_proc.redirect(null_file.descriptor),
+      environment: tui_clipboard_env(),
+      group: false,
+    }) catch {
+      clip_fs.close(&null_file)
+      tui_pipe_close_input(&in_pipe)
+      tui_pipe_close_output(&in_pipe)
+      return false
+    }
+    clip_fs.close(&null_file)
+    tui_pipe_close_input(&in_pipe)
+    written: usize = 0
+    write_ok := true
+    for written < bytes.len {
+      n := clip_proc.write_pipe(in_pipe.output, bytes[written..]) catch {
+        write_ok = false
+        break
+      }
+      if n == 0 {
+        write_ok = false
+        break
+      }
+      written += n
+    }
+    tui_pipe_close_output(&in_pipe)
+    started := clip_time.monotonic_now()
+    done := false
+    ok := false
+    for {
+      status := clip_proc.wait(child, true) catch {
+        done = true
+        break
+      }
+      if status.finished {
+        done = true
+        ok = write_ok && status.code == 0 && status.signal == 0
+        break
+      }
+      if clip_time.elapsed(started, clip_time.monotonic_now()) >= 500 * clip_time.Millisecond {
+        break
+      }
+      clip_time.sleep(5 * clip_time.Millisecond)
+    }
+    if !done {
+      clip_proc.close(child)
+    }
+    return ok
+  }
+}
+fn tui_clipboard_os_set(bytes: []const u8) {
+  if bytes.len > 4 * 1024 * 1024 { return }
+  storage: [256]u8
+  if environment_value("WAYLAND_DISPLAY", storage[..]).len > 0 {
+    if tui_clipboard_run_set("wl-copy", ["wl-copy"], bytes) { return }
+  }
+  if environment_value("DISPLAY", storage[..]).len > 0 {
+    if tui_clipboard_run_set("xclip", ["xclip", "-i", "-selection", "clipboard"], bytes) { return }
+    if tui_clipboard_run_set("xsel", ["xsel", "-ib"], bytes) { return }
+  }
+  _ = tui_clipboard_run_set("pbcopy", ["pbcopy"], bytes)
+}
+// OSC 52 copies to the terminal's clipboard; DNA also syncs OS clipboard tools
+// when available and keeps an in-memory fallback copy.
 pub fn tui_clipboard_set(text: *const u8, length: usize) {
   if tui_state().state.clipboard != nil {
     heap_free(tui_state().state.clipboard)
@@ -351,7 +509,7 @@ pub fn tui_clipboard_set(text: *const u8, length: usize) {
   tui_state().state.clipboard = heap_alloc(length + 1)
   if tui_state().state.clipboard != nil {
     copy := raw_bytes_from_raw(tui_state().state.clipboard, length + 1)
-    if length > 0 {
+    if length > 0 && text != nil {
       _ = native_span_copy(&copy[0], text, length, length + 1)
     }
     copy[length] = 0
@@ -359,35 +517,44 @@ pub fn tui_clipboard_set(text: *const u8, length: usize) {
   alphabet: []const u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
   tui_state().output_used = 0
   emit("\x1b]52;c;")
-  bytes := raw_const_slice(text, length)
+  bytes: []const u8 = ""
+  if length > 0 && text != nil {
+    bytes = raw_const_slice(text, length)
+  }
   at: usize = 0
-  for at < length {
+  for at < bytes.len {
     a := #cast(u32, bytes[at])
     b: u32 = 0
     ch: u32 = 0
-    if at + 1 < length {
+    if at + 1 < bytes.len {
       b = bytes[at + 1]
     }
-    if at + 2 < length {
+    if at + 2 < bytes.len {
       ch = bytes[at + 2]
     }
     group := (a << 16) | (b << 8) | ch
     quad: [4]u8 = [alphabet[(group >> 18) & 63], alphabet[(group >> 12) & 63], alphabet[(group >> 6) & 63], alphabet[group & 63]]
-    if at + 1 >= length {
+    if at + 1 >= bytes.len {
       quad[2] = '='
     }
-    if at + 2 >= length {
+    if at + 2 >= bytes.len {
       quad[3] = '='
     }
     emit(quad[..])
     at += 3
   }
   emit("\x07")
-  tty_write(&tui_state().output[0], tui_state().output_used)
-  tui_state().output_used = 0
+  if tui_state().output_used > 0 {
+    tty_write(&tui_state().output[0], tui_state().output_used)
+    tui_state().output_used = 0
+  }
+  tui_clipboard_os_set(bytes)
 }
-// A heap copy, released through the platform free function.
+// A heap copy, released through the platform free function. Reads external OS
+// clipboard tools first (Wayland/X11/macOS) and falls back to the in-memory copy.
 pub fn tui_clipboard_get() *const u8 {
+  external := tui_clipboard_os_get()
+  if external != nil { return external }
   length: usize = 0
   if tui_state().state.clipboard != nil {
     length = string_length(raw_const_as<u8>(tui_state().state.clipboard))

@@ -1,20 +1,23 @@
 # DNA experimental prerelease
 
 This preview is intended for early testing. It is not a claim of daily-driver
-reliability or compatibility with every Linux distribution.
+reliability or compatibility with every desktop environment.
 
 ## Known limitations
 
-- The packaged target is Linux x86-64. Check `build-info.json` for the required
-  glibc version. Since preview 18 the package is built on Ubuntu 24.04 and
-  needs glibc 2.38; it is checked in clean Ubuntu 24.04, Debian 13 and Fedora
-  40 containers (`tests/package_distros.py`). Display/graphics-driver libraries and a monospace font are
-  supplied by the host. Other operating systems are not covered by this build.
+- Published release bundles cover Linux x86-64, macOS ARM64, and Windows x64.
+  On Linux, check `build-info.json` for the required glibc version (glibc 2.38
+  since preview 18, built on Ubuntu 24.04 and checked in clean Ubuntu 24.04,
+  Debian 13 and Fedora 40 containers via `tests/package_distros.py`).
+  Display/graphics-driver libraries and a monospace font are supplied by the
+  host. Full Windows ARM64 bundles await an ARM64 MSYS2 dependency toolchain.
 - Language servers are separate installations. Dyn semantic completion can take
   hundreds of milliseconds in large projects. DNA shows matching file words
   first and filters cached results locally; these plain-word suggestions do not
   include the signatures or snippets supplied later by the server.
-- Completion reserves eight rows, clipped to the pane; unused rows remain empty.
+- Completion shows up to eight visible rows (shrinking cleanly as results
+  narrow) and displays LSP item documentation beside the list when space
+  permits.
 - Buffers grow as needed; limits include 8 views and 268,435,455 text bytes per buffer.
   Sessions above 16 slots use format 3, which older DNA releases cannot read.
   Formats 1 and 2 remain readable; keep a separate session file for rollback.
@@ -23,18 +26,20 @@ reliability or compatibility with every Linux distribution.
   display, and terminal combinations need broader real-world coverage.
 - Recovery is asynchronous. A crash may lose edits newer than the last completed
   recovery snapshot. It does not replace explicit saves or backups.
-- Opening a nonexistent file from the command line reports an error. File
-  symlinks are rejected by the file loader; directory symlinks are supported.
+- Opening a nonexistent file in an existing directory from the command line or
+  `:e` opens a named empty buffer (missing parent directories still report an
+  error). File and directory symlinks follow to their targets and preserve the
+  symlink on save.
 - On Linux kernels with Landlock (5.13+; TCP blocking on 6.7+), plugin processes
   are confined with `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE = 0`, and read-only
   filesystem access limited to their installation directory and system runtime
   paths. macOS Seatbelt and Windows AppContainer plugin sandboxes are not yet
   implemented.
 
-## macOS and Windows release status
+## Platform release status
 
-Linux x86-64 remains the only published release archive today, though the native
-platform boundary for macOS and Windows is now implemented and exercised in CI:
+Relocatable release bundles are published for Linux x86-64, macOS ARM64, and
+Windows x64, backed by native platform implementations and CI qualification:
 
 - **Native boundary implemented:** platform-specific implementations exist for
   event readiness (`notify_{macos,windows}.dyn`), file watching
@@ -47,38 +52,35 @@ platform boundary for macOS and Windows is now implemented and exercised in CI:
   (`install_{macos,windows}.dyn`, `loader_windows.dyn`). `just check-targets`
   type-checks all 12 Linux/macOS/Windows x64 and ARM64 target variants.
 - **Native CI qualification (`.github/workflows/native-ports.yml`):**
-  - **macOS ARM64 (`macos-15`):** builds and exercises the full native Cocoa
+  - **Linux x86-64:** builds, tests, and packages relocatable ELF archives
+    (`scripts/package.py`) checked across Ubuntu, Debian, and Fedora containers.
+  - **macOS ARM64 (`macos-15`):** builds, exercises the full native Cocoa
     editor (`tests/native_macos.py`), desktop adapters, and APFS/clone/host
-    suites.
+    suites, and packages relocatable Mach-O (`@rpath`) bundles
+    (`scripts/package_macos.py`).
   - **Windows x86-64 (`windows-2022`):** qualifies native Windows I/O, process,
     readiness, ConPTY, console, directory notifications, recovery, module
-    loading, and installer/grammar/LSP workflows, and builds and exercises the
-    full native Win32 editor (`tests/native_windows.py`).
+    loading, and installer/grammar/LSP workflows, builds and exercises the full
+    native Win32 editor (`tests/native_windows.py`), and packages relocatable
+    PE/DLL bundles (`scripts/package_windows.py`).
   - **Windows ARM64 (`windows-11-arm`):** runs the native ARM64 qualification
-    programs (`tests/windows_arm64.py`); the full editor build on Windows ARM64
-    still awaits an ARM64 MSYS2 dependency toolchain.
-
-What remains before publishing official macOS and Windows release archives:
-
-- **Relocatable release packaging:** `scripts/deps.py` and `scripts/package.py`
-  currently produce Linux ELF archives. Publishing macOS and Windows releases
-  requires relocatable Mach-O (`.dylib` / `@rpath`) and PE/DLL bundles, plus
-  relocation tests of the extracted archives in clean environments.
-- **Full GUI + TUI release qualification:** published macOS and Windows builds
-  must qualify both GUI and TUI frontends (editing, save/recovery, language
-  management, and shutdown) on clean runners before release assets are published.
+    programs (`tests/windows_arm64.py`); the full editor build and release
+    bundle on Windows ARM64 still await an ARM64 MSYS2 dependency toolchain.
 
 ## Launch
 
 ```
 ./dna --version
 ./dna path/to/file.dyn
+./dna path/to/file.dyn:42 other.dyn
 ./dna path/to/project
 ./dna --tui path/to/project
 ```
 
-Directory launches set the project directory and open the configured explorer.
-Quote paths containing spaces; use `--` before a path that matches an option.
+Multiple file arguments open each file in its own buffer (focusing the first)
+and support `:LINE` and `:LINE:COL` suffixes. Directory launches set the project
+directory and open the configured explorer. Quote paths containing spaces; use
+`--` before a path that matches an option.
 
 ## Validation — October 5, 2026
 

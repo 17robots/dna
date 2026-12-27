@@ -1,3 +1,20 @@
+# DNA 0.1.0-preview.59
+
+Experimental preview built with the published Dyn **0.1.0-preview.95** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.59`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 58
+
+- **TUI OS clipboard (`src/platform/tui_io.dyn`, `tests/tui_clipboard.py`):** integrated OS clipboard copy/paste support in the terminal frontend.
+- **GUI italic/bold typography (`src/text/text.dyn`, `src/text/native.dyn`, `src/syntax.dyn`, `src/preview_syntax.dyn`, `docs/themes.md`):** added italic and bold font style rendering across syntax and preview highlighting.
+- **Completion documentation & `kit v0.11.14` (`src/completion_view.dyn`, `src/lsp_results.dyn`, `dyn.dcf`, `dyn.lock`, `deps/kit`):** surfaced LSP completion documentation in the completion popup and upgraded `kit` to `v0.11.14`.
+
+## Verification
+
+- `just fmt-check`, `dyn vet src`, `just check-targets`, and `just test`: pass with Dyn `0.1.0-preview.95`.
+
 # DNA 0.1.0-preview.58
 
 Experimental preview built with the published Dyn **0.1.0-preview.95** compiler,

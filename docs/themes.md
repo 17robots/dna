@@ -43,8 +43,8 @@ validation. Full-line comments are supported.
 
 `italic = "comment keyword"` lists the syntax roles drawn in italics (any of
 `comment`, `string`, `keyword`, `function`, `type`, `constant`; default
-`comment`, `""` for none). The terminal frontend draws them with the
-terminal's italics; windows render with one font face and keep them upright.
+`comment`, `""` for none). The terminal frontend draws them with SGR 3 italics,
+and native windows render them with a baseline-anchored synthetic oblique slant.
 
 Use `:theme /path/to/my-theme.dcf` to apply or reload it without restarting.
 `:theme` with no argument displays the selected built-in name or custom file path.
