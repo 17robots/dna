@@ -308,6 +308,20 @@ fn plugin_start_pending(app: *App) {
   _ = plugin_send(process_handle, &greeting[0], greeting.len)
   app.prompt_state.panel = .None
 }
+struct PluginCommandRequest {
+  kind: str #meta(json.Name{ text: "type" }),
+  name: str,
+  buffer: usize,
+  revision: u64,
+}
+struct PluginCommandTextRequest {
+  kind: str #meta(json.Name{ text: "type" }),
+  name: str,
+  buffer: usize,
+  revision: u64,
+  text: str,
+}
+
 fn plugin_run_command(app: *App, command_index: usize) {
   if command_index >= app.plugin_state.command_count || app.plugin_state.commands[command_index].length == 0 {
     return
@@ -326,26 +340,35 @@ fn plugin_run_command(app: *App, command_index: usize) {
     return
   }
   region {
-    message := #alloc([]u8, 524288)
-    escaped := #alloc([]u8, 524288)
-    used: usize = 0
-    add_text(message, &used, "{\"type\":\"command\",\"name\":")
-    add_text(message, &used, lsp_json_string(escaped, command.name[..command.length]))
-    add_text(message, &used, ",\"buffer\":")
-    add_number(message, &used, app.documents.active)
-    add_text(message, &used, ",\"revision\":")
-    add_number(message, &used, #cast(usize, app.documents.current.revision))
+    payload: str
     if plugin.read {
-      encoded := lsp_json_string(escaped, buffer.all(app.documents.current))
-      if encoded.len == 0 {
+      req := PluginCommandTextRequest{
+        kind: "command",
+        name: #cast(str, command.name[..command.length]),
+        buffer: app.documents.active,
+        revision: app.documents.current.revision,
+        text: #cast(str, buffer.all(app.documents.current)),
+      }
+      payload = json.marshal(req) catch {
         notice(app, "Buffer contains control characters unsupported by plugin JSON encoding.")
         return
       }
-      add_text(message, &used, ",\"text\":")
-      add_text(message, &used, encoded)
+    } else {
+      req := PluginCommandRequest{
+        kind: "command",
+        name: #cast(str, command.name[..command.length]),
+        buffer: app.documents.active,
+        revision: app.documents.current.revision,
+      }
+      payload = json.marshal(req) catch {
+        plugin_stop(app, command.owner, "Plugin request encoding failed; disabled.")
+        return
+      }
     }
-    add_text(message, &used, "}\n")
-    if plugin_send(plugin.process, &message[0], used) == 0 {
+    framed := #alloc([]u8, payload.len + 1)
+    _ = slice.copy(framed[..payload.len], #cast([]const u8, payload))
+    framed[payload.len] = '\n'
+    if plugin_send(plugin.process, &framed[0], framed.len) == 0 {
       plugin_stop(app, command.owner, "Plugin request queue overflow; disabled.")
     } else {
       plugin.deadline = platform.ticks() + #cast(u64, app.config.plugin_timeout_ms)
@@ -560,14 +583,17 @@ fn plugin_apply_edit(app: *App) {
 fn plugin_event(app: *App, event: []const u8) {
   if app.plugin_state.slots.len == 0 { return }
   message: [256]u8
-  used: usize = 0
-  add_text(message[..], &used, "{\"type\":\"event\",\"name\":\"")
-  add_text(message[..], &used, event)
-  add_text(message[..], &used, "\",\"buffer\":")
-  add_number(message[..], &used, app.documents.active)
-  add_text(message[..], &used, ",\"revision\":")
-  add_number(message[..], &used, #cast(usize, app.documents.current.revision))
-  add_text(message[..], &used, "}\n")
+  w := json.writer(message[..message.len - 1])
+  json.value_of(&w, PluginCommandRequest{
+    kind: "event",
+    name: #cast(str, event),
+    buffer: app.documents.active,
+    revision: app.documents.current.revision,
+  })
+  written := json.finish(&w) catch { return }
+  used := written.len
+  message[used] = '\n'
+  used += 1
   for index in 0..app.plugin_state.slots.len {
     plugin := &app.plugin_state.slots[index]
     if plugin.process != nil && plugin.read {

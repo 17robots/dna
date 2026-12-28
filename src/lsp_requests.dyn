@@ -1,6 +1,29 @@
 // LSP request builders, diagnostics ingestion, response dispatch, and tick.
 use "./lsp"
 
+struct LspRpc<P> { jsonrpc: str, id: usize, method: str, params: P }
+struct LspTextDocId { uri: str }
+struct LspRange { start: lsp.Position, end: lsp.Position }
+struct LspWorkspaceSymbolParams { query: str }
+struct LspDocSymbolParams { textDocument: LspTextDocId }
+struct LspFormattingOptions { tabSize: usize, insertSpaces: bool }
+struct LspFormattingParams { textDocument: LspTextDocId, options: LspFormattingOptions }
+struct LspPositionParams { textDocument: LspTextDocId, position: lsp.Position }
+struct LspCompletionContext { triggerKind: usize }
+struct LspCompletionTriggerContext { triggerKind: usize, triggerCharacter: str }
+struct LspCompletionParams { textDocument: LspTextDocId, position: lsp.Position, context: LspCompletionContext }
+struct LspCompletionTriggerParams { textDocument: LspTextDocId, position: lsp.Position, context: LspCompletionTriggerContext }
+struct LspReferencesContext { includeDeclaration: bool }
+struct LspReferencesParams { textDocument: LspTextDocId, position: lsp.Position, context: LspReferencesContext }
+struct LspRenameParams { textDocument: LspTextDocId, position: lsp.Position, newName: str }
+
+fn lsp_send_rpc<P>(app: *App, index: usize, method: str, id: usize, params: P) bool {
+  region {
+    payload := json.marshal(LspRpc<P>{ jsonrpc: "2.0", id: id, method: method, params: params }) catch { return false }
+    return lsp_send(app, index, #cast([]const u8, payload))
+  }
+}
+
 fn lsp_position(out: []u8, used: *usize, position: lsp.Position) {
   add_text(out, used, "{\"line\":")
   add_number(out, used, position.line)
@@ -77,7 +100,7 @@ fn lsp_request(app: *App, kind: LspRequest, argument: []const u8) {
   if !app.view.insert {
     position = buffer.head(doc)
   }
-  method: []const u8 = "textDocument/completion"
+  method: str = "textDocument/completion"
   case kind {
     .Hover => { method = "textDocument/hover" }
     .Definition => { method = "textDocument/definition" }
@@ -91,6 +114,11 @@ fn lsp_request(app: *App, kind: LspRequest, argument: []const u8) {
     .DocumentSymbol => { method = "textDocument/documentSymbol" }
     .WorkspaceSymbol => { method = "workspace/symbol" }
     _ => {}
+  }
+  if kind == .Rename && argument.len == 0 {
+    app.lsp.pending = 0
+    notice(app, "Use :rename-symbol <new name>")
+    return
   }
   app.lsp.serial += 1
   if app.lsp.serial < 2 {
@@ -106,97 +134,112 @@ fn lsp_request(app: *App, kind: LspRequest, argument: []const u8) {
   app.lsp.position = position
   app.lsp.insert = app.view.insert
   app.lsp.deadline = platform.ticks() + #cast(u64, app.config.lsp_timeout_ms)
+  if kind == .WorkspaceSymbol {
+    _ = lsp_send_rpc(app, index, method, app.lsp.pending, LspWorkspaceSymbolParams{ query: #cast(str, argument) })
+    return
+  }
+  sent := false
   region {
-    message := #alloc([]u8, 65536)
-    escaped := #alloc([]u8, 32768)
-    used: usize = 0
-    lsp_header(message, &used, method, app.lsp.pending)
-    if kind == .WorkspaceSymbol {
-      add_text(message, &used, "{\"query\":")
-      add_text(message, &used, lsp_json_string(escaped, argument))
-      add_text(message, &used, "}}")
-      _ = lsp_send(app, index, message[..used])
-      return
-    }
-    add_text(message[..], &used, "{\"textDocument\":{\"uri\":")
-    lsp_document_uri(message[..], &used, files.name(app.documents.file))
-    if kind == .DocumentSymbol {
-      add_text(message[..], &used, "}}}")
-      if !lsp_send(app, index, message[..used]) { return }
-      app.prompt_state.panel = .None
-      lsp_note(app, "Language request pending…")
-      return
-    }
-    add_text(message[..], &used, "},")
-    if kind == .Formatting {
-      add_text(message[..], &used, "\"options\":{\"tabSize\":")
-      add_number(message[..], &used, indent_width(app))
-      add_text(message[..], &used, ",\"insertSpaces\":")
-      if use_tabs(app) {
-        add_text(message[..], &used, "false}")
-      } else {
-        add_text(message[..], &used, "true}")
-      }
-    } else if kind == .CodeAction {
-      start_pos := lsp_document_position(doc, buffer.start(doc))
-      end_pos := lsp_document_position(doc, buffer.end(doc))
-      add_text(message[..], &used, "\"range\":{\"start\":")
-      lsp_position(message[..], &used, start_pos)
-      add_text(message[..], &used, ",\"end\":")
-      lsp_position(message[..], &used, end_pos)
-      add_text(message[..], &used, "},\"context\":{\"diagnostics\":[")
-      slot_diags := &app.documents.slots[app.documents.active].diagnostics
-      if slot_diags.revision == doc.revision {
-        sent_diags: usize = 0
-        for d_index in 0..slot_diags.count {
-          d := &slot_diags.items[d_index]
-          raw := slot_diags.raw[d_index]
-          if raw.len == 0 { continue }
-          // Include diagnostics overlapping the selection (or on the cursor line when collapsed).
-          overlaps := !(d.end_line < start_pos.line || d.line > end_pos.line)
-          if overlaps && start_pos.line == end_pos.line && start_pos.character < end_pos.character {
-            if (d.end_line == start_pos.line && d.end_character < start_pos.character) || (d.line == end_pos.line && d.character > end_pos.character) {
-              overlaps = false
-            }
-          }
-          if overlaps && used + raw.len + 256 < message.len {
-            if sent_diags > 0 {
-              add_text(message[..], &used, ",")
-            }
-            add_text(message[..], &used, raw)
-            sent_diags += 1
-          }
-        }
-      }
-      add_text(message[..], &used, "],\"triggerKind\":1}")
-    } else {
-      add_text(message[..], &used, "\"position\":")
-      lsp_position(message[..], &used, lsp_document_position(doc, position))
-    }
-    if kind == .Completion {
-      if argument.len != 0 {
-        add_text(message[..], &used, ",\"context\":{\"triggerKind\":2,\"triggerCharacter\":")
-        add_text(message[..], &used, lsp_json_string(escaped[..], argument))
-        add_text(message[..], &used, "}")
-      } else {
-        add_text(message[..], &used, ",\"context\":{\"triggerKind\":1}")
-      }
-    }
-    if kind == .References {
-      add_text(message[..], &used, ",\"context\":{\"includeDeclaration\":true}")
-    }
-    if kind == .Rename {
-      if argument.len == 0 {
-        app.lsp.pending = 0
-        notice(app, "Use :rename-symbol <new name>")
+    uri_buf := #alloc([]u8, 12288)
+    doc_id := LspTextDocId{ uri: #cast(str, lsp.uri(files.name(app.documents.file), uri_buf)) }
+    case kind {
+      .DocumentSymbol => {
+        sent = lsp_send_rpc(app, index, method, app.lsp.pending, LspDocSymbolParams{ textDocument: doc_id })
+        if !sent { return }
+        app.prompt_state.panel = .None
+        lsp_note(app, "Language request pending…")
         return
       }
-      add_text(message[..], &used, ",\"newName\":")
-      add_text(message[..], &used, lsp_json_string(escaped[..], argument))
+      .Formatting => {
+        sent = lsp_send_rpc(app, index, method, app.lsp.pending, LspFormattingParams{
+          textDocument: doc_id,
+          options: .{ tabSize: indent_width(app), insertSpaces: !use_tabs(app) },
+        })
+      }
+      .CodeAction => {
+        start_pos := lsp_document_position(doc, buffer.start(doc))
+        end_pos := lsp_document_position(doc, buffer.end(doc))
+        message := #alloc([]u8, 65536)
+        w := json.writer(message)
+        json.object_begin(&w)
+        json.field(&w, "jsonrpc", "2.0")
+        json.field(&w, "id", app.lsp.pending)
+        json.field(&w, "method", method)
+        json.key(&w, "params")
+        json.object_begin(&w)
+        json.key(&w, "textDocument")
+        json.value_of(&w, doc_id)
+        json.key(&w, "range")
+        json.value_of(&w, LspRange{ start: start_pos, end: end_pos })
+        json.key(&w, "context")
+        json.object_begin(&w)
+        json.key(&w, "diagnostics")
+        json.array_begin(&w)
+        slot_diags := &app.documents.slots[app.documents.active].diagnostics
+        if slot_diags.revision == doc.revision {
+          for d_index in 0..slot_diags.count {
+            d := &slot_diags.items[d_index]
+            raw := slot_diags.raw[d_index]
+            if raw.len == 0 { continue }
+            // Include diagnostics overlapping the selection (or on the cursor line when collapsed).
+            overlaps := !(d.end_line < start_pos.line || d.line > end_pos.line)
+            if overlaps && start_pos.line == end_pos.line && start_pos.character < end_pos.character {
+              if (d.end_line == start_pos.line && d.end_character < start_pos.character) || (d.line == end_pos.line && d.character > end_pos.character) {
+                overlaps = false
+              }
+            }
+            if overlaps && w.buffer.length + raw.len + 256 < message.len {
+              json.raw(&w, #cast(str, raw))
+            }
+          }
+        }
+        json.array_end(&w)
+        json.field(&w, "triggerKind", 1)
+        json.object_end(&w)
+        json.object_end(&w)
+        json.object_end(&w)
+        encoded := json.finish(&w) catch { return }
+        sent = lsp_send(app, index, #cast([]const u8, encoded))
+      }
+      .Completion => {
+        pos := lsp_document_position(doc, position)
+        if argument.len != 0 {
+          sent = lsp_send_rpc(app, index, method, app.lsp.pending, LspCompletionTriggerParams{
+            textDocument: doc_id,
+            position: pos,
+            context: .{ triggerKind: 2, triggerCharacter: #cast(str, argument) },
+          })
+        } else {
+          sent = lsp_send_rpc(app, index, method, app.lsp.pending, LspCompletionParams{
+            textDocument: doc_id,
+            position: pos,
+            context: .{ triggerKind: 1 },
+          })
+        }
+      }
+      .References => {
+        sent = lsp_send_rpc(app, index, method, app.lsp.pending, LspReferencesParams{
+          textDocument: doc_id,
+          position: lsp_document_position(doc, position),
+          context: .{ includeDeclaration: true },
+        })
+      }
+      .Rename => {
+        sent = lsp_send_rpc(app, index, method, app.lsp.pending, LspRenameParams{
+          textDocument: doc_id,
+          position: lsp_document_position(doc, position),
+          newName: #cast(str, argument),
+        })
+      }
+      _ => {
+        sent = lsp_send_rpc(app, index, method, app.lsp.pending, LspPositionParams{
+          textDocument: doc_id,
+          position: lsp_document_position(doc, position),
+        })
+      }
     }
-    add_text(message[..], &used, "}}")
-    if !lsp_send(app, index, message[..used]) { return }
   }
+  if !sent { return }
   // Keep locally filtered completions visible while their replacement arrives.
   // Closing here also restarts the popup animation on every typing pause.
   if kind != .Completion || !completion_visible(app) {
