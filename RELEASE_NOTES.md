@@ -1,3 +1,20 @@
+# DNA 0.1.0-preview.61
+
+Experimental preview built with the published Dyn **0.1.0-preview.97** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.61`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 60
+
+- **Dyn 0.1.0-preview.97 & `kit v0.11.15` upgrade:**
+  - Updated pinned Dyn SDK to `0.1.0-preview.97` (`mise.toml`, `.github/workflows/site.yml`) and `kit` to `v0.11.15` (`dyn.dcf`, `dyn.lock`).
+  - Ported option reflection, status/notice formatting, and LSP/plugin JSON serialization to `0.1.0-preview.97` reflection, `core/fmt`, and `core/encoding/json`, and applied `dyn fix --vet`.
+
+## Verification
+
+- `just fmt-check`, `dyn vet src`, `just check-targets` (all 12 targets), and `just test`: pass with Dyn `0.1.0-preview.97`.
+
 # DNA 0.1.0-preview.60
 
 Experimental preview built with the published Dyn **0.1.0-preview.95** compiler,
