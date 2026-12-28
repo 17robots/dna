@@ -22,7 +22,7 @@ def run(binary, keymap, root, name, text, steps, extra=()):
     for other, content in extra:
         (root/other).write_text(content)
     config = root/f'{keymap}.toml'
-    config.write_text(f'reduced_motion = true\n[modules]\nkeymap = "{keymap}"\n')
+    config.write_text(f'reduced_motion = true\ntrim_trailing_whitespace = false\n[modules]\nkeymap = "{keymap}"\n')
     env = dict(os.environ, DNA_CONFIG=str(config), DNA_DEFAULT_SERVERS='0', DNA_RECOVERY='0',
                HOME=str(root), XDG_CONFIG_HOME=str(root/'config'), XDG_STATE_HOME=str(root/'state'),
                TERM='xterm-256color', LD_LIBRARY_PATH=str(ROOT/'build/deps/install/lib'))

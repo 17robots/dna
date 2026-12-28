@@ -1,0 +1,663 @@
+// Comprehensive tests for the 5 Day-1 UX, keyboard, mouse, and onboarding improvements:
+// 1. First-launch empty-buffer welcome overlay & status-line hint
+// 2. Clickable [+syntax] / [+LSP] status badges & one-time install hints
+// 3. macOS ModSuper (Cmd) bindings + Helix/VS Code landmines (gc, Ctrl-c, Ctrl-x, Ctrl-S)
+// 4. Horizontal trackpad scroll (wheel.x), middle-click tab close, right-click LSP context menu
+// 5. Out-of-the-box defaults, buffer_bar = auto|true|false, live :settings toggles
+
+fn day1_ux_smoke(app: *App, typography: *Typography, renderer: rawptr, window: rawptr) {
+  saved_vim := app.config.vim_keys
+  saved_wrap := app.config.soft_wrap
+  saved_bar := app.config.buffer_bar
+  saved_auto_pairs := app.config.auto_pairs
+  saved_syntax := app.config.syntax_enabled
+  saved_mouse := app.config.mouse_enabled
+  defer {
+    app.config.vim_keys = saved_vim
+    app.config.soft_wrap = saved_wrap
+    app.config.buffer_bar = saved_bar
+    app.config.auto_pairs = saved_auto_pairs
+    app.config.syntax_enabled = saved_syntax
+    app.config.mouse_enabled = saved_mouse
+    app.prompt_state.panel = .None
+    app.resource_state.kind = .None
+    app.context_menu.open = false
+    app.view.insert = false
+    app.view.extend = false
+    app.view.scroll_x = 0.0
+    app.view.scroll_x_free = false
+    app.status_message.length = 0
+  }
+
+  app.config.vim_keys = false
+  app.config.mouse_enabled = true
+  app.prompt_state.panel = .None
+  app.view.insert = false
+  app.view.extend = false
+
+  // --- 1. Welcome overlay trigger & click actions ---
+  doc := app.documents.current
+  _ = buffer.load(doc, "")
+  app.documents.file.length = 0
+  if app.documents.count == 1 {
+    if !welcome_overlay_visible(app) {
+      #panic("welcome overlay should show on empty unnamed single buffer")
+    }
+    // Draw with welcome overlay visible and verify clickable boxes exist.
+    draw(renderer, window, app, typography)
+    welcome_root := ui_make_lookup(&app.ui, ui_hash(0, "welcome"))
+    if welcome_root == 0 {
+      #panic("welcome overlay did not draw")
+    }
+    // Entering insert mode hides welcome overlay immediately.
+    app.view.insert = true
+    if welcome_overlay_visible(app) {
+      #panic("welcome overlay must hide in insert mode")
+    }
+    app.view.insert = false
+    // Typing / non-empty content hides welcome overlay.
+    _ = buffer.load(doc, "x")
+    if welcome_overlay_visible(app) {
+      #panic("welcome overlay must hide when buffer is non-empty")
+    }
+    _ = buffer.load(doc, "")
+    // Opening a named buffer hides welcome overlay.
+    app.documents.file.length = copy_text(app.documents.file.path[..], "named.txt")
+    if welcome_overlay_visible(app) {
+      #panic("welcome overlay must hide for named buffer")
+    }
+    app.documents.file.length = 0
+    // Clicking welcome actions triggers the expected panels.
+    welcome_overlay_click(app, typography, 3)
+    if app.prompt_state.panel != .Commands {
+      #panic("welcome click command palette")
+    }
+    app.prompt_state.panel = .None
+    welcome_overlay_click(app, typography, 4)
+    if app.prompt_state.panel != .Leader {
+      #panic("welcome click leader menu")
+    }
+    app.prompt_state.panel = .None
+    welcome_overlay_click(app, typography, 5)
+    if app.documents.count != 2 || app.documents.current.length == 0 {
+      #panic("welcome click help")
+    }
+    close_clean(app)
+    doc = app.documents.current
+    app.prompt_state.panel = .None
+  }
+
+  // --- 2. Status-line [+syntax] / [+LSP] / LSP / LSP... badges & one-time hint ---
+  {
+    slot := app.documents.slots[app.documents.active]
+    saved_ft_len := slot.filetype_length
+    saved_ft: [65]u8
+    _ = copy_text(saved_ft[..], slot.filetype[..saved_ft_len])
+    saved_hinted := app.syntax_state.hinted_count
+    saved_failed := app.lsp.failed
+    defer {
+      slot_syntax_release(slot)
+      slot.filetype_length = copy_text(slot.filetype[..], saved_ft[..saved_ft_len])
+      app.syntax_state.hinted_count = saved_hinted
+      app.lsp.failed = saved_failed
+      app.status_message.length = 0
+    }
+    app.config.syntax_enabled = true
+    app.lsp.failed = false
+    app.status_message.length = 0
+    app.syntax_state.hinted_count = 0
+    slot_syntax_release(slot)
+    slot.filetype_length = copy_text(slot.filetype[..], "python")
+    syntax_check_install_hints(app, slot)
+    if !slot.lsp_installable || lsp_status_badge(app, slot) != .Install {
+      #panic("python managed LSP badge should be Install")
+    }
+    // If registry is reachable in this environment, syntax_installable & one-time hint trigger.
+    if syntax_registry_has(app, "python") {
+      if !slot.syntax_installable {
+        #panic("missing python grammar should set syntax_installable")
+      }
+      if !fuzzy.substring_match(#cast(str, status_message_text(app)), "No syntax grammar for python") {
+        #panic("missing grammar should emit one-time status hint")
+      }
+      app.status_message.length = 0
+      syntax_check_install_hints(app, slot)
+      if app.status_message.length != 0 {
+        #panic("missing grammar hint must only show once per language")
+      }
+    }
+    // Simulated starting / ready server updates LSP status badge.
+    saved_proc := app.lsp.servers[0].process
+    saved_ready := app.lsp.servers[0].ready
+    saved_lang_len := app.lsp.servers[0].length
+    saved_lang: [65]u8
+    _ = copy_text(saved_lang[..], app.lsp.servers[0].language[..saved_lang_len])
+    app.lsp.servers[0].process = smoke_sentinel_ptr()
+    app.lsp.servers[0].length = copy_text(app.lsp.servers[0].language[..], "python")
+    app.lsp.servers[0].ready = false
+    if lsp_status_badge(app, slot) != .Starting {
+      #panic("starting server badge should be Starting")
+    }
+    app.lsp.servers[0].ready = true
+    if lsp_status_badge(app, slot) != .Ready {
+      #panic("ready server badge should be Ready")
+    }
+    app.lsp.servers[0].process = saved_proc
+    app.lsp.servers[0].ready = saved_ready
+    app.lsp.servers[0].length = copy_text(app.lsp.servers[0].language[..], saved_lang[..saved_lang_len])
+  }
+
+  // --- 3. ModSuper (Cmd) handling + Helix/VS Code shortcut landmines ---
+  _ = buffer.load(doc, "hello world\n")
+  buffer.move_to(doc, 0, false)
+  buffer.select_current(doc)
+  // Unbound Cmd+D and Cmd+C/X leak check: Cmd+D must NEVER delete in Helix or Vim!
+  key_input(app, typography, KeyD, ModSuper)
+  if !buffer.equal(buffer.all(doc), "hello world\n") || app.view.insert {
+    #panic("unbound ModSuper+D leaked into Helix normal mode")
+  }
+  app.config.vim_keys = true
+  vim_reset(app)
+  key_input(app, typography, KeyD, ModSuper)
+  key_input(app, typography, KeyI, ModSuper)
+  if !buffer.equal(buffer.all(doc), "hello world\n") || app.view.insert || vim_state(app).operator != 0 {
+    #panic("unbound ModSuper leaked into Vim normal mode")
+  }
+  app.config.vim_keys = false
+  // Cmd+P opens file picker; Cmd+Shift+P opens command palette; Cmd+F opens search.
+  key_input(app, typography, KeyP, ModSuper)
+  if app.prompt_state.panel != .Open {
+    #panic("Cmd+P did not open file picker")
+  }
+  app.prompt_state.panel = .None
+  key_input(app, typography, KeyP, ModSuper | ModShift)
+  if app.prompt_state.panel != .Commands {
+    #panic("Cmd+Shift+P did not open command palette")
+  }
+  app.prompt_state.panel = .None
+  key_input(app, typography, KeyF, ModSuper)
+  if app.prompt_state.panel != .Search {
+    #panic("Cmd+F did not open search")
+  }
+  app.prompt_state.panel = .None
+  // Cmd+X cuts selection, Cmd+Z undoes, Cmd+Shift+Z redoes.
+  doc.anchor = 0
+  doc.cursor = 5
+  key_input(app, typography, KeyX, ModSuper)
+  if !buffer.equal(buffer.all(doc), " world\n") {
+    #panic("Cmd+X did not cut selection")
+  }
+  key_input(app, typography, KeyZ, ModSuper)
+  if !buffer.equal(buffer.all(doc), "hello world\n") {
+    #panic("Cmd+Z did not undo")
+  }
+  key_input(app, typography, KeyZ, ModSuper | ModShift)
+  if !buffer.equal(buffer.all(doc), " world\n") {
+    #panic("Cmd+Shift+Z did not redo")
+  }
+
+  // Helix Ctrl-x decrements numbers instead of closing the buffer!
+  buffers_before := app.documents.count
+  _ = buffer.load(doc, "count = 42\n")
+  buffer.move_to(doc, 8, false)
+  buffer.select_current(doc)
+  key_input(app, typography, KeyX, ModCtrl)
+  if app.documents.count != buffers_before || !buffer.equal(buffer.all(doc), "count = 41\n") {
+    #panic("Helix Ctrl-x must decrement number and not close buffer")
+  }
+  // Count prefix + Ctrl-x in Helix mode.
+  key_input(app, typography, Key5, 0)
+  key_input(app, typography, KeyX, ModCtrl)
+  if !buffer.equal(buffer.all(doc), "count = 36\n") {
+    #panic("Helix 5 Ctrl-x decrement")
+  }
+
+  // gc toggles comment in Helix normal/select and Vim normal/visual + Ctrl-c in Helix normal.
+  {
+    slot := app.documents.slots[app.documents.active]
+    saved_ft_len := slot.filetype_length
+    saved_ft: [65]u8
+    _ = copy_text(saved_ft[..], slot.filetype[..saved_ft_len])
+    defer {
+      slot.filetype_length = copy_text(slot.filetype[..], saved_ft[..saved_ft_len])
+    }
+    slot.filetype_length = copy_text(slot.filetype[..], "dyn")
+    _ = buffer.load(doc, "a := 1\nb := 2\n")
+    buffer.move_to(doc, 0, false)
+    buffer.select_current(doc)
+    // Helix gc comments current line.
+    key_input(app, typography, KeyG, 0)
+    key_input(app, typography, KeyC, 0)
+    if !buffer.equal(buffer.all(doc), "\x2f/ a := 1\nb := 2\n") {
+      #panic("Helix gc did not comment line")
+    }
+    // Helix Ctrl-c uncomments current line.
+    key_input(app, typography, KeyC, ModCtrl)
+    if !buffer.equal(buffer.all(doc), "a := 1\nb := 2\n") {
+      #panic("Helix Ctrl-c did not uncomment line")
+    }
+    // Vim gc in normal mode and visual-line mode.
+    app.config.vim_keys = true
+    vim_reset(app)
+    buffer.move_to(doc, 0, false)
+    buffer.select_current(doc)
+    key_input(app, typography, KeyG, 0)
+    key_input(app, typography, KeyC, 0)
+    if !buffer.equal(buffer.all(doc), "\x2f/ a := 1\nb := 2\n") {
+      #panic("Vim normal gc did not comment line")
+    }
+    // Visual-line V j gc comments both lines (since second line isn't commented).
+    key_input(app, typography, KeyV, ModShift)
+    key_input(app, typography, KeyJ, 0)
+    key_input(app, typography, KeyG, 0)
+    key_input(app, typography, KeyC, 0)
+    if vim_visual(app) || !buffer.equal(buffer.all(doc), "\x2f/ \x2f/ a := 1\n\x2f/ b := 2\n") {
+      #panic("Vim visual gc did not comment both selected lines")
+    }
+    app.config.vim_keys = false
+  }
+
+  // Ctrl-S in insert mode saves (Write / SaveAs when unnamed) in both Helix and Vim!
+  _ = buffer.load(doc, "insert save test")
+  app.documents.file.length = 0
+  app.view.insert = true
+  key_input(app, typography, KeyS, ModCtrl)
+  if app.prompt_state.panel != .SaveAs {
+    #panic("Helix insert-mode Ctrl-S did not trigger Write/SaveAs")
+  }
+  app.prompt_state.panel = .None
+  app.config.vim_keys = true
+  vim_reset(app)
+  app.view.insert = true
+  key_input(app, typography, KeyS, ModCtrl)
+  if app.prompt_state.panel != .SaveAs {
+    #panic("Vim insert-mode Ctrl-S did not trigger Write/SaveAs")
+  }
+  app.prompt_state.panel = .None
+  app.view.insert = false
+  app.config.vim_keys = false
+
+  // --- 4. Horizontal trackpad scroll (wheel.x), middle-click tab close, right-click menu ---
+  _ = buffer.load(doc, "a very long line for horizontal trackpad scroll testing 0123456789abcdefghijklmnopqrstuvwxyz\n")
+  buffer.move_to(doc, 0, false)
+  app.config.soft_wrap = false
+  app.view.scroll_x = 0.0
+  wheel_ev := platform.Event{}
+  w := smoke_event_wheel(&wheel_ev)
+  w.kind = 1027
+  w.x = 2.0
+  w.y = 0.0
+  if !mouse_wheel(app, typography, &wheel_ev) || app.view.scroll_x <= 0.0 || !app.view.scroll_x_free {
+    #panic("horizontal wheel.x did not scroll right")
+  }
+  scrolled_x := app.view.scroll_x
+  // Drawing must NOT snap scroll_x back to 0 while caret hasn't moved.
+  draw(renderer, window, app, typography)
+  if app.view.scroll_x != scrolled_x {
+    #panic("draw_document snapped horizontal scroll back to caret")
+  }
+  // Scrolling left clamps at 0.0.
+  w.x = -10.0
+  _ = mouse_wheel(app, typography, &wheel_ev)
+  if app.view.scroll_x != 0.0 {
+    #panic("horizontal wheel.x did not clamp at 0")
+  }
+  // With soft_wrap on, horizontal scroll stays 0.
+  app.config.soft_wrap = true
+  w.x = 3.0
+  _ = mouse_wheel(app, typography, &wheel_ev)
+  if app.view.scroll_x != 0.0 {
+    #panic("horizontal wheel.x should not scroll when soft_wrap is enabled")
+  }
+  app.config.soft_wrap = false
+
+  // Middle-click tab close + buffer_bar = auto | true | false visibility.
+  {
+    original_slot := app.documents.active
+    if buffer_bar_visible_for(.Auto, 1, false) || !buffer_bar_visible_for(.Auto, 2, false) || buffer_bar_visible_for(.Auto, 2, true) {
+      #panic("buffer_bar = auto policy (GUI >1, TUI hidden)")
+    }
+    if !buffer_bar_visible_for(.True, 1, false) || !buffer_bar_visible_for(.True, 1, true) {
+      #panic("buffer_bar = true policy")
+    }
+    if buffer_bar_visible_for(.False, 2, false) || buffer_bar_visible_for(.False, 2, true) {
+      #panic("buffer_bar = false policy")
+    }
+    app.config.buffer_bar = .Auto
+    if app.documents.count == 1 && buffer_bar_visible(app) {
+      #panic("buffer_bar = auto should hide with 1 buffer")
+    }
+    app.config.buffer_bar = .True
+    if !buffer_bar_visible(app) {
+      #panic("buffer_bar = true should show with 1 buffer")
+    }
+    app.config.buffer_bar = .False
+    if buffer_bar_visible(app) {
+      #panic("buffer_bar = false should hide")
+    }
+    app.config.buffer_bar = .Auto
+    if !new_buffer(app) {
+      #panic("day1 second buffer")
+    }
+    second_slot := app.documents.active
+    if !platform.tui_active() && !buffer_bar_visible(app) {
+      #panic("buffer_bar = auto should show in GUI with >1 buffer")
+    }
+    // Draw buffer bar and middle-click the second tab to close it.
+    app.config.buffer_bar = .True
+    draw(renderer, window, app, typography)
+    bar_box := ui_make_lookup(&app.ui, ui_hash(0, "buffer_bar"))
+    if bar_box == 0 {
+      #panic("buffer_bar did not draw")
+    }
+    tab_box := ui_make_lookup(&app.ui, ui_hash_number(app.ui.boxes[bar_box].key, second_slot))
+    if tab_box == 0 {
+      #panic("second buffer tab did not draw")
+    }
+    tab_rect := app.ui.boxes[tab_box].rect
+    mid_ev := platform.Event{}
+    mb := smoke_event_button(&mid_ev)
+    mb.kind = 1025
+    mb.button = 2
+    mb.down = true
+    mb.clicks = 1
+    // mouse_event scales window coords by pixels/window; scale back so hit lands in tab_rect.
+    win_w: i32 = 1
+    win_h: i32 = 1
+    pix_w: i32 = 1
+    pix_h: i32 = 1
+    _ = platform.window_size(window, &win_w, &win_h)
+    _ = platform.size(renderer, &pix_w, &pix_h)
+    sx: f32 = #cast(f32, win_w) / #cast(f32, pix_w)
+    sy: f32 = #cast(f32, win_h) / #cast(f32, pix_h)
+    mb.x = (tab_rect.x + tab_rect.width * 0.5) * sx
+    mb.y = (tab_rect.y + tab_rect.height * 0.5) * sy
+    mouse_event(renderer, window, app, typography, &mid_ev, 1025)
+    if app.documents.slots[second_slot].document != nil || app.documents.active != original_slot {
+      #panic("middle-click on buffer_bar tab did not close buffer")
+    }
+  }
+
+  // Right-click LSP context menu state & keyboard/dismiss handling.
+  {
+    app.config.buffer_bar = .False
+    draw(renderer, window, app, typography)
+    pane_rect := app.view.panes[app.view.focused].rect
+    win_w: i32 = 1
+    win_h: i32 = 1
+    pix_w: i32 = 1
+    pix_h: i32 = 1
+    _ = platform.window_size(window, &win_w, &win_h)
+    _ = platform.size(renderer, &pix_w, &pix_h)
+    sx: f32 = #cast(f32, win_w) / #cast(f32, pix_w)
+    sy: f32 = #cast(f32, win_h) / #cast(f32, pix_h)
+    rc_ev := platform.Event{}
+    rb := smoke_event_button(&rc_ev)
+    rb.kind = 1025
+    rb.button = 3
+    rb.down = true
+    rb.clicks = 1
+    rb.x = (#cast(f32, pane_rect.x) + #cast(f32, pane_rect.width) * 0.5) * sx
+    rb.y = (#cast(f32, pane_rect.y) + #cast(f32, pane_rect.height) * 0.5) * sy
+    mouse_event(renderer, window, app, typography, &rc_ev, 1025)
+    if !app.context_menu.open {
+      #panic("right-click over document text did not open context menu")
+    }
+    draw(renderer, window, app, typography)
+    if ui_make_lookup(&app.ui, ui_hash(0, "context menu")) == 0 {
+      #panic("context menu frame did not draw")
+    }
+    key_input(app, typography, KeyDown, 0)
+    if app.context_menu.selected != 1 {
+      #panic("Down in context menu did not advance selection")
+    }
+    key_input(app, typography, KeyEscape, 0)
+    if app.context_menu.open {
+      #panic("Escape did not close context menu")
+    }
+    // Reopen and verify click outside dismisses cleanly.
+    context_menu_open(app, 200.0, 200.0)
+    draw(renderer, window, app, typography)
+    out_ev := platform.Event{}
+    ob := smoke_event_button(&out_ev)
+    ob.kind = 1025
+    ob.button = 1
+    ob.down = true
+    ob.clicks = 1
+    ob.x = 2.0
+    ob.y = 2.0
+    mouse_event(renderer, window, app, typography, &out_ev, 1025)
+    if app.context_menu.open {
+      #panic("click outside did not dismiss context menu")
+    }
+  }
+
+  // --- 5. Interactive :settings live toggles (Space and Enter on Flag & Choice rows) ---
+  {
+    resource_picker(app, .Settings)
+    text_input(app, "soft_wrap")
+    if app.completion.count == 0 || !buffer.equal(app.completion.entries[0].name[..app.completion.entries[0].length], "soft_wrap") {
+      #panic(":settings filter for soft_wrap")
+    }
+    before_wrap := app.config.soft_wrap
+    key_input(app, typography, KeySpace, 0)
+    if app.config.soft_wrap == before_wrap || app.prompt_state.panel != .Open || app.resource_state.kind != .Settings {
+      #panic(":settings Space did not live-toggle soft_wrap")
+    }
+    key_input(app, typography, KeyReturn, 0)
+    if app.config.soft_wrap != before_wrap || app.prompt_state.panel != .Open || app.resource_state.kind != .Settings {
+      #panic(":settings Enter did not live-toggle soft_wrap")
+    }
+    // Choice row cycling: buffer_bar (Auto -> True -> False -> Auto).
+    app.prompt_state.panel = .None
+    app.resource_state.kind = .None
+    app.config.buffer_bar = .Auto
+    resource_picker(app, .Settings)
+    text_input(app, "buffer_bar")
+    if app.completion.count == 0 || !buffer.equal(app.completion.entries[0].name[..app.completion.entries[0].length], "buffer_bar") {
+      #panic(":settings filter for buffer_bar")
+    }
+    key_input(app, typography, KeySpace, 0)
+    if app.config.buffer_bar != .True {
+      #panic(":settings Space did not cycle buffer_bar Auto->True")
+    }
+    key_input(app, typography, KeyReturn, 0)
+    if app.config.buffer_bar != .False {
+      #panic(":settings Enter did not cycle buffer_bar True->False")
+    }
+    key_input(app, typography, KeySpace, 0)
+    if app.config.buffer_bar != .Auto {
+      #panic(":settings Space did not cycle buffer_bar False->Auto")
+    }
+    app.prompt_state.panel = .None
+    app.resource_state.kind = .None
+  }
+
+  // --- 6. Wave 3D UX & DX checks ---
+  // 6a. Ctrl-x and Ctrl-q in Insert mode must NEVER close buffer or quit editor!
+  {
+    app.config.vim_keys = false
+    app.running = true
+    _ = buffer.load(doc, "typing text")
+    app.view.insert = true
+    count_before := app.documents.count
+    key_input(app, typography, KeyX, ModCtrl)
+    key_input(app, typography, KeyQ, ModCtrl)
+    if !app.running || app.documents.count != count_before || !app.view.insert {
+      #panic("Ctrl-x or Ctrl-q in insert mode must not close buffer or quit")
+    }
+    app.view.insert = false
+  }
+
+  // 6b. Space c toggles comments and NEVER closes buffer; Space x closes buffer!
+  {
+    slot := app.documents.slots[app.documents.active]
+    saved_ft_len := slot.filetype_length
+    saved_ft: [65]u8
+    _ = copy_text(saved_ft[..], slot.filetype[..saved_ft_len])
+    defer {
+      slot.filetype_length = copy_text(slot.filetype[..], saved_ft[..saved_ft_len])
+    }
+    if !new_buffer(app) {
+      #panic("wave3d second buffer")
+    }
+    second_doc := app.documents.current
+    second_slot := app.documents.slots[app.documents.active]
+    second_slot.filetype_length = copy_text(second_slot.filetype[..], "dyn")
+    _ = buffer.load(second_doc, "x := 1\n")
+    buffer.move_to(second_doc, 0, false)
+    buffer.select_current(second_doc)
+    count_before := app.documents.count
+    key_input(app, typography, KeySpace, 0)
+    key_input(app, typography, KeyC, 0)
+    if app.documents.count != count_before || !buffer.equal(buffer.all(second_doc), "\x2f/ x := 1\n") {
+      #panic("Space c must toggle comment and not close buffer")
+    }
+    // Uncomment back so buffer is clean, then Space x closes it.
+    key_input(app, typography, KeySpace, 0)
+    key_input(app, typography, KeyC, 0)
+    _ = buffer.load(second_doc, "x := 1\n")
+    key_input(app, typography, KeySpace, 0)
+    key_input(app, typography, KeyX, 0)
+    if app.documents.count != count_before - 1 {
+      #panic("Space x must close clean buffer")
+    }
+    doc = app.documents.current
+  }
+
+  // 6c. :help opens a read-only [help] buffer that resists edits cleanly.
+  {
+    help_open(app, false)
+    hslot := app.documents.slots[app.documents.active]
+    if !hslot.read_only || !buffer.equal(hslot.title[..hslot.title_length], "[help]") {
+      #panic(":help buffer must be named [help] and read-only")
+    }
+    before_len := hslot.document.length
+    key_input(app, typography, KeyI, 0)
+    key_input(app, typography, KeyD, 0)
+    if app.view.insert || hslot.document.length != before_len {
+      #panic("read-only [help] buffer allowed editing or insert mode")
+    }
+    close_clean(app)
+    doc = app.documents.current
+  }
+
+  // 6d. Routine confirmations use non-blocking status_note (not modal .Message).
+  {
+    app.prompt_state.panel = .None
+    keymap_command(app, "helix")
+    if app.prompt_state.panel == .Message || !fuzzy.substring_match(#cast(str, status_message_text(app)), "Keymap: helix") {
+      #panic(":keymap must use non-blocking status_note")
+    }
+    config_check(app)
+    if app.prompt_state.panel == .Message || !fuzzy.substring_match(#cast(str, status_message_text(app)), "Configuration OK") {
+      #panic(":config-check must use non-blocking status_note")
+    }
+    run_command(app, typography, .ProjectDirectory)
+    if app.prompt_state.panel == .Message || status_message_text(app).len == 0 {
+      #panic(":pwd must use non-blocking status_note")
+    }
+  }
+
+  // 6e. Windows drive-letter path recognition and language_root_absolute().
+  {
+    if !path_is_absolute("C:/Users/dev/.config/dna/languages") || !path_is_absolute("D:\\work\\repo") || !path_is_absolute("/usr/local") || path_is_absolute("relative/dir") {
+      #panic("path_is_absolute drive-letter check")
+    }
+    saved_lang_len := app.workspace.language_root_length
+    saved_lang: [4096]u8 = app.workspace.language_root
+    app.workspace.language_root_length = copy_text(app.workspace.language_root[..], "C:/Users/dev/.config/dna/languages")
+    language_root_absolute(app)
+    if !buffer.equal(app.workspace.language_root[..app.workspace.language_root_length], "C:/Users/dev/.config/dna/languages") {
+      #panic("language_root_absolute mangled Windows drive path")
+    }
+    app.workspace.language_root = saved_lang
+    app.workspace.language_root_length = saved_lang_len
+  }
+
+  // 6f. mise.toml trust deadlock fix (project with mise.toml and NO dna.dcf/dna.toml).
+  {
+    saved_proj := app.workspace.project
+    saved_proj_len := app.workspace.project_length
+    saved_cfg := app.configuration.path
+    saved_cfg_len := app.configuration.path_length
+    defer {
+      app.workspace.project = saved_proj
+      app.workspace.project_length = saved_proj_len
+      app.configuration.path = saved_cfg
+      app.configuration.path_length = saved_cfg_len
+      config_reload(app, typography, false)
+    }
+    // Reuse temp state directory from XDG_STATE_HOME to create a clean fixture dir.
+    state_env_buf: [4096]u8
+    state_dir := host.environment("XDG_STATE_HOME", state_env_buf[..]) catch state_env_buf[..0]
+    if state_dir.len > 0 {
+      mise_dir: [4096]u8
+      md_len := copy_text(mise_dir[..], state_dir)
+      add_text(mise_dir[..], &md_len, "/mise-only-repo")
+      if config_directories(&mise_dir[0]) != 0 {
+        mise_file: [4096]u8
+        mf_len := copy_text(mise_file[..], mise_dir[..md_len])
+        add_text(mise_file[..], &mf_len, "/mise.toml")
+        fs.write_all(#cast(str, mise_file[..mf_len]), "[tools.\"github:17robots/dyn\"]\nversion = \"0.1.0-preview.99\"\n") catch {
+          #panic("write mise.toml fixture")
+        }
+        app.workspace.project_length = copy_text(app.workspace.project[..], mise_dir[..md_len])
+        app.project_config.path_length = 0
+        app.project_config.trusted = false
+        app.project_config.mise_trusted = false
+        app.project_config.mise_hinted_length = 0
+        app.status_message.length = 0
+        if dyn_pinned_by_mise(app) {
+          #panic("untrusted mise.toml must not enable pinned dyn before :trust")
+        }
+        if !fuzzy.substring_match(#cast(str, status_message_text(app)), "Pinned Dyn toolchain in mise.toml") {
+          #panic("untrusted mise.toml must surface non-blocking trust hint")
+        }
+        app.prompt_state.panel = .None
+        trust_project(app, typography)
+        if app.prompt_state.panel == .Message || !app.project_config.mise_trusted || !dyn_pinned_by_mise(app) {
+          #panic(":trust must trust mise.toml directly without dna.dcf and enable pinned dyn")
+        }
+      }
+
+      // 6g. Missing font in config.dcf must NOT abort reload of theme/indent/ruler.
+      cfg_file: [4096]u8
+      cf_len := copy_text(cfg_file[..], state_dir)
+      add_text(cfg_file[..], &cf_len, "/missing-font.dcf")
+      fs.write_all(#cast(str, cfg_file[..cf_len]), "font = \"/nonexistent/dna-missing-font-9999.ttf\"\nindent_width = 3\nruler = 96\n") catch {
+        #panic("write missing-font config")
+      }
+      app.configuration.path_length = copy_text(app.configuration.path[..], cfg_file[..cf_len])
+      app.prompt_state.panel = .None
+      config_reload(app, typography, false)
+      if app.prompt_state.panel == .Message || app.config.indent_width != 3 || app.config.ruler != 96 {
+        #panic("missing font must not abort config_reload of other valid settings")
+      }
+
+      // 6h. Task auto-detection across deck.dcf, dyn.dcf, justfile, Cargo.toml, go.mod.
+      markers: [5]str = ["deck.dcf", "dyn.dcf", "justfile", "Cargo.toml", "go.mod"]
+      want_build: [5]str = ["deck run build", "dyn build", "just build", "cargo build", "go build ./..."]
+      want_test: [5]str = ["deck run test", "dyn test", "just test", "cargo test", "go test ./..."]
+      for idx in 0..5 {
+        tdir: [4096]u8
+        td_len := copy_text(tdir[..], state_dir)
+        add_text(tdir[..], &td_len, "/task-dir-")
+        add_number(tdir[..], &td_len, idx)
+        if config_directories(&tdir[0]) != 0 {
+          mfile: [4096]u8
+          mf_len := copy_text(mfile[..], tdir[..td_len])
+          add_text(mfile[..], &mf_len, "/")
+          add_str(mfile[..], &mf_len, markers[idx])
+          fs.write_all(#cast(str, mfile[..mf_len]), "# fixture\n") catch {
+            #panic("write task marker")
+          }
+          dir_str := #cast(str, tdir[..td_len])
+          if task_detect_for_dir(dir_str, .Build) != want_build[idx] || task_detect_for_dir(dir_str, .Test) != want_test[idx] {
+            #panic("task_detect_for_dir mismatch")
+          }
+        }
+      }
+    }
+  }
+}

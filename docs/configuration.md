@@ -41,12 +41,13 @@ DNA is built from module slots: **keymap** (`helix`, `vim`), **frontend** (`gui`
 `tui`), **explorer** (`buffer`, `tree`) and **picker** (`full`, `compact`,
 `dropdown`). Choose them in config:
 
-```toml
-[modules]
-keymap = "vim"
-frontend = "auto"
-explorer = "buffer"
-picker = "full"
+```dcf
+modules {
+  keymap = vim
+  frontend = auto
+  explorer = buffer
+  picker = full
+}
 ```
 
 `:modules` lists the active module in each slot and what this build includes;
@@ -92,7 +93,7 @@ tree from anywhere: it closes an open tree, focused or not, and otherwise opens
 it on the current file. **Space E**, **Ctrl-w h** (moving toward the docked edge),
 **Ctrl-w w** (cycles across splits and into the docked tree), or a click moves focus back to an
 open tree; **Ctrl-w l** / **Ctrl-w w** / **Esc** returns focus to the editor without
-closing it, and **Space c** closes the focused tree. The active buffer is marked with `• ` in the tree. Set `explorer { close_on_open = true }` to close the tree whenever
+closing it, and **Space x** closes the focused tree. The active buffer is marked with `• ` in the tree. Set `explorer { close_on_open = true }` to close the tree whenever
 you open a file from it. The first row is the root folder itself: select it and
 press `a` to create a file or folder directly in the root. `:cd` moves the
 tree's root along with the project directory.
@@ -208,18 +209,21 @@ to the status bar and becomes a dedicated sticky bar or floating pill when place
 their contextual position, and a docked explorer stays docked. Each surface can
 still override its placement:
 
-```toml
-[place.picker]
-anchor = "top-right"   # top-left top top-right left center right bottom-left bottom bottom-right
-width = 0.45           # 0–1 is a fraction of the window; above 1, logical pixels
-height = 0.6
-
-[place.explorer]
-side = "left"          # dock: left right top bottom; the panes make room
-size = 0.25
-
-[place.completion]
-mode = "cursor"        # next to the caret (completion and hover default to this)
+```dcf
+place {
+  picker {
+    anchor = top-right   // top-left top top-right left center right bottom-left bottom bottom-right
+    width = 0.45         // 0–1 is a fraction of the window; above 1, logical pixels
+    height = 0.6
+  }
+  explorer {
+    side = left          // dock: left right top bottom; the panes make room
+    size = 0.25
+  }
+  completion {
+    mode = cursor        // next to the caret (completion and hover default to this)
+  }
+}
 ```
 
 `mode` is `float`, `dock` or `cursor`; `anchor` implies float and `side` implies
@@ -235,11 +239,12 @@ the nine anchors when released. Mouse and `:place` changes last for the
 session. `lock = ["place"]` (or `"place.picker"`) pins placement, including
 against the mouse.
 
-### Project config (`dna.toml`)
+### Project config (`dna.dcf` / `dna.toml`) and `mise.toml`
 
-A `dna.toml` in the project directory, or the nearest ancestor that has one,
+A `dna.dcf` (or legacy `dna.toml`) in the project directory, or the nearest ancestor that has one,
 applies over the global config with the same format; it reloads when edited and
-when the project directory changes. Some keys never come from a project file:
+when the project directory changes. Projects that pin a `dyn` toolchain in `mise.toml`
+without a `dna.dcf` can also be trusted directly with `:trust`. Some keys never come from a project file:
 
 - **Locked keys.** `lock = ["theme", "languages", "keys.normal"]` in the global
   file pins keys, whole sections, or `section.key` entries. Locks only live in the
@@ -283,23 +288,34 @@ number and preserve working settings.
 
 ### Custom keys
 
-```toml
-[keys.normal]            # both keymaps
-"f2" = "terminal"
-[keys.vim.normal]        # Vim only; wins over [keys.normal]
-"Y" = "keys:y$"
-"g x" = "keys:dd"
-"s" = "none"
-[keys.helix.select]      # Helix only
-"ctrl-a" = "keys:<Esc>"
-[keys.insert]
-"j k" = "keys:<Esc>"
-[keys.space]
-"f f" = "file-picker"
+```dcf
+keys {
+  normal {            // both keymaps
+    f2 = terminal
+  }
+  vim {
+    normal {          // Vim only; wins over keys.normal
+      Y = "keys:y$"
+      "g x" = "keys:dd"
+      s = none
+    }
+  }
+  helix {
+    select {          // Helix only
+      ctrl-a = "keys:<Esc>"
+    }
+  }
+  insert {
+    "j k" = "keys:<Esc>"
+  }
+  space {
+    "f f" = file-picker
+  }
+}
 ```
 
-Tables are `[keys.MODE]` for both keymaps and `[keys.vim.MODE]` /
-`[keys.helix.MODE]` for one; MODE is `normal`, `insert`, `select` (alias
+Blocks are `keys { MODE { ... } }` for both keymaps and
+`keys { vim { MODE { ... } } }` / `keys { helix { MODE { ... } } }` for one; MODE is `normal`, `insert`, `select` (alias
 `visual`, Vim's visual modes and Helix select mode) or `space` (after Space).
 Up to 128 bindings.
 

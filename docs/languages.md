@@ -115,9 +115,9 @@ above the grammar), and `bundled_highlights` one of DNA's maintained files in
 [languages/queries](../languages/queries). Use exactly one. Queries may use the
 standard predicates `#eq?`, `#match?`, `#any-of?`, `#contains?` (with `not-` and
 `any-` forms) and Neovim's `#lua-match?`; directives such as `#set!` are ignored,
-and a pattern with any other predicate is disabled on its own. Semantic tokens and
-injected languages (code inside Markdown, scripts inside Svelte/Vue) are not
-implemented.
+and a pattern with any other predicate is disabled on its own. LSP semantic tokens
+are supported (`lsp.semantic_tokens` / `:semantic-tokens`); injected languages
+(code inside Markdown, scripts inside Svelte/Vue) are not yet implemented.
 Custom archives must have one top-level source directory; symlinks, hardlinks,
 and special archive entries are rejected before extraction. Only install native
 grammars you trust. The loader supports C scanners; C++ scanners fail
@@ -183,6 +183,6 @@ side effects outside the editor.
 The client uses bounded asynchronous stdio JSON-RPC, UTF-16 positions, full or
 full-range incremental synchronization, negotiated save notifications, and
 request deadlines. Limits: 8 servers, 128 results/diagnostics, 16 edited files,
-8 MiB transport messages. Snippets, semantic tokens, dynamic registration,
+8 MiB transport messages. Dynamic registration,
 resource create/rename/delete edits, and remote document URIs are not supported.
 The protocol reference is the [LSP 3.17 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/).

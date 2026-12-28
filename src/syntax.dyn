@@ -49,9 +49,8 @@ fn language_root(app: *App) {
   if base.len > 0 {
     app.workspace.language_root_length = copy_text(app.workspace.language_root[..], base)
   } else {
-    home := host.environment("HOME", storage[..]) catch {
-      return
-    }
+    home := user_home_dir(storage[..])
+    if home.len == 0 { return }
     app.workspace.language_root_length = copy_text(app.workspace.language_root[..], home)
     add_text(app.workspace.language_root[..], &app.workspace.language_root_length, "/.config")
   }
@@ -59,7 +58,7 @@ fn language_root(app: *App) {
   language_root_absolute(app)
 }
 fn language_root_absolute(app: *App) {
-  if app.workspace.language_root_length == 0 || app.workspace.language_root[0] == '/' { return }
+  if app.workspace.language_root_length == 0 || path_is_absolute(app.workspace.language_root[..app.workspace.language_root_length]) { return }
   relative: [4096]u8
   length := copy_text(relative[..], app.workspace.language_root[..app.workspace.language_root_length])
   cwd := host.current_directory(app.workspace.language_root[..])
@@ -71,7 +70,16 @@ fn language_root_absolute(app: *App) {
   add_text(app.workspace.language_root[..], &app.workspace.language_root_length, "/")
   add_text(app.workspace.language_root[..], &app.workspace.language_root_length, relative[..length])
 }
-nocopy struct SyntaxState { first, filetype_first, filetype_last: *Slot }
+nocopy struct SyntaxState {
+  first, filetype_first, filetype_last: *Slot,
+  registry_loaded: bool,
+  registry_names: [64][32]u8,
+  registry_lengths: [64]usize,
+  registry_count: usize,
+  hinted_names: [32][32]u8,
+  hinted_lengths: [32]usize,
+  hinted_count: usize,
+}
 struct SyntaxVisible { indices: [16]usize, count: usize }
 // Parser owners form a small maintained list: visible panes plus two cached
 // inactive parsers. Opening unrelated buffers never expands this workset.
@@ -118,6 +126,8 @@ fn slot_syntax_release(slot: *Slot) {
     slot.syntax = nil
   }
   slot.syntax_checked = false
+  slot.syntax_installable = false
+  slot.lsp_installable = false
   slot.syntax_revision = 0
   slot.syntax_used = 0
   slot.syntax_window_tag = 0
@@ -199,6 +209,101 @@ fn syntax_uses_stream(slot: *const Slot) bool {
   }
   return true
 }
+fn syntax_registry_add(state: *SyntaxState, name: str) {
+  if name.len == 0 || name.len > 32 || state.registry_count >= 64 { return }
+  for index in 0..state.registry_count {
+    if buffer.equal(state.registry_names[index][..state.registry_lengths[index]], name) { return }
+  }
+  state.registry_lengths[state.registry_count] = copy_str(state.registry_names[state.registry_count][..], name)
+  state.registry_count += 1
+}
+fn syntax_registry_ensure(app: *App) {
+  state := &app.syntax_state
+  if state.registry_loaded { return }
+  state.registry_loaded = true
+  registry: [4096]u8
+  if language_registry(&registry[0], 4096) == 0 { return }
+  region {
+    read := fs.read_text_bounded(#cast(str, registry[..c.string_length(&registry[0], 4096)]), 262144) catch ""
+    if read.len == 0 { return }
+    at: usize = 0
+    for at < read.len {
+      end := at
+      for end < read.len && read[end] != 10 {
+        end += 1
+      }
+      line := settings.trim(read[at..end])
+      if line.len > 2 && line[0] == '[' && line[line.len - 1] == ']' {
+        syntax_registry_add(state, line[1..line.len - 1])
+      } else if line.len > 1 && line[line.len - 1] == '{' {
+        name := settings.trim(line[..line.len - 1])
+        if name.len > 0 && name != "languages" {
+          syntax_registry_add(state, name)
+        }
+      }
+      at = end + 1
+    }
+  }
+}
+fn syntax_registry_has(app: *App, name: []const u8) bool {
+  if name.len == 0 || buffer.equal(name, "text") { return false }
+  syntax_registry_ensure(app)
+  state := &app.syntax_state
+  for index in 0..state.registry_count {
+    if buffer.equal(state.registry_names[index][..state.registry_lengths[index]], name) {
+      return true
+    }
+  }
+  return false
+}
+// Records that a missing-grammar hint was shown for NAME; returns true once.
+fn syntax_hint_once(app: *App, name: []const u8) bool {
+  if name.len == 0 || name.len > 32 { return false }
+  state := &app.syntax_state
+  for index in 0..state.hinted_count {
+    if buffer.equal(state.hinted_names[index][..state.hinted_lengths[index]], name) { return false }
+  }
+  if state.hinted_count >= 32 { return false }
+  state.hinted_lengths[state.hinted_count] = copy_text(state.hinted_names[state.hinted_count][..], name)
+  state.hinted_count += 1
+  return true
+}
+// Fallback to pre-compiled grammars bundled in share/dna/languages when
+// DNA_LANGUAGE_DIR is not explicitly overriding the user's language directory.
+fn syntax_open_bundled(slot: *Slot) rawptr {
+  override_buf: [4096]u8
+  override := host.environment("DNA_LANGUAGE_DIR", override_buf[..]) catch override_buf[..0]
+  if override.len > 0 { return nil }
+  registry: [4096]u8
+  if language_registry(&registry[0], 4096) == 0 { return nil }
+  reg_len := c.string_length(&registry[0], 4096)
+  if reg_len < 4 || !buffer.equal(registry[reg_len - 4..reg_len], ".dcf") { return nil }
+  bundled: [4096]u8
+  bundled_len := copy_text(bundled[..], registry[..reg_len - 4])
+  bundled[bundled_len] = 0
+  if slot.filetype_length == 0 { return syntax_open(&bundled[0], &slot.file.path[0]) }
+  if !buffer.equal(slot.filetype[..slot.filetype_length], "text") {
+    return syntax_open_named(&bundled[0], &slot.filetype[0])
+  }
+  return nil
+}
+fn syntax_check_install_hints(app: *App, slot: *Slot) {
+  lang := filetype_name(slot)
+  slot.lsp_installable = lsp_managed_installable(app, lang)
+  slot.syntax_installable = false
+  if slot.syntax == nil && app.config.syntax_enabled && syntax_registry_has(app, lang) {
+    slot.syntax_installable = true
+    if syntax_hint_once(app, lang) && app.status_message.length == 0 && app.prompt_state.panel == .None {
+      hint: [256]u8
+      used := copy_text(hint[..], "No syntax grammar for ")
+      add_text(hint[..], &used, lang)
+      add_text(hint[..], &used, " — run :language-install ")
+      add_text(hint[..], &used, lang)
+      add_text(hint[..], &used, " (or :languages)")
+      status_note(app, hint[..used])
+    }
+  }
+}
 fn syntax_slot_tick(app: *App, slot: *Slot) bool {
   if slot.document == nil || slot.terminal.handle != nil || (slot.file.length == 0 && slot.filetype_length == 0) {
     return false
@@ -209,11 +314,15 @@ fn syntax_slot_tick(app: *App, slot: *Slot) bool {
     } else if !buffer.equal(slot.filetype[..slot.filetype_length], "text") {
       slot.syntax = syntax_open_named(&app.workspace.language_root[0], &slot.filetype[0])
     }
+    if slot.syntax == nil {
+      slot.syntax = syntax_open_bundled(slot)
+    }
     slot.syntax_checked = true
     slot.syntax_window_tag = 0
     slot.syntax_shown_tag = 0
     slot.syntax_shown_high = 0
     slot_syntax_snapshot_release(slot)
+    syntax_check_install_hints(app, slot)
   }
   syntax_track(app, slot)
   if slot.syntax == nil { return false }

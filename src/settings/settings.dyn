@@ -16,6 +16,9 @@ pub enum ExplorerStyle { Buffer, Tree }
 pub enum PickerStyle { Full, Compact, Dropdown }
 // Closing the last buffer: auto quits in the terminal and keeps the window.
 pub enum CloseLastBuffer { Auto, Quit, Keep }
+// Top buffer bar visibility: auto shows it in GUI when >1 buffer is open.
+pub enum BufferBar { Auto, True, False }
+pub enum OptionSource { Default, Global, Project, ProjectSection, Session }
 // keymap: 0 both, 1 helix only, 2 vim only.
 pub struct Binding { key: u32, modifiers: u16, scope: KeysMode, keymap: BindingKeymap, from_project: bool, command: str, steps: [4]Stroke, count: usize }
 // Where a surface shows: float at one of nine anchors, docked to a side
@@ -154,7 +157,10 @@ pub struct Settings {
   terminal_escape: u32,
   // Bit N: a configuration layer set options table entry N.
   explicit: [2]u64,
+  sources: [OptionCount]OptionSource,
   error_line, language_count, font_length, binding_count, shell_length: usize,
+  error_reason: [128]u8,
+  error_reason_len: usize,
   indent_width: usize,
   ruler: usize,
   light_theme, ok, reduced_motion: bool,
@@ -188,11 +194,51 @@ pub struct Settings {
   insert_tabs: bool,
   auto_pairs: bool,
   soft_wrap: bool,
-  buffer_bar: bool,
+  buffer_bar: BufferBar,
   inlay_hints: bool,
   semantic_tokens: bool,
   final_newline: bool,
   format_on_save: bool,
+}
+
+pub fn error_reason(result: *const Settings) str {
+  if result.error_reason_len > 0 { return #cast(str, result.error_reason[..result.error_reason_len]) }
+  return "invalid setting"
+}
+
+pub fn option_source(result: *const Settings, key: str) OptionSource {
+  index := find(key)
+  if index >= OptionCount { return .Default }
+  return result.sources[index]
+}
+
+pub fn set_option_source(result: *Settings, key: str, source: OptionSource) {
+  index := find(key)
+  if index < OptionCount {
+    result.sources[index] = source
+  }
+}
+
+fn error_append(buf: []u8, len: *usize, text: str) {
+  for byte in text {
+    if len.* >= buf.len { break }
+    buf[len.*] = byte
+    len.* += 1
+  }
+}
+
+fn set_error(result: *Settings, msg: str) bool {
+  result.error_reason_len = 0
+  error_append(result.error_reason[..], &result.error_reason_len, msg)
+  return false
+}
+
+fn set_error_parts(result: *Settings, a: str, b: str, c: str) bool {
+  result.error_reason_len = 0
+  error_append(result.error_reason[..], &result.error_reason_len, a)
+  error_append(result.error_reason[..], &result.error_reason_len, b)
+  error_append(result.error_reason[..], &result.error_reason_len, c)
+  return false
 }
 
 pub fn defaults(result: *Settings) {
@@ -245,6 +291,8 @@ pub struct Layer {
   // :set for this session: applies over the files like a project layer, but
   // may set personal keys. Locks still hold.
   session: bool,
+  // Personal [project."PATH"] section from the global config.
+  project_section: bool,
   locks: [32]str,
   lock_count: usize,
   applied: [64]str,
@@ -342,11 +390,20 @@ enum Section { Options, Keys, Language, Place, Project }
 pub fn parse_layer(source: str, result: *Settings, layer: *Layer) bool {
   if layer.project {
     result.error_line = 0
+    result.error_reason_len = 0
     for language in 0..result.language_count {
       result.languages[language].seen = 0
     }
   } else {
     defaults(result)
+  }
+  layer_source := OptionSource.Global
+  if layer.project_section {
+    layer_source = .ProjectSection
+  } else if layer.session {
+    layer_source = .Session
+  } else if layer.project {
+    layer_source = .Project
   }
   at: usize = 0
   seen: [2]u64 = [0, 0]
@@ -368,7 +425,7 @@ pub fn parse_layer(source: str, result: *Settings, layer: *Layer) bool {
     if line.len == 0 || line[0] == 35 { continue }
     if line[0] == 91 && line.len > 7 && line[..6] == "[keys." && line[line.len - 1] == 93 {
       keys_scope := keys_section(line[6..line.len - 1])
-      if keys_scope.scope == .None { return false }
+      if keys_scope.scope == .None { return set_error_parts(result, "unknown keys section '", line[1..line.len - 1], "'") }
       section = line[1..line.len - 1]
       in_section = .Keys
       scope = keys_scope.scope
@@ -376,28 +433,28 @@ pub fn parse_layer(source: str, result: *Settings, layer: *Layer) bool {
       continue
     }
     if line[0] == 91 {
-      if line.len < 3 || line[line.len - 1] != 93 { return false }
+      if line.len < 3 || line[line.len - 1] != 93 { return set_error(result, "unclosed section header") }
       section = line[1..line.len - 1]
       in_section = .Options
       // [project."PATH"] applies separately, through project_sections.
       if project_section_path(section).valid {
-        if layer.project { return false }
+        if layer.project { return set_error(result, "project sections are only allowed in global config") }
         in_section = .Project
         continue
       }
       if section.len > 6 && section[..6] == "place." {
         place_index = place_surface(section[6..])
-        if place_index == PlaceSurfaces { return false }
+        if place_index == PlaceSurfaces { return set_error_parts(result, "unknown placement surface '", section[6..], "'") }
         in_section = .Place
         continue
       }
       if section.len > 10 && section[..10] == "languages." {
         language_index = language_section(result, section)
-        if language_index == 16 { return false }
+        if language_index == 16 { return set_error_parts(result, "invalid or too many language sections: '", section, "'") }
         in_section = .Language
         continue
       }
-      if !known_section(section) { return false }
+      if !known_section(section) { return set_error_parts(result, "unknown section '", section, "'") }
       continue
     }
     if in_section == .Project { continue }
@@ -405,44 +462,50 @@ pub fn parse_layer(source: str, result: *Settings, layer: *Layer) bool {
     for split < line.len && line[split] != 61 {
       split += 1
     }
-    if split == line.len { return false }
+    if split == line.len { return set_error(result, "expected 'key = value'") }
     key := trim(line[..split])
     value := trim(line[split + 1..])
     if in_section == .Language {
       if layer_skip(layer, section, key, key) != .None { continue }
-      if !language_apply(&result.languages[language_index], key, value) { return false }
+      if !language_apply(&result.languages[language_index], key, value) {
+        return set_error_parts(result, "invalid language setting '", key, "'")
+      }
       layer_applied(layer, section)
       continue
     }
     if in_section == .Place {
       if layer_skip(layer, section, key, section) != .None { continue }
-      if !place_apply(&result.places[place_index], key, value) { return false }
+      if !place_apply(&result.places[place_index], key, value) {
+        return set_error_parts(result, "invalid placement setting '", key, "'")
+      }
       layer_applied(layer, section)
       continue
     }
     if in_section == .Options && key == "lock" {
-      if !parse_locks(layer, value) { return false }
+      if !parse_locks(layer, value) { return set_error(result, "invalid lock list (expected array of option names in global config)") }
       continue
     }
     if in_section == .Keys && layer_skip(layer, section, key, section) != .None { continue }
     if in_section == .Keys {
       if key.len < 3 || key[0] != 34 || key[key.len - 1] != 34 || value.len < 3 || value.len > 129 || value[0] != 34 || value[value.len - 1] != 34 || result.binding_count == BindingLimit {
-        return false
+        return set_error(result, "invalid key binding syntax or binding limit reached")
       }
       binding := parse_sequence(key[1..key.len - 1])
-      if binding.count == 0 { return false }
+      if binding.count == 0 { return set_error_parts(result, "invalid key sequence '", key[1..key.len - 1], "'") }
       binding.scope = scope
       binding.keymap = keymap
       binding.command = value[1..value.len - 1]
       if binding.command.len > 5 && binding.command[..5] == "keys:" && !notation_valid(binding.command[5..]) {
-        return false
+        return set_error_parts(result, "invalid keys: notation '", binding.command[5..], "'")
       }
       replaced := false
       for previous in 0..result.binding_count {
         existing := &result.bindings[previous]
         if existing.scope == scope && existing.keymap == keymap && same_sequence(existing, &binding) {
           // A project binding overrides the global one; within a file it is a duplicate.
-          if !layer.project || existing.from_project { return false }
+          if !layer.project || existing.from_project {
+            return set_error_parts(result, "duplicate key binding '", key[1..key.len - 1], "'")
+          }
           binding.from_project = true
           existing.* = binding
           replaced = true
@@ -458,21 +521,26 @@ pub fn parse_layer(source: str, result: *Settings, layer: *Layer) bool {
     }
     if section.len == 0 {
       top := find(key)
-      if top < OptionCount && options[top].only_in_section { return false }
+      if top < OptionCount && options[top].only_in_section {
+        return set_error_parts(result, "key '", key, "' must be set inside its section")
+      }
     }
     canonical := section_key(section, key)
     if layer_skip(layer, section, key, canonical) != .None { continue }
     layer_applied(layer, canonical)
     index := find(canonical)
-    if index == OptionCount { return false }
+    if index == OptionCount { return set_error_parts(result, "unknown key '", key, "'") }
     word := index / 64
     bit := #cast(u64, 1) << (index % 64)
-    if (seen[word] & bit) != 0 || !apply(result, index, value) { return false }
+    if (seen[word] & bit) != 0 { return set_error_parts(result, "duplicate key '", key, "'") }
+    if !apply(result, index, value) { return false }
     seen[word] = seen[word] | bit
     result.explicit[word] = result.explicit[word] | seen[word]
+    result.sources[index] = layer_source
   }
   result.ok = true
   result.error_line = 0
+  result.error_reason_len = 0
   return true
 }
 

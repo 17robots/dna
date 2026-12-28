@@ -101,6 +101,10 @@ def build(args):
     compiler = dependencies()
     mode = args.mode or ('release' if args.release else 'debug')
     stage = ROOT/'build/native-macos/editor'
+    (ROOT/'build/native-macos/deps').mkdir(parents=True, exist_ok=True)
+    kit_link = ROOT/'build/native-macos/deps/kit'
+    if not kit_link.exists():
+        kit_link.symlink_to(ROOT/'deps/kit', target_is_directory=True)
     if stage.exists():
         shutil.rmtree(stage)
     shutil.copytree(args.source.resolve(), stage)

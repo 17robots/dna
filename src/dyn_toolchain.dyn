@@ -18,21 +18,87 @@ fn dyn_format_command(app: *App) []const u8 {
   return "dyn fmt -"
 }
 
-// Whether a mise file in the project root lists a dyn tool.
-// Requires explicit workspace trust to avoid auto-executing project-pinned
-// toolchains in untrusted repositories (even when no dna.toml/dna.dcf exists).
-fn dyn_pinned_by_mise(app: *App) bool {
-  if !app.project_config.trusted { return false }
+// Find a mise file in the project root that pins a dyn tool, returning its full path.
+fn dyn_mise_file(app: *const App, output: []u8) []const u8 {
   names: [3]str = ["mise.toml", ".mise.toml", "mise.local.toml"]
   project := app.workspace.project[..app.workspace.project_length]
-  if project.len == 0 { return false }
+  if project.len == 0 { return output[..0] }
   root := fs.Root{ path: #cast(str, project) }
   for name in names {
     region {
       read := read_text_in(root, name, 65536) catch ""
-      if read.len > 0 && dyn_tool_listed(read) { return true }
+      if read.len > 0 && dyn_tool_listed(read) {
+        used := copy_text(output, project)
+        if used > 0 && output[used - 1] != '/' && output[used - 1] != '\\' {
+          add_text(output, &used, "/")
+        }
+        add_str(output, &used, name)
+        return output[..used]
+      }
     }
   }
+  return output[..0]
+}
+
+fn dyn_mise_hint_once(app: *App) {
+  state := &app.project_config
+  project := app.workspace.project[..app.workspace.project_length]
+  if state.mise_hinted_length == project.len && buffer.equal(state.mise_hinted_root[..state.mise_hinted_length], project) {
+    return
+  }
+  state.mise_hinted_length = copy_text(state.mise_hinted_root[..], project)
+  status_note(app, "Pinned Dyn toolchain in mise.toml — run :trust to enable")
+}
+
+// Refresh mise.toml pin & trust status for the current project root.
+fn dyn_mise_status(app: *App) {
+  state := &app.project_config
+  state.mise_pinned = false
+  state.mise_trusted = false
+  path_buf: [4096]u8
+  mise_path := dyn_mise_file(app, path_buf[..])
+  if mise_path.len == 0 { return }
+  state.mise_pinned = true
+  if state.trusted {
+    state.mise_trusted = true
+    return
+  }
+  confined := confined_path(mise_path)
+  if confined.valid {
+    region {
+      read := read_text_in(confined.root, confined.leaf, 65536) catch ""
+      if read.len > 0 && trust_check(app, mise_path, read) {
+        state.mise_trusted = true
+        return
+      }
+    }
+  }
+  dyn_mise_hint_once(app)
+}
+
+// Whether a mise file in the project root lists a dyn tool.
+// Requires explicit workspace trust (either dna.dcf/dna.toml or mise.toml itself)
+// to avoid auto-executing project-pinned toolchains in untrusted repositories.
+fn dyn_pinned_by_mise(app: *App) bool {
+  path_buf: [4096]u8
+  mise_path := dyn_mise_file(app, path_buf[..])
+  if mise_path.len == 0 { return false }
+  app.project_config.mise_pinned = true
+  if app.project_config.trusted || app.project_config.mise_trusted {
+    app.project_config.mise_trusted = true
+    return true
+  }
+  confined := confined_path(mise_path)
+  if confined.valid {
+    region {
+      read := read_text_in(confined.root, confined.leaf, 65536) catch ""
+      if read.len > 0 && trust_check(app, mise_path, read) {
+        app.project_config.mise_trusted = true
+        return true
+      }
+    }
+  }
+  dyn_mise_hint_once(app)
   return false
 }
 

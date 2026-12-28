@@ -32,7 +32,12 @@ nocopy struct ConfigurationState {
   global_source: []u8,
   global_source_length: usize,
   global_source_ready: bool,
+  disabled: bool,
+  last_reload_ok: bool,
+  last_reload_warned: bool,
 }
+
+const ConfigMaxBytes: usize = 262144
 
 nocopy struct FontState {
   active_font_path: [4096]u8,
@@ -47,12 +52,23 @@ nocopy struct FontState {
   cached_family_path_length: usize,
 }
 
-fn configuration_storage_ensure(app: *App) {
-  if app.configuration.global_source.len > 0 { return }
-  app.configuration.storage.mem = region(label: "dna.config")
-  in app.configuration.storage.mem {
-    app.configuration.global_source = #alloc([]u8, 32768)
-    app.configuration.binding_commands = #alloc([]u8, 16384)
+fn configuration_storage_ensure(app: *App, min_source: usize) {
+  if app.configuration.global_source.len == 0 {
+    app.configuration.storage.mem = region(label: "dna.config")
+    initial_cap: usize = 32768
+    if min_source > initial_cap { initial_cap = min_source }
+    in app.configuration.storage.mem {
+      app.configuration.global_source = #alloc([]u8, initial_cap)
+      app.configuration.binding_commands = #alloc([]u8, 16384)
+    }
+    return
+  }
+  if min_source > app.configuration.global_source.len {
+    grow_cap := min_source
+    if grow_cap > 524288 { grow_cap = 524288 }
+    in app.configuration.storage.mem {
+      app.configuration.global_source = #alloc([]u8, grow_cap)
+    }
   }
 }
 fn config_watch_release(app: *App) {
@@ -85,9 +101,8 @@ fn config_location(app: *App) {
   if base.len > 0 {
     app.configuration.path_length = copy_text(app.configuration.path[..], base)
   } else {
-    home := host.environment("HOME", storage[..]) catch {
-      return
-    }
+    home := user_home_dir(storage[..])
+    if home.len == 0 { return }
     app.configuration.path_length = copy_text(app.configuration.path[..], home)
     add_text(app.configuration.path[..], &app.configuration.path_length, "/.config")
   }
@@ -108,6 +123,13 @@ struct PreparedConfig {
   ok: bool,
   text: str,
   error_line: usize,
+  error_reason: [128]u8,
+  error_reason_len: usize,
+}
+
+fn prepared_error_reason(p: *const PreparedConfig) str {
+  if p.error_reason_len > 0 { return #cast(str, p.error_reason[..p.error_reason_len]) }
+  return "syntax error"
 }
 
 // Pre-read font path, family, size, and line height from global config before
@@ -115,12 +137,12 @@ struct PreparedConfig {
 // discard and reopen the user's configured font immediately afterward.
 fn startup_font_preference(app: *App, font_path: []u8, points: *f32, line_height: *f32) bool {
   env_configured := load_configured_font_path(font_path)
-  if app.configuration.path_length == 0 { return env_configured }
+  if app.configuration.disabled || app.configuration.path_length == 0 { return env_configured }
   path := app.configuration.path[..app.configuration.path_length]
   meta := files.metadata(path) catch .{}
   if (meta.mode & 61440) != 32768 { return env_configured }
   region {
-    read := fs.read_text_bounded(#cast(str, path), 16384) catch { return env_configured }
+    read := fs.read_text_bounded(#cast(str, path), ConfigMaxBytes) catch { return env_configured }
     prepared := config_prepare_source(#cast(str, path), read)
     if !prepared.ok { return env_configured }
     parsed := #alloc(settings.Settings)
@@ -153,9 +175,14 @@ fn startup_font_preference(app: *App, font_path: []u8, points: *f32, line_height
 }
 fn config_prepare_source(path: str, raw: str) PreparedConfig in region {
   if raw.len == 0 || !settings.is_dcf_path(path) { return .{ ok: true, text: raw } }
-  normalized := #alloc([]u8, 32768)
+  cap := raw.len * 2 + 4096
+  if cap < 32768 { cap = 32768 }
+  if cap > 524288 { cap = 524288 }
+  normalized := #alloc([]u8, cap)
   res := settings.normalize_dcf(raw, normalized)
-  if !res.ok { return .{ ok: false, error_line: res.error_line } }
+  if !res.ok {
+    return .{ ok: false, error_line: res.error_line, error_reason: res.error_reason, error_reason_len: res.error_reason_len }
+  }
   return .{ ok: true, text: #cast(str, normalized[..res.length]) }
 }
 fn config_check(app: *App) {
@@ -167,17 +194,17 @@ fn config_check(app: *App) {
       path := app.configuration.path[..app.configuration.path_length]
       meta := files.metadata(path) catch .{}
       if meta.mode != 0 {
-        read := fs.read_text_bounded(#cast(str, path), 16384) catch {
-          notice(app, "Config check failed: cannot read global config (max 16 KiB).")
+        read := fs.read_text_bounded(#cast(str, path), ConfigMaxBytes) catch {
+          status_error(app, "Config check failed: cannot read global config (max 256 KiB).")
           return
         }
         prepared := config_prepare_source(#cast(str, path), read)
         if !prepared.ok {
-          notice_fmt(app, "Invalid global config at line {}.", prepared.error_line)
+          status_error_fmt(app, "Config error at line {}: {}", prepared.error_line, prepared_error_reason(&prepared))
           return
         }
         if !settings.parse_layer(prepared.text, &parsed, &global_layer) {
-          notice_fmt(app, "Invalid global config at line {}.", parsed.error_line)
+          status_error_fmt(app, "Config error at line {}: {}", parsed.error_line, settings.error_reason(&parsed))
           return
         }
       }
@@ -186,28 +213,28 @@ fn config_check(app: *App) {
       ppath := app.project_config.path[..app.project_config.path_length]
       pconfined := confined_path(ppath)
       if !pconfined.valid {
-        notice(app, "Config check failed: cannot read project config (max 16 KiB).")
+        status_error(app, "Config check failed: cannot read project config (max 256 KiB).")
         return
       }
-      pread := read_text_in(pconfined.root, pconfined.leaf, 16384) catch {
-        notice(app, "Config check failed: cannot read project config (max 16 KiB).")
+      pread := read_text_in(pconfined.root, pconfined.leaf, ConfigMaxBytes) catch {
+        status_error(app, "Config check failed: cannot read project config (max 256 KiB).")
         return
       }
       pprepared := config_prepare_source(#cast(str, ppath), pread)
       if !pprepared.ok {
-        notice_fmt(app, "Invalid project config at line {}.", pprepared.error_line)
+        status_error_fmt(app, "Project config error at line {}: {}", pprepared.error_line, prepared_error_reason(&pprepared))
         return
       }
       player := settings.Layer{ project: true, trusted: true }
       player.locks = global_layer.locks
       player.lock_count = global_layer.lock_count
       if !settings.parse_layer(pprepared.text, &parsed, &player) {
-        notice_fmt(app, "Invalid project config at line {}.", parsed.error_line)
+        status_error_fmt(app, "Project config error at line {}: {}", parsed.error_line, settings.error_reason(&parsed))
         return
       }
     }
   }
-  notice(app, "Configuration OK.")
+  status_note(app, "Configuration OK.")
 }
 fn config_open_font(app: *const App, typography: *const Typography, path: *const u8, points: f32, startup: bool) rawptr {
   length := c.string_length(path, 4096)
@@ -228,10 +255,17 @@ fn release_config_font(typography: *Typography) {
   }
 }
 fn config_reload(app: *App, typography: *Typography, startup: bool) {
+  app.configuration.last_reload_ok = false
+  app.configuration.last_reload_warned = false
   file_config_invalidate(app)
+  if app.configuration.disabled {
+    app.configuration.stamp_ready = true
+    app.configuration.last_reload_ok = true
+    return
+  }
   if app.configuration.path_length == 0 {
     if !startup {
-      notice(app, "No config path: set DNA_CONFIG or HOME.")
+      status_error(app, "No config path: set DNA_CONFIG, HOME, or USERPROFILE.")
     }
     return
   }
@@ -241,20 +275,22 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     read: str = ""
     meta := files.metadata(path) catch .{}
     if meta.mode != 0 {
-      read = fs.read_text_bounded(#cast(str, path), 16384) catch {
-        notice(app, "Cannot read config (maximum 16 KiB).")
+      read = fs.read_text_bounded(#cast(str, path), ConfigMaxBytes) catch {
+        notice(app, "Cannot read config (maximum 256 KiB).")
         return
       }
     } else if startup {
       project_config_find(app)
       if app.project_config.path_length == 0 {
+        dyn_mise_status(app)
         app.configuration.stamp_ready = true
+        app.configuration.last_reload_ok = true
         return
       }
     }
     prepared := config_prepare_source(#cast(str, path), read)
     if !prepared.ok {
-      notice_fmt(app, "Invalid config at line {}. Settings unchanged; check config.example.dcf.", prepared.error_line)
+      notice_fmt(app, "Config error at line {}: {}. Settings unchanged; check config.example.dcf.", prepared.error_line, prepared_error_reason(&prepared))
       return
     }
     source := prepared.text
@@ -262,7 +298,7 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     settings.defaults(&parsed)
     global_layer := settings.Layer{}
     if !settings.parse_layer(source, &parsed, &global_layer) {
-      notice_fmt(app, "Invalid config at line {}. Settings unchanged; check config.example.dcf.", parsed.error_line)
+      notice_fmt(app, "Config error at line {}: {}. Settings unchanged; check config.example.dcf.", parsed.error_line, settings.error_reason(&parsed))
       return
     }
     project_config_find(app)
@@ -307,42 +343,49 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     resolved_font_length: usize = 0
     resolved_fallback: [4096]u8
     resolved_fallback_length: usize = 0
+    font_warning: [256]u8
+    font_warning_len: usize = 0
     if !platform.tui_active() {
       if parsed.font_length > 0 {
         font_storage: [4096]u8
         font_path := expand_home(parsed.font[..parsed.font_length], font_storage[..])
         if font_path.len == 0 {
-          notice(app, "Invalid font path; settings unchanged.")
-          return
-        }
-        resolved_font_length = copy_text(resolved_font[..], font_path)
-        replacement = config_open_font(app, typography, &font_storage[0], parsed.font_size * typography.scale, startup)
-        if replacement == nil {
-          notice(app, "Cannot load configured font; settings unchanged.")
-          return
+          font_warning_len = copy_text(font_warning[..], "Configured font path invalid; using default monospace.")
+        } else {
+          resolved_font_length = copy_text(resolved_font[..], font_path)
+          replacement = config_open_font(app, typography, &font_storage[0], parsed.font_size * typography.scale, startup)
+          if replacement == nil {
+            font_warning_len = copy_text(font_warning[..], "Configured font not found; using default monospace.")
+            resolved_font_length = 0
+          }
         }
       }
-      if parsed.font_length == 0 && parsed.font_family.len > 0 {
+      if replacement == nil && parsed.font_length == 0 && parsed.font_family.len > 0 {
         resolved_family: [4096]u8
+        family_resolved := false
         if app.fonts.cached_family_length == parsed.font_family.len && app.fonts.cached_family_path_length > 0 && #cast(str, app.fonts.cached_family[..app.fonts.cached_family_length]) == parsed.font_family {
           resolved_font_length = copy_text(resolved_family[..], app.fonts.cached_family_path[..app.fonts.cached_family_path_length])
           resolved_family[resolved_font_length] = 0
           resolved_font_length = copy_text(resolved_font[..], resolved_family[..resolved_font_length])
+          family_resolved = true
         } else {
           family: [257]u8
           _ = copy_str(family[..], parsed.font_family)
-          if match_system_font(raw_cstr(&family[0]), &resolved_family[0], 4096) == 0 {
-            notice(app, "Cannot resolve configured font family. Settings unchanged.")
-            return
+          if match_system_font(raw_cstr(&family[0]), &resolved_family[0], 4096) != 0 {
+            resolved_font_length = copy_text(resolved_font[..], resolved_family[..c.string_length(&resolved_family[0], 4096)])
+            app.fonts.cached_family_length = copy_str(app.fonts.cached_family[..], parsed.font_family)
+            app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], resolved_font[..resolved_font_length])
+            family_resolved = true
+          } else {
+            font_warning_len = copy_text(font_warning[..], "Configured font family not found; using default monospace.")
           }
-          resolved_font_length = copy_text(resolved_font[..], resolved_family[..c.string_length(&resolved_family[0], 4096)])
-          app.fonts.cached_family_length = copy_str(app.fonts.cached_family[..], parsed.font_family)
-          app.fonts.cached_family_path_length = copy_text(app.fonts.cached_family_path[..], resolved_font[..resolved_font_length])
         }
-        replacement = config_open_font(app, typography, &resolved_family[0], parsed.font_size * typography.scale, startup)
-        if replacement == nil {
-          notice(app, "Cannot open configured font family. Settings unchanged.")
-          return
+        if family_resolved {
+          replacement = config_open_font(app, typography, &resolved_family[0], parsed.font_size * typography.scale, startup)
+          if replacement == nil {
+            font_warning_len = copy_text(font_warning[..], "Cannot open configured font family; using default monospace.")
+            resolved_font_length = 0
+          }
         }
       }
       fallback: rawptr = nil
@@ -354,11 +397,10 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
           fallback = ttf.open(&fallback_storage[0], parsed.font_size * typography.scale)
         }
         if fallback == nil {
-          if replacement != nil && replacement != typography.original_font {
-            ttf.close(replacement)
+          resolved_fallback_length = 0
+          if font_warning_len == 0 {
+            font_warning_len = copy_text(font_warning[..], "Fallback font not found; continuing without fallback.")
           }
-          notice(app, "Cannot load fallback font; settings unchanged.")
-          return
         }
       }
       if replacement == nil && typography.configured_font != nil {
@@ -388,10 +430,12 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
       if fallback != nil {
         if !ttf.add_fallback(typography.font, fallback) {
           ttf.close(fallback)
-          notice(app, "Cannot attach fallback font.")
-          return
+          if font_warning_len == 0 {
+            font_warning_len = copy_text(font_warning[..], "Cannot attach fallback font; continuing without fallback.")
+          }
+        } else {
+          typography.fallback_font = fallback
         }
-        typography.fallback_font = fallback
       }
       app.fonts.active_fallback_length = copy_text(app.fonts.active_fallback_path[..], resolved_fallback[..resolved_fallback_length])
     }
@@ -420,7 +464,7 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
       parsed.document_padding = 0.0
     }
     // Copy settings, then rebind borrowed strings to App-owned storage.
-    configuration_storage_ensure(app)
+    configuration_storage_ensure(app, source.len)
     app.configuration.global_source_length = copy_str(app.configuration.global_source, source)
     app.configuration.global_source_ready = true
     app.config = parsed
@@ -460,6 +504,11 @@ fn config_reload(app: *App, typography: *Typography, startup: bool) {
     // A missing global file is a known state (zero stamps) until it appears.
     meta_after := files.metadata(path) catch .{}
     app.configuration.stamp_ready = file_stamp(&app.configuration.path[0], &app.configuration.stamp[0]) != 0 || meta_after.mode == 0
+    app.configuration.last_reload_ok = true
+    if font_warning_len > 0 {
+      app.configuration.last_reload_warned = true
+      status_note(app, font_warning[..font_warning_len])
+    }
   }
 }
 fn font_refresh(app: *App) {
@@ -808,7 +857,7 @@ fn cleanup_config_fonts(typography: *Typography) {
   release_config_font(typography)
 }
 fn config_watch(app: *App, typography: *Typography) bool {
-  if !app.config.reload_config || app.configuration.path_length == 0 {
+  if app.configuration.disabled || !app.config.reload_config || app.configuration.path_length == 0 {
     config_watch_release(app)
     return false
   }
@@ -876,6 +925,9 @@ fn config_watch(app: *App, typography: *Typography) bool {
   app.configuration.stamp_ready = true
   previous_panel := app.prompt_state.panel
   config_reload(app, typography, false)
+  if app.configuration.last_reload_ok && !app.configuration.last_reload_warned {
+    status_note(app, "Config reloaded")
+  }
   if app.prompt_state.panel == .None {
     app.prompt_state.panel = previous_panel
   }

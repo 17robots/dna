@@ -4,6 +4,7 @@
 Compiler/system inputs are recorded, not claimed to be bit-reproducible.
 No upload, installation, or system package mutation happens here.
 """
+import argparse
 import gzip
 import hashlib
 import json
@@ -16,6 +17,13 @@ import sys
 import tarfile
 import tempfile
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from bundle_grammars import bundle_core_grammars
+PARSER = argparse.ArgumentParser(description=__doc__)
+PARSER.add_argument('--grammars-dir', type=Path, default=None)
+PARSER.add_argument('--install-core-grammars', action='store_true')
+PARSER.add_argument('--no-bundle-grammars', action='store_true')
+ARGS = PARSER.parse_args()
 OUT = ROOT/'build/packages'
 OUT.mkdir(parents=True, exist_ok=True)
 PREFIX = ROOT/'build/deps/install'
@@ -68,6 +76,17 @@ with tempfile.TemporaryDirectory(prefix='dna-package-') as temporary:
     shutil.copy2(ROOT/'config.schema.dcf', tree/'share/dna/config.schema.dcf')
     shutil.copy2(ROOT/'theme.schema.dcf', tree/'share/dna/theme.schema.dcf')
     shutil.copy2(ROOT/'languages.schema.dcf', tree/'share/dna/languages.schema.dcf')
+    bundled_grammars = []
+    if not ARGS.no_bundle_grammars:
+        bundled_grammars = bundle_core_grammars(
+            ROOT,
+            PREFIX,
+            tree / 'share/dna/languages',
+            grammars_dir=ARGS.grammars_dir,
+            install_missing=ARGS.install_core_grammars,
+            helper=PREFIX / 'bin/dna-language',
+            allow_offline=True,
+        )
     shutil.copytree(ROOT/'packaging/linux/share/applications', tree/'share/applications')
     shutil.copy2(ROOT/'packaging/linux/dna-install-desktop', tree/'dna-install-desktop')
     (tree/'README.md').write_text("""# DNA Linux preview
@@ -207,9 +226,16 @@ system-wide by extracting or running this archive.
     )
     shutil.copy2(launcher_out, tree/'dna')
     (tree/'dna').chmod(0o755)
-    symbols=''.join(subprocess.check_output(['readelf','--version-info',str(binary)],text=True) for binary in [tree/'bin/dna-wayland',tree/'bin/dna-x11',tree/'bin/dna-language',*sorted(path for path in (tree/'lib').rglob('*') if path.is_file())])
+    elf_targets = [
+        tree/'bin/dna-wayland',
+        tree/'bin/dna-x11',
+        tree/'bin/dna-language',
+        *sorted(path for path in (tree/'lib').rglob('*') if path.is_file()),
+        *(sorted((tree/'share/dna/languages').rglob('*.so')) if (tree/'share/dna/languages').is_dir() else []),
+    ]
+    symbols=''.join(subprocess.check_output(['readelf','--version-info',str(binary)],text=True) for binary in elf_targets)
     glibc=max(set(re.findall(r'GLIBC_([0-9]+(?:\.[0-9]+)+)',symbols)),key=lambda v:tuple(map(int,v.split('.'))))
-    metadata={'dna':VERSION,'minimum_glibc':glibc,'format':1,'target':'linux-x86_64','dyn':subprocess.check_output([os.environ.get('DYN','dyn'),'--version'],text=True).strip(),'libraries':inventory,'runtime_requirements':['glibc compatible with this build','installed monospace font','Linux desktop display/backend and graphics-driver libraries'],'scope':'Local preview; no publication performed.'}
+    metadata={'dna':VERSION,'minimum_glibc':glibc,'format':1,'target':'linux-x86_64','dyn':subprocess.check_output([os.environ.get('DYN','dyn'),'--version'],text=True).strip(),'bundled_grammars':bundled_grammars,'libraries':inventory,'runtime_requirements':['glibc compatible with this build','installed monospace font','Linux desktop display/backend and graphics-driver libraries'],'scope':'Local preview; no publication performed.'}
     (tree/'build-info.json').write_text(json.dumps(metadata,indent=2,sort_keys=True)+'\n')
     records=[]
     for path in sorted(tree.rglob('*')):

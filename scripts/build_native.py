@@ -60,6 +60,8 @@ def build():
     (output/'deps').mkdir(exist_ok=True)
     install=output/'deps/install'
     if not install.exists(): install.symlink_to(ROOT/'build/deps/install',target_is_directory=True)
+    kit_link=output/'deps/kit'
+    if not kit_link.exists(): kit_link.symlink_to(ROOT/'deps/kit',target_is_directory=True)
     bridge=output/'bridge'
     stage=output/'editor'
     for folder in (bridge,stage):

@@ -18,7 +18,7 @@ newer**, e.g. Ubuntu 24.04, Debian 13, Fedora 39+, Arch), **macOS ARM64**, and
 desktop graphics libraries.
 
 ```sh
-mise use -g 'github:17robots/dna[prerelease=true,strip_components=1,bin_path=.]@0.1.0-preview.62'
+mise use -g 'github:17robots/dna[prerelease=true,strip_components=1,bin_path=.]@0.1.0-preview.63'
 dna path/to/file.dyn
 dna path/to/file.dyn:42 other.dyn
 dna path/to/project

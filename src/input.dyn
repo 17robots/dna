@@ -157,6 +157,11 @@ fn text_input(app: *App, text: []const u8) {
     return
   }
   edit_target := active_target(app)
+  if !edit_target.explorer && app.prompt_state.panel == .None && app.documents.count > 0 && app.documents.slots[app.documents.active].read_only {
+    app.view.insert = false
+    status_note(app, "Buffer is read-only")
+    return
+  }
   if (app.prompt_state.panel == .None || completion_visible(app) || edit_target.explorer) && edit_target.insert.* && app.config.vim_keys && edit_target.vim.replacing {
     vim_replace_text(app, text)
     return
@@ -264,6 +269,7 @@ fn paste_input(app: *App, text: []const u8) {
     text_input(app, text)
     return
   }
+  if active_buffer_read_only(app) { return }
   if text.len > buffer.Capacity {
     notice(app, "Paste exceeds document capacity.")
     return
@@ -283,6 +289,10 @@ fn paste_input(app: *App, text: []const u8) {
   buffer.checkpoint(doc)
 }
 fn clipboard_paste(app: *App) {
+  if !active_target(app).explorer && active_buffer_read_only(app) {
+    status_note(app, "Buffer is read-only")
+    return
+  }
   incoming := platform.clipboard_get()
   if incoming == nil {
     status_error(app, "Clipboard unavailable.")
@@ -433,7 +443,10 @@ fn key_control_dispatch(app: *App, typography: *Typography, key: u32, shift: boo
       }
     }
     KeyS => {
-      if !app.view.insert {
+      if app.view.insert {
+        buffer.checkpoint(doc)
+        run_command(app, typography, .Write)
+      } else {
         jump_push(app)
         status_note(app, "Saved the selection to the jump list")
       }
@@ -446,17 +459,35 @@ fn key_control_dispatch(app: *App, typography: *Typography, key: u32, shift: boo
     KeyP => { panel(app, .Commands) }
     KeyF => { run_command(app, typography, .Search) }
     KeyE => { run_command(app, typography, .Explorer) }
-    KeyQ => { run_command(app, typography, .QuitAll) }
+    KeyQ => {
+      if !app.view.insert {
+        run_command(app, typography, .QuitAll)
+      }
+    }
     KeyZ => {
+      if active_buffer_read_only(app) {
+        status_note(app, "Buffer is read-only")
+        return
+      }
       if shift {
         buffer.redo(doc)
       } else {
         buffer.undo(doc)
       }
     }
-    KeyY => { buffer.redo(doc) }
+    KeyY => {
+      if active_buffer_read_only(app) {
+        status_note(app, "Buffer is read-only")
+        return
+      }
+      buffer.redo(doc)
+    }
     KeyA => {
       if !app.view.insert {
+        if active_buffer_read_only(app) {
+          status_note(app, "Buffer is read-only")
+          return
+        }
         amount := app.input_state.repeat_count
         if amount == 0 {
           amount = 1
@@ -468,7 +499,31 @@ fn key_control_dispatch(app: *App, typography: *Typography, key: u32, shift: boo
         doc.cursor = doc.length
       }
     }
-    KeyC => { _ = clipboard_copy(app) }
+    KeyX => {
+      if !app.view.insert {
+        if active_buffer_read_only(app) {
+          status_note(app, "Buffer is read-only")
+          return
+        }
+        amount := app.input_state.repeat_count
+        if amount == 0 {
+          amount = 1
+        }
+        app.input_state.repeat_count = 0
+        increment_selections(app, amount, true)
+      }
+    }
+    KeyC => {
+      if !app.view.insert && !app.config.vim_keys {
+        if active_buffer_read_only(app) {
+          status_note(app, "Buffer is read-only")
+          return
+        }
+        run_command(app, typography, .ToggleComment)
+      } else {
+        _ = clipboard_copy(app)
+      }
+    }
     KeyV => { clipboard_paste(app) }
     KeyEquals, KeyPlus => { run_command(app, typography, .ZoomIn) }
     KeyMinus => { run_command(app, typography, .ZoomOut) }
@@ -484,6 +539,65 @@ fn key_control_dispatch(app: *App, typography: *Typography, key: u32, shift: boo
         doc.anchor = doc.cursor
       }
     }
+    _ => {}
+  }
+}
+fn key_super_dispatch(app: *App, typography: *Typography, key: u32, shift: bool) {
+  doc := app.documents.current
+  case key {
+    KeyC => { _ = clipboard_copy(app) }
+    KeyV => { clipboard_paste(app) }
+    KeyX => {
+      if active_buffer_read_only(app) {
+        status_note(app, "Buffer is read-only")
+        return
+      }
+      if doc != nil && doc.anchor != doc.cursor {
+        if clipboard_copy(app) {
+          buffer.checkpoint(doc)
+          _ = buffer.replace_all(doc, "")
+          buffer.checkpoint(doc)
+        }
+      }
+    }
+    KeyZ => {
+      if active_buffer_read_only(app) {
+        status_note(app, "Buffer is read-only")
+        return
+      }
+      if doc != nil {
+        if shift {
+          buffer.redo(doc)
+        } else {
+          buffer.undo(doc)
+        }
+      }
+    }
+    KeyS => {
+      if doc != nil {
+        buffer.checkpoint(doc)
+      }
+      run_command(app, typography, .Write)
+    }
+    KeyQ => { run_command(app, typography, .QuitAll) }
+    KeyW => { request_buffer_close(app) }
+    KeyP => {
+      if shift {
+        panel(app, .Commands)
+      } else {
+        run_command(app, typography, .OpenFile)
+      }
+    }
+    KeyF => { run_command(app, typography, .Search) }
+    KeyA => {
+      if doc != nil {
+        doc.anchor = 0
+        doc.cursor = doc.length
+      }
+    }
+    KeyEquals, KeyPlus => { run_command(app, typography, .ZoomIn) }
+    KeyMinus => { run_command(app, typography, .ZoomOut) }
+    Key0 => { run_command(app, typography, .ZoomReset) }
     _ => {}
   }
 }
@@ -572,8 +686,39 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
     completion_cancel_refresh(app)
   }
   if dialog_key(app, typography, key, modifiers) { return }
+  if app.context_menu.open {
+    if key == KeyEscape {
+      context_menu_close(app)
+      return
+    }
+    if key == KeyDown || (modifiers == 0 && key == KeyJ) {
+      if app.context_menu.selected + 1 < ContextMenuCount {
+        app.context_menu.selected += 1
+      }
+      if key == KeyJ {
+        app.binding_state.swallow = key
+      }
+      app.ui.redraw = true
+      return
+    }
+    if key == KeyUp || (modifiers == 0 && key == KeyK) {
+      if app.context_menu.selected > 0 {
+        app.context_menu.selected -= 1
+      }
+      if key == KeyK {
+        app.binding_state.swallow = key
+      }
+      app.ui.redraw = true
+      return
+    }
+    if key == KeyReturn {
+      context_menu_run(app, typography, app.context_menu.selected)
+      return
+    }
+    context_menu_close(app)
+  }
   // Macros only replay editing in text buffers, never in terminals.
-  if !app.config.vim_keys && app.prompt_state.panel == .None && terminal_target(app) == nil && !app.view.insert && app.input_state.pending == 0 && !app.register_state.pending && key == KeyQ && (modifiers & ModCtrlAlt) == 0 {
+  if !app.config.vim_keys && app.prompt_state.panel == .None && terminal_target(app) == nil && !app.view.insert && app.input_state.pending == 0 && !app.register_state.pending && key == KeyQ && (modifiers & ModCtrlAltSuper) == 0 {
     if (modifiers & ModShift) != 0 {
       macro_toggle(app)
     } else {
@@ -604,7 +749,7 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
       snippet_doc.anchor = saved_anchor
       snippet_doc.cursor = saved_cursor
     }
-    if key == KeyEscape || key >= 1073741881 || (modifiers & ModCtrlAlt) != 0 {
+    if key == KeyEscape || key >= 1073741881 || (modifiers & ModCtrlAltSuper) != 0 {
       app.lsp.snippet.active = false
       app.documents.current.secondary.count = 0
     }
@@ -669,12 +814,12 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
     completion_refilter(app)
     return
   }
-  printable := key >= KeySpace && key < KeyDelete && (modifiers & ModCtrlAlt) == 0
+  printable := key >= KeySpace && key < KeyDelete && (modifiers & ModCtrlAltSuper) == 0
   if completion_visible(app) && !printable && key != KeyTab && key != KeyEscape && key != KeyReturn && key != KeyDown && key != KeyUp {
     app.prompt_state.panel = .None
     lsp_results_release(app)
   }
-  if overlay_key_early(app, key, modifiers) { return }
+  if overlay_key_early(app, typography, key, modifiers) { return }
   if app.prompt_state.panel == .None && terminal_target(app) == nil && (modifiers & ModCtrl) != 0 && key == KeySpace {
     lsp_request(app, .Completion, "")
     return
@@ -693,8 +838,8 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
     picker_close_selected(app)
     return
   }
-  // In the Vim profile Ctrl-x decrements numbers; :q closes instead.
-  if key == KeyX && (modifiers & ModCtrl) != 0 && ((app.prompt_state.panel == .None && !(app.config.vim_keys && terminal_target(app) == nil)) || app.prompt_state.panel == .Terminal) {
+  // Ctrl-x closes terminal buffers/popups; in document buffers it decrements numbers.
+  if key == KeyX && (modifiers & ModCtrl) != 0 && ((app.prompt_state.panel == .None && terminal_target(app) != nil) || app.prompt_state.panel == .Terminal) {
     if app.prompt_state.panel == .Terminal {
       activate(app, app.terminal_state.slot)
     }
@@ -706,6 +851,37 @@ fn key_dispatch(app: *App, typography: *Typography, key: u32, modifiers: u16) {
   if terminal_input_key(app, key, modifiers) { return }
   shift := (modifiers & ModShift) != 0
   control := (modifiers & ModCtrl) != 0
+  super_mod := (modifiers & ModSuper) != 0
+  if super_mod {
+    if prompting(app) && key == KeyV && (modifiers & ModCtrlAlt) == 0 {
+      prompt_key(app, typography, key, modifiers)
+      return
+    }
+    if app.prompt_state.panel == .None {
+      if (modifiers & ModCtrlAlt) == 0 {
+        key_super_dispatch(app, typography, key, shift)
+      }
+      return
+    }
+    if (modifiers & ModCtrlAlt) == 0 {
+      case key {
+        KeyQ => { run_command(app, typography, .QuitAll) }
+        KeyW => { request_buffer_close(app) }
+        KeyP => {
+          if shift {
+            panel(app, .Commands)
+          } else {
+            run_command(app, typography, .OpenFile)
+          }
+        }
+        KeyEquals, KeyPlus => { run_command(app, typography, .ZoomIn) }
+        KeyMinus => { run_command(app, typography, .ZoomOut) }
+        Key0 => { run_command(app, typography, .ZoomReset) }
+        _ => {}
+      }
+    }
+    return
+  }
   if (app.input_state.pending != 0 || app.register_state.pending) && key != KeyEscape { return }
   if overlay_key_active(app, typography, key, modifiers) { return }
   // Normal-mode document keys go to the active keymap profile first.

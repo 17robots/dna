@@ -1,12 +1,40 @@
 use "core/io"
+use "core/strings"
+use kit "../deps/kit"
 use "std/console"
 
-const DnaVersion: []const u8 = "0.1.0-preview.62"
+const DnaVersion: []const u8 = "0.1.0-preview.63"
 
 // Printed by --help; keep in step with README "Install" / launch examples.
-const DnaUsage: str = "Usage: dna [--gui | --tui] [--] [FILE[:LINE[:COL]]... | DIRECTORY]\n       dna <schemas | self-update | update | version | help> [ARGS]\n\nOpen one or more FILEs (optionally at :LINE or :LINE:COL; nonexistent paths in\nan existing directory open as named empty buffers), or open DIRECTORY as the\nproject and show its explorer. With no target, DNA opens an empty buffer in\nthe current directory.\n\nOptions:\n  --gui          Use the window frontend.\n  --tui          Use the terminal frontend.\n  --init-config  Create a starter ~/.config/dna/config.dcf (never overwrites).\n  --             Treat every later argument as a path.\n  -h, --help     Show this help and exit.\n  --version      Show the version and exit.\n\nSubcommands:\n  schemas        Install embedded DCF schemas and register the $dna prefix.\n  self-update    Check for or install the latest GitHub release (alias: update).\n\nConfiguration: ~/.config/dna/config.dcf or config.toml (or DNA_CONFIG).\nIn the editor, :help lists commands and :keys lists key bindings.\n"
+const DnaUsage: str = "Usage: dna [--gui | --tui] [--no-config] [--] [FILE[:LINE[:COL]]... | DIRECTORY | -]\n       dna <completions | doctor | schemas | self-update | update | version | help> [ARGS]\n\nOpen one or more FILEs (optionally at :LINE or :LINE:COL; nonexistent paths in\nan existing directory open as named empty buffers), read stdin with '-', or open\nDIRECTORY as the project and show its explorer. With no target, DNA opens an\nempty buffer in the current directory.\n\nOptions:\n  --gui            Use the window frontend.\n  --tui            Use the terminal frontend.\n  --init-config    Create a starter ~/.config/dna/config.dcf (never overwrites).\n  --check-config   Validate global and project config files and exit.\n  --no-config      Start with built-in defaults, ignoring config files.\n  --               Treat every later argument as a path.\n  -h, --help       Show this help and exit.\n  -V, --version    Show the version and exit.\n\nSubcommands:\n  completions      Emit shell tab-completion script (bash, zsh, or fish).\n  doctor           Check config, toolchain, schemas, grammars, and environment.\n  schemas          Install embedded DCF schemas and register the $dna prefix.\n  self-update      Check for or install the latest GitHub release (alias: update).\n\nConfiguration: ~/.config/dna/config.dcf or config.toml (or DNA_CONFIG).\nIn the editor, :help lists commands and :keys lists key bindings.\n"
 
-const StarterConfigDcf: []const u8 = "//@schema $dna/config\n// DNA configuration (~/.config/dna/config.dcf)\n\ntheme = charcoal\nfont_size = 16\nline_height = 1.25\nindent_width = 2\nline_numbers = true\nrelative_numbers = true\nhighlight_line = true\n\neditor {\n  padding = 18\n  scroll_margin = 3\n  insert_tabs = false\n}\n\nfiles {\n  reload_config = true\n  close_last_buffer = auto\n  reload_clean = true\n  trim_trailing_whitespace = true\n  format_on_save = false\n}\n\nlsp {\n  default_servers = true\n  automatic_completion = true\n}\n\nmodules {\n  keymap = helix\n  frontend = auto\n}\n"
+const StarterConfigDcf: []const u8 = "//@schema $dna/config\n// DNA configuration (~/.config/dna/config.dcf)\n\ntheme = charcoal\nfont_size = 16\nline_height = 1.25\nindent_width = 2\nline_numbers = true\nrelative_numbers = true\nhighlight_line = true\nauto_pairs = true\n\neditor {\n  padding = 18\n  scroll_margin = 3\n  insert_tabs = false\n  buffer_bar = auto\n}\n\nfiles {\n  reload_config = true\n  close_last_buffer = auto\n  reload_clean = true\n  trim_trailing_whitespace = true\n  format_on_save = false\n}\n\nlsp {\n  default_servers = true\n  automatic_completion = true\n}\n\nmodules {\n  keymap = helix\n  frontend = auto\n}\n"
+
+fn cli_resolve_config_path(output: []u8) usize {
+  storage: [4096]u8
+  configured := host.environment("DNA_CONFIG", storage[..]) catch storage[..0]
+  if configured.len > 0 { return copy_text(output, configured) }
+  used: usize = 0
+  base := host.environment("XDG_CONFIG_HOME", storage[..]) catch storage[..0]
+  if base.len > 0 {
+    used = copy_text(output, base)
+  } else {
+    home := user_home_dir(storage[..])
+    if home.len == 0 { return 0 }
+    used = copy_text(output, home)
+    add_text(output, &used, "/.config")
+  }
+  base_len := used
+  add_text(output, &used, "/dna/config.dcf")
+  dcf_meta := files.metadata(output[..used]) catch .{}
+  if (dcf_meta.mode & 61440) == 32768 { return used }
+  toml_buf: [4096]u8
+  toml_len := copy_text(toml_buf[..], output[..base_len])
+  add_text(toml_buf[..], &toml_len, "/dna/config.toml")
+  toml_meta := files.metadata(toml_buf[..toml_len]) catch .{}
+  if (toml_meta.mode & 61440) == 32768 { return copy_text(output, toml_buf[..toml_len]) }
+  return used
+}
 
 fn cli_init_config() i32 {
   path_buf: [4096]u8
@@ -20,8 +48,9 @@ fn cli_init_config() i32 {
     if base.len > 0 {
       path_len = copy_text(path_buf[..], base)
     } else {
-      home := host.environment("HOME", storage[..]) catch {
-        host.write_error("dna: cannot determine config directory (set HOME, XDG_CONFIG_HOME, or DNA_CONFIG)\n")
+      home := user_home_dir(storage[..])
+      if home.len == 0 {
+        host.write_error("dna: cannot determine config directory (set HOME, USERPROFILE, XDG_CONFIG_HOME, or DNA_CONFIG)\n")
         return 1
       }
       path_len = copy_text(path_buf[..], home)
@@ -63,6 +92,242 @@ fn cli_init_config() i32 {
   return 0
 }
 
+fn cli_validate_config_file(path: str, is_project: bool, parsed: *settings.Settings, global_layer: *settings.Layer, err_out: []u8, err_len: *usize) bool in region {
+  read := fs.read_text_bounded(path, ConfigMaxBytes) catch {
+    err_len.* = copy_text(err_out, "cannot read file (max 256 KiB)")
+    return false
+  }
+  prepared := config_prepare_source(path, read)
+  if !prepared.ok {
+    err_len.* = copy_text(err_out, "line ")
+    add_number(err_out, err_len, prepared.error_line)
+    add_text(err_out, err_len, ": ")
+    add_str(err_out, err_len, prepared_error_reason(&prepared))
+    return false
+  }
+  if is_project {
+    player := settings.Layer{ project: true, trusted: true }
+    player.locks = global_layer.locks
+    player.lock_count = global_layer.lock_count
+    if !settings.parse_layer(prepared.text, parsed, &player) {
+      err_len.* = copy_text(err_out, "line ")
+      add_number(err_out, err_len, parsed.error_line)
+      add_text(err_out, err_len, ": ")
+      add_str(err_out, err_len, settings.error_reason(parsed))
+      return false
+    }
+  } else {
+    if !settings.parse_layer(prepared.text, parsed, global_layer) {
+      err_len.* = copy_text(err_out, "line ")
+      add_number(err_out, err_len, parsed.error_line)
+      add_text(err_out, err_len, ": ")
+      add_str(err_out, err_len, settings.error_reason(parsed))
+      return false
+    }
+  }
+  return true
+}
+
+fn cli_find_cwd_project_config(output: []u8) usize {
+  cwd_buf: [4096]u8
+  cwd_len := host.current_directory(cwd_buf[..])
+  if cwd_len == 0 { return 0 }
+  names: [2]str = ["dna.dcf", "dna.toml"]
+  for name in names {
+    used := copy_text(output, cwd_buf[..cwd_len])
+    if used > 0 && output[used - 1] != '/' && output[used - 1] != '\\' {
+      add_text(output, &used, "/")
+    }
+    add_str(output, &used, name)
+    meta := files.metadata(output[..used]) catch .{}
+    if (meta.mode & 61440) == 32768 { return used }
+  }
+  return 0
+}
+
+fn cli_check_config() i32 {
+  region {
+    parsed := settings.Settings{}
+    settings.defaults(&parsed)
+    global_layer := settings.Layer{}
+    checked_global := false
+    checked_project := false
+    cfg_buf: [4096]u8
+    cfg_len := cli_resolve_config_path(cfg_buf[..])
+    if cfg_len > 0 {
+      cfg_path := #cast(str, cfg_buf[..cfg_len])
+      meta := files.metadata(cfg_buf[..cfg_len]) catch .{}
+      if (meta.mode & 61440) == 32768 {
+        checked_global = true
+        err_buf: [256]u8
+        err_len: usize = 0
+        if !cli_validate_config_file(cfg_path, false, &parsed, &global_layer, err_buf[..], &err_len) {
+          console.eprintln("dna: config error in {} at {}", cfg_path, #cast(str, err_buf[..err_len]))
+          return 1
+        }
+      }
+    }
+    proj_buf: [4096]u8
+    proj_len := cli_find_cwd_project_config(proj_buf[..])
+    if proj_len > 0 {
+      proj_path := #cast(str, proj_buf[..proj_len])
+      checked_project = true
+      err_buf: [256]u8
+      err_len: usize = 0
+      if !cli_validate_config_file(proj_path, true, &parsed, &global_layer, err_buf[..], &err_len) {
+        console.eprintln("dna: project config error in {} at {}", proj_path, #cast(str, err_buf[..err_len]))
+        return 1
+      }
+    }
+    if checked_global && checked_project {
+      console.println("dna: configuration OK ({}, {})", #cast(str, cfg_buf[..cfg_len]), #cast(str, proj_buf[..proj_len]))
+    } else if checked_global {
+      console.println("dna: configuration OK ({})", #cast(str, cfg_buf[..cfg_len]))
+    } else if checked_project {
+      console.println("dna: configuration OK ({})", #cast(str, proj_buf[..proj_len]))
+    } else {
+      console.println("dna: configuration OK (no config file found; using built-in defaults)")
+    }
+  }
+  return 0
+}
+
+fn cli_completions(raw_args: [][]const u8) i32 {
+  region {
+    args := #alloc([]str, raw_args.len)
+    for i in 0..raw_args.len {
+      args[i] = #cast(str, raw_args[i])
+    }
+    doctor_flags: [1]str = ["--json"]
+    schemas_flags: [1]str = ["--dir"]
+    update_flags: [3]str = ["--check", "--version", "--force"]
+    cmds: [7]kit.CompletionCmd = [
+      .{ name: "completions", desc: "Emit shell tab-completion script (bash, zsh, fish)" },
+      .{ name: "doctor", desc: "Check config, toolchain, grammars, and environment", flags: doctor_flags[..] },
+      .{ name: "schemas", desc: "Install embedded DCF schemas and register $dna", flags: schemas_flags[..] },
+      .{ name: "self-update", desc: "Check for or install the latest GitHub release", flags: update_flags[..] },
+      .{ name: "update", desc: "Alias for self-update", flags: update_flags[..] },
+      .{ name: "version", desc: "Print the DNA version" },
+      .{ name: "help", desc: "Show usage help" },
+    ]
+    flags: [9]str = ["--gui", "--tui", "--init-config", "--check-config", "--no-config", "--version", "-V", "--help", "-h"]
+    spec := kit.CompletionSpec{
+      tool: "dna",
+      commands: cmds[..],
+      flags: flags[..],
+    }
+    return kit.run_completions_cmd(&spec, args[..])
+  }
+}
+
+fn cli_doctor(raw_args: [][]const u8) i32 {
+  as_json := false
+  for i in 0..raw_args.len {
+    arg := #cast(str, raw_args[i])
+    if arg == "--json" {
+      as_json = true
+    } else if arg == "-h" || arg == "--help" {
+      console.println("usage: dna doctor [--json]")
+      console.println("  Check DNA configuration, DCF schemas, toolchain, grammars, and frontend environment.")
+      return 0
+    } else {
+      console.eprintln("dna doctor: unknown option '{}'\nTry 'dna doctor --help'.", arg)
+      return 2
+    }
+  }
+  region {
+    checks: [..]kit.DoctorCheck
+
+    // 1. Global config check
+    parsed := settings.Settings{}
+    settings.defaults(&parsed)
+    global_layer := settings.Layer{}
+    cfg_buf: [4096]u8
+    cfg_len := cli_resolve_config_path(cfg_buf[..])
+    if cfg_len > 0 {
+      cfg_path := strings.format("{}", #cast(str, cfg_buf[..cfg_len]))
+      meta := files.metadata(cfg_buf[..cfg_len]) catch .{}
+      if (meta.mode & 61440) == 32768 {
+        err_buf: [256]u8
+        err_len: usize = 0
+        if cli_validate_config_file(cfg_path, false, &parsed, &global_layer, err_buf[..], &err_len) {
+          #push(&checks, kit.DoctorCheck{ name: "config", status: .Ok, detail: cfg_path })
+        } else {
+          detail := strings.format("{} ({})", cfg_path, #cast(str, err_buf[..err_len]))
+          #push(&checks, kit.DoctorCheck{ name: "config", status: .Fail, detail: detail, hint: "fix the config error or run `dna --check-config`" })
+        }
+      } else {
+        #push(&checks, kit.DoctorCheck{ name: "config", status: .Warn, detail: "not found (using built-in defaults)", hint: "run `dna --init-config` to create ~/.config/dna/config.dcf" })
+      }
+    } else {
+      #push(&checks, kit.DoctorCheck{ name: "config", status: .Warn, detail: "cannot determine config path", hint: "set HOME, USERPROFILE, XDG_CONFIG_HOME, or DNA_CONFIG" })
+    }
+
+    // 2. Project config check (if present in cwd)
+    proj_buf: [4096]u8
+    proj_len := cli_find_cwd_project_config(proj_buf[..])
+    if proj_len > 0 {
+      proj_path := strings.format("{}", #cast(str, proj_buf[..proj_len]))
+      err_buf: [256]u8
+      err_len: usize = 0
+      if cli_validate_config_file(proj_path, true, &parsed, &global_layer, err_buf[..], &err_len) {
+        #push(&checks, kit.DoctorCheck{ name: "project config", status: .Ok, detail: proj_path })
+      } else {
+        detail := strings.format("{} ({})", proj_path, #cast(str, err_buf[..err_len]))
+        #push(&checks, kit.DoctorCheck{ name: "project config", status: .Fail, detail: detail, hint: "fix the project config error" })
+      }
+    }
+
+    // 3. DCF schema prefix ($dna)
+    dcf_dir := kit.xdg_config_dir("dcf")
+    #push(&checks, kit.check_dcf_prefix_in(dcf_dir, "dna"))
+
+    // 4. Toolchain binaries (dyn, optional mise)
+    #push(&checks, kit.check_binary_on_path("dyn", false, "install Dyn or run `mise install` for Dyn LSP & formatting"))
+    cwd_buf: [4096]u8
+    cwd_len := host.current_directory(cwd_buf[..])
+    if cwd_len > 0 {
+      mise_cand := strings.format("{}/mise.toml", #cast(str, cwd_buf[..cwd_len]))
+      if fs.exists(mise_cand) {
+        #push(&checks, kit.check_binary_on_path("mise", false, "install mise to use the pinned toolchain in mise.toml"))
+      }
+    }
+
+    // 5. Tree-sitter language grammars directory
+    lang_dir := kit.env_or("DNA_LANGUAGE_DIR", "")
+    if lang_dir.len == 0 {
+      lang_dir = strings.format("{}/languages", kit.xdg_config_dir("dna"))
+    }
+    if fs.exists(lang_dir) {
+      #push(&checks, kit.DoctorCheck{ name: "grammars", status: .Ok, detail: lang_dir })
+    } else {
+      bundled_buf: [4096]u8
+      bundled_len := language_bundled_dir(bundled_buf[..])
+      if bundled_len > 0 && fs.exists(#cast(str, bundled_buf[..bundled_len])) {
+        #push(&checks, kit.DoctorCheck{ name: "grammars", status: .Ok, detail: strings.format("bundled ({})", #cast(str, bundled_buf[..bundled_len])) })
+      } else {
+        #push(&checks, kit.DoctorCheck{ name: "grammars", status: .Warn, detail: strings.format("{} not found", lang_dir), hint: "run :languages or :language-install <lang> inside DNA" })
+      }
+    }
+
+    // 6. Display / frontend environment
+    wayland := kit.env_or("WAYLAND_DISPLAY", "")
+    x11 := kit.env_or("DISPLAY", "")
+    term := kit.env_or("TERM", "")
+    if wayland.len > 0 {
+      #push(&checks, kit.DoctorCheck{ name: "frontend", status: .Ok, detail: strings.format("GUI (Wayland: {}) + TUI (TERM={})", wayland, term) })
+    } else if x11.len > 0 {
+      #push(&checks, kit.DoctorCheck{ name: "frontend", status: .Ok, detail: strings.format("GUI (X11: {}) + TUI (TERM={})", x11, term) })
+    } else if term.len > 0 {
+      #push(&checks, kit.DoctorCheck{ name: "frontend", status: .Ok, detail: strings.format("TUI (TERM={}; no GUI display set)", term) })
+    } else {
+      #push(&checks, kit.DoctorCheck{ name: "frontend", status: .Warn, detail: "no WAYLAND_DISPLAY, DISPLAY, or TERM set", hint: "run inside a desktop session or terminal with `dna --tui`" })
+    }
+
+    return kit.run_doctor_report("dna", #cast(str, DnaVersion), checks[..], as_json)
+  }
+}
+
 // Handle informational commands before allocating editor state or opening
 // files. Returns the exit code, or -1 when the editor should start.
 fn cli_early() i32 {
@@ -72,6 +337,8 @@ fn cli_early() i32 {
     }
     if arguments.len >= 2 {
       case #cast(str, arguments[1]) {
+        "completions" => { return cli_completions(arguments[2..]) }
+        "doctor" => { return cli_doctor(arguments[2..]) }
         "schemas" => { return cli_schemas(arguments[2..]) }
         "self-update", "update" => { return cli_self_update(arguments[2..]) }
         _ => {}
@@ -81,7 +348,7 @@ fn cli_early() i32 {
       argument := #cast(str, arguments[index])
       case argument {
         "--" => { break }
-        "--version" => {
+        "--version", "-V" => {
           console.println("dna {}", #cast(str, DnaVersion))
           return 0
         }
@@ -90,7 +357,8 @@ fn cli_early() i32 {
           return 0
         }
         "--init-config" => { return cli_init_config() }
-        "--tui", "--gui" => {}
+        "--check-config" => { return cli_check_config() }
+        "--tui", "--gui", "--no-config" => {}
         _ => {
           if arguments.len == 2 && argument == "version" {
             console.println("dna {}", #cast(str, DnaVersion))

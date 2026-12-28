@@ -411,6 +411,10 @@ def build(args):
     compiler = dependencies()
     mode = args.mode or ('release' if args.release else 'debug')
     stage = ROOT / ('build/native-windows/editor-' + mode)
+    kit_dest = ROOT / 'build/native-windows/deps/kit'
+    if kit_dest.exists():
+        shutil.rmtree(kit_dest)
+    shutil.copytree(ROOT / 'deps/kit', kit_dest)
     if stage.exists():
         shutil.rmtree(stage)
     shutil.copytree(args.source.resolve(), stage)

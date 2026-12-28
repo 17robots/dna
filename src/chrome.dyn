@@ -222,6 +222,9 @@ fn draw_gutter_ex(doc: *const buffer.Document, typography: *Typography, right: f
   }
 }
 const StatusBase: usize = 1000000
+const StatusInstallSyntax: usize = 900
+const StatusInstallLsp: usize = 901
+const StatusSwitchKeymap: usize = 902
 // One status segment; clickable segments run a command for their pane.
 fn status_segment(app: *App, pane: usize, name: []const u8, text: []const u8, command: usize, flags: u32) {
   ui := &app.ui
@@ -347,19 +350,34 @@ fn draw_status(renderer: rawptr, app: *App, typography: *Typography, width: i32,
   } else {
     status_segment(app, pane, "mode", mode, 0, 0)
   }
+  status_segment(app, pane, "keymap", keymap_name(app), StatusSwitchKeymap, UiMuted)
+  slot := app.documents.slots[app.documents.active]
   path := files.name(app.documents.file)
   leaf := path_leaf_start(path)
   if path.len == 0 {
-    status_file_segment(app, pane, "Untitled")
+    if slot.title_length > 0 {
+      status_file_segment(app, pane, slot.title[..slot.title_length])
+    } else {
+      status_file_segment(app, pane, "Untitled")
+    }
   } else {
     status_file_segment(app, pane, path[leaf..])
   }
+  if slot.read_only {
+    status_segment(app, pane, "ro", "[RO]", 0, UiMuted)
+  }
+  lang := filetype_name(slot)
   kind: [96]u8
   kind_length := copy_text(kind[..], "[")
-  add_text(kind[..], &kind_length, filetype_name(app.documents.slots[app.documents.active]))
-  add_text(kind[..], &kind_length, "]")
-  status_segment(app, pane, "filetype", kind[..kind_length], 54, 0)
-  vcs_diff := app.documents.slots[app.documents.active].git
+  add_text(kind[..], &kind_length, lang)
+  if slot.syntax == nil && slot.syntax_installable && app.config.syntax_enabled {
+    add_text(kind[..], &kind_length, ": +syntax]")
+    status_segment(app, pane, "filetype", kind[..kind_length], StatusInstallSyntax, UiAccent)
+  } else {
+    add_text(kind[..], &kind_length, "]")
+    status_segment(app, pane, "filetype", kind[..kind_length], 54, 0)
+  }
+  vcs_diff := slot.git
   if vcs_diff != nil && vcs_diff.state == .Ready && vcs_diff.branch_length > 0 {
     vcs_label: [40]u8
     vcs_len := copy_text(vcs_label[..], "(")
@@ -377,11 +395,15 @@ fn draw_status(renderer: rawptr, app: *App, typography: *Typography, width: i32,
     add_text(scope_text[..], &scope_len, app.scope_cache.label[..max_scope])
     status_segment(app, pane, "scope", scope_text[..scope_len], command_id(.FileSymbols), UiMuted | UiClip)
   }
-  if app.documents.slots[app.documents.active].disk_changed {
+  if slot.disk_changed {
     status_segment(app, pane, "disk", "[disk changed: :reload]", 86, 0)
   }
-  if app.lsp.failed {
-    status_segment(app, pane, "lsp", "[LSP error: :lsp-log]", 84, 0)
+  case lsp_status_badge(app, slot) {
+    .Error => { status_segment(app, pane, "lsp", "[LSP error: :lsp-log]", 84, UiError) }
+    .Ready => { status_segment(app, pane, "lsp", "LSP", 84, UiMuted) }
+    .Starting => { status_segment(app, pane, "lsp", "LSP…", 84, UiMuted) }
+    .Install => { status_segment(app, pane, "lsp", "[+LSP]", StatusInstallLsp, UiMuted) }
+    .None => {}
   }
   diagnostics := &app.documents.slots[app.documents.active].diagnostics
   now := platform.ticks()
@@ -468,7 +490,7 @@ fn draw_status(renderer: rawptr, app: *App, typography: *Typography, width: i32,
     }
     status_segment(app, pane, "note", status_message_text(app), 0, note_flags)
   } else {
-    status_segment(app, pane, "commands", ": commands", 91, 0)
+    status_segment(app, pane, "commands", "Space menu · : commands", 91, 0)
   }
   if visible_problems > 0 {
     diagnostic_index: usize = 0
@@ -522,7 +544,11 @@ fn draw_buffer_bar(renderer: rawptr, app: *App, typography: *Typography, width: 
     } else {
       full := files.name(&slot.file)
       if full.len == 0 {
-        add_text(label[..], &used, "untitled")
+        if slot.title_length > 0 {
+          add_text(label[..], &used, slot.title[..slot.title_length])
+        } else {
+          add_text(label[..], &used, "untitled")
+        }
       } else {
         slash := full.len
         for slash > 0 && full[slash - 1] != '/' && full[slash - 1] != '\\' {
@@ -561,8 +587,240 @@ fn draw_buffer_bar(renderer: rawptr, app: *App, typography: *Typography, width: 
   ui_render(renderer, ui, typography, width, height)
 }
 
+fn buffer_bar_visible_for(mode: settings.BufferBar, count: usize, tui: bool) bool {
+  if count == 0 { return false }
+  case mode {
+    .True => { return true }
+    .False => { return false }
+    .Auto => { return !tui && count > 1 }
+  }
+}
+
+fn buffer_bar_visible(app: *const App) bool {
+  return buffer_bar_visible_for(app.config.buffer_bar, app.documents.count, platform.tui_active())
+}
+
 fn buffer_bar_click(app: *App, index: usize) {
   if index < app.documents.slots.len && app.documents.slots[index].document != nil {
     activate(app, index)
   }
+}
+
+fn buffer_bar_close(app: *App, index: usize) {
+  if index >= app.documents.slots.len || app.documents.slots[index].document == nil { return }
+  if index != app.documents.active {
+    activate(app, index)
+  }
+  request_buffer_close(app)
+}
+
+const WelcomeBase: usize = 4000000
+const WelcomeActionCount: usize = 8
+
+struct WelcomeAction {
+  key: []const u8,
+  label: []const u8,
+}
+
+fn welcome_action(index: usize) WelcomeAction {
+  actions: []const WelcomeAction = [
+    .{ key: "Space f", label: "Open file" },
+    .{ key: "Space /", label: "Search project" },
+    .{ key: "Space e", label: "File explorer" },
+    .{ key: ":", label: "Command palette" },
+    .{ key: "Space", label: "Leader menu" },
+    .{ key: ":help", label: "Help & keys" },
+    .{ key: ":keymap", label: "Switch Helix/Vim" },
+    .{ key: ":languages", label: "Install syntax & LSP" },
+  ]
+  if index < actions.len { return actions[index] }
+  return .{ key: "", label: "" }
+}
+
+fn welcome_overlay_visible(app: *const App) bool {
+  if app.prompt_state.panel != .None || app.view.insert || app.documents.count != 1 { return false }
+  if app.documents.active >= app.documents.slots.len { return false }
+  slot := app.documents.slots[app.documents.active]
+  if slot.document == nil || slot.terminal.handle != nil { return false }
+  if slot.document.length != 0 || buffer.dirty_cached(slot.document) { return false }
+  return files.name(&slot.file).len == 0 && slot.title_length == 0
+}
+
+fn welcome_overlay_click(app: *App, typography: *Typography, index: usize) {
+  case index {
+    0 => { run_command(app, typography, .OpenFile) }
+    1 => { run_command(app, typography, .GlobalSearch) }
+    2 => { run_command(app, typography, .Explorer) }
+    3 => { panel(app, .Commands) }
+    4 => {
+      app.input_state.leader_explorer = false
+      panel(app, .Leader)
+    }
+    5 => { help_open(app, false) }
+    6 => { palette_prefill(app, "keymap ") }
+    7 => { run_command(app, typography, .ManageLanguages) }
+    _ => {}
+  }
+}
+
+fn draw_welcome_overlay(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32) {
+  if !welcome_overlay_visible(app) { return }
+  status_h: f32 = 0.0
+  if app.view.status_line {
+    status_h = typography.line
+  }
+  usable_h := #cast(f32, height) - status_h
+  usable_w := #cast(f32, width)
+  if usable_w < typography.cell * 32.0 || usable_h < typography.line * 7.0 { return }
+  ui := &app.ui
+  ui_panel_begin(ui, typography)
+  scale := typography.scale
+  pane := typography.current_pane
+  area := app.view.panes[pane].rect
+  columns: usize = 2
+  if usable_w < typography.cell * 72.0 {
+    columns = 1
+  }
+  rows := (WelcomeActionCount + columns - 1) / columns
+  col_w := typography.cell * 34.0
+  box_w := col_w * #cast(f32, columns) + typography.cell * 2.0
+  if box_w > usable_w - typography.cell * 2.0 {
+    box_w = usable_w - typography.cell * 2.0
+  }
+  box_h := typography.line * #cast(f32, rows + 3)
+  if box_h > usable_h - typography.line {
+    box_h = usable_h - typography.line
+  }
+  ox := #cast(f32, area.x) + (usable_w - box_w) * 0.5
+  oy := #cast(f32, area.y) + (usable_h - box_h) * 0.5
+  root := ui_make(ui, ui_hash(0, "welcome"), UiFloating | UiClip)
+  ui.boxes[root].floating[0] = ox
+  ui.boxes[root].floating[1] = oy
+  ui.boxes[root].padding[0] = typography.cell
+  ui_size(ui, root, UiAxisX, .Pixels, box_w / scale, 1.0)
+  ui_size(ui, root, UiAxisY, .Pixels, box_h / scale, 1.0)
+  ui_push(ui, root)
+  title_buf: [96]u8
+  title_len := copy_text(title_buf[..], "DNA (")
+  add_text(title_buf[..], &title_len, keymap_name(app))
+  add_text(title_buf[..], &title_len, ")  —  press i to edit, or pick a starting action")
+  _ = ui_label(ui, "title", title_buf[..title_len], UiMuted)
+  ui_spacer(ui, "gap", typography.line * 0.75)
+  for row in 0..rows {
+    line_box := ui_make(ui, ui_hash_number(ui_key(ui, "row"), row), 0)
+    ui.boxes[line_box].axis = UiAxisX
+    ui_size(ui, line_box, UiAxisX, .Percent, 1.0, 1.0)
+    ui_size(ui, line_box, UiAxisY, .Pixels, typography.line / scale, 1.0)
+    ui_push(ui, line_box)
+    for col in 0..columns {
+      idx := row * columns + col
+      if idx >= WelcomeActionCount { break }
+      item := welcome_action(idx)
+      cell := ui_make(ui, ui_hash_number(ui.boxes[line_box].key, idx), UiClickable | UiHover)
+      ui.boxes[cell].axis = UiAxisX
+      ui.boxes[cell].value = WelcomeBase + idx
+      ui_size(ui, cell, UiAxisX, .Percent, 1.0 / #cast(f32, columns), 1.0)
+      ui_size(ui, cell, UiAxisY, .Percent, 1.0, 1.0)
+      ui_push(ui, cell)
+      key_lbl := ui_label(ui, "key", item.key, UiAccent)
+      ui_size(ui, key_lbl, UiAxisX, .Pixels, typography.cell * 12.0 / scale, 1.0)
+      desc_lbl := ui_label(ui, "label", item.label, UiMuted)
+      ui_size(ui, desc_lbl, UiAxisX, .Percent, 1.0, 0.0)
+      ui_pop(ui)
+      ui_animate(app, cell, false)
+    }
+    ui_pop(ui)
+  }
+  ui_pop(ui)
+  ui_layout(ui)
+  if !platform.viewport(renderer, nil) {
+    #panic("welcome viewport")
+  }
+  ui_render(renderer, ui, typography, area.x + width, area.y + height)
+  if !platform.viewport(renderer, &area) {
+    #panic("welcome viewport restore")
+  }
+}
+
+const ContextMenuBase: usize = 5000000
+const ContextMenuCount: usize = 7
+
+struct ContextMenuState {
+  open: bool,
+  x: f32,
+  y: f32,
+  selected: usize,
+}
+
+fn context_menu_label(index: usize) []const u8 {
+  labels: []const []const u8 = [
+    "Go to Definition",
+    "References",
+    "Hover",
+    "Code Actions",
+    "Format Document",
+    "Copy",
+    "Paste",
+  ]
+  if index < labels.len { return labels[index] }
+  return ""
+}
+
+fn context_menu_open(app: *App, x: f32, y: f32) {
+  app.context_menu = .{ open: true, x: x, y: y, selected: 0 }
+  app.ui.redraw = true
+}
+
+fn context_menu_close(app: *App) {
+  if app.context_menu.open {
+    app.context_menu.open = false
+    app.ui.redraw = true
+  }
+}
+
+fn context_menu_run(app: *App, typography: *Typography, index: usize) {
+  app.context_menu.open = false
+  app.ui.redraw = true
+  case index {
+    0 => { run_command(app, typography, .LspDefinition) }
+    1 => { run_command(app, typography, .LspReferences) }
+    2 => { run_command(app, typography, .LspHover) }
+    3 => { run_command(app, typography, .LspCodeActions) }
+    4 => { run_command(app, typography, .FormatDocument) }
+    5 => { _ = clipboard_copy(app) }
+    6 => { clipboard_paste(app) }
+    _ => {}
+  }
+}
+
+fn draw_context_menu(renderer: rawptr, app: *App, typography: *Typography, width: i32, height: i32, status_height: f32) {
+  if !app.context_menu.open || app.prompt_state.panel != .None { return }
+  ui := &app.ui
+  ui_panel_begin(ui, typography)
+  scale := typography.scale
+  pad_x := 8.0 * scale
+  pad_y := 6.0 * scale
+  menu_w := typography.cell * 22.0 + pad_x * 2.0
+  menu_h := typography.line * #cast(f32, ContextMenuCount) + pad_y * 2.0
+  mx := app.context_menu.x
+  my := app.context_menu.y
+  max_x := #cast(f32, width) - menu_w - 4.0 * scale
+  max_y := #cast(f32, height) - status_height - menu_h - 4.0 * scale
+  if mx > max_x { mx = max_x }
+  if my > max_y { my = max_y }
+  if mx < 4.0 * scale { mx = 4.0 * scale }
+  if my < 4.0 * scale { my = 4.0 * scale }
+  _ = ui_frame(ui, "context menu", .{ x: mx, y: my, width: menu_w, height: menu_h }, pad_x, pad_y, scale)
+  for idx in 0..ContextMenuCount {
+    row := ui_make(ui, ui_hash_number(ui_key(ui, "ctx"), idx), UiClickable | UiHover | UiText)
+    ui_text_set(ui, row, context_menu_label(idx))
+    ui.boxes[row].value = ContextMenuBase + idx
+    ui.boxes[row].padding[0] = typography.cell * 0.5
+    ui_size(ui, row, UiAxisX, .Percent, 1.0, 1.0)
+    ui_size(ui, row, UiAxisY, .Pixels, typography.line / scale, 1.0)
+    ui_animate(app, row, idx == app.context_menu.selected)
+  }
+  ui_pop(ui)
+  ui_layout(ui)
+  ui_render(renderer, ui, typography, width, height)
 }

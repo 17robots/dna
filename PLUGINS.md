@@ -74,9 +74,12 @@ The host sends `{"type":"initialize","version":1}`. Register commands, then repl
 The command appears in the palette prefixed with the plugin name. Configuration
 can bind that same palette command:
 
-```toml
-[keys.space]
-"u" = "uppercase: Uppercase buffer"
+```dcf
+keys {
+  space {
+    u = "uppercase: Uppercase buffer"
+  }
+}
 ```
 
 Invocation includes the current buffer and revision. `text` is present only with

@@ -92,10 +92,15 @@ python3 scripts/build_native.py --mode release --output build/dna-release
 python3 scripts/build_native.py --backend wayland --release
 python3 scripts/build_native.py --backend x11 --release
 python3 scripts/compile.py "$DYN" build examples/plugins/uppercase --release --output examples/plugins/uppercase/uppercase
-python3 scripts/package.py
+if [ "${DNA_BUNDLE_GRAMMARS:-1}" = "0" ]; then
+    python3 scripts/package.py --no-bundle-grammars
+else
+    python3 scripts/package.py --install-core-grammars
+fi
 python3 - <<'EOF'
 import json, tarfile
 with tarfile.open('build/packages/dna-preview-linux-x86_64.tar.gz') as archive:
     info = json.load(archive.extractfile('dna-preview-linux-x86_64/build-info.json'))
 print('minimum glibc:', info['minimum_glibc'])
+print('bundled grammars:', ', '.join(info.get('bundled_grammars', [])) or '(none)')
 EOF

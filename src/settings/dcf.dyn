@@ -12,6 +12,13 @@ pub struct DcfResult {
   ok: bool,
   length: usize,
   error_line: usize,
+  error_reason: [128]u8,
+  error_reason_len: usize,
+}
+
+pub fn dcf_error_reason(r: *const DcfResult) str {
+  if r.error_reason_len > 0 { return #cast(str, r.error_reason[..r.error_reason_len]) }
+  return "syntax error"
 }
 
 pub fn is_dcf_path(path: str) bool {
@@ -67,6 +74,8 @@ struct DcfParser {
   at: usize,
   line: usize,
   error_line: usize,
+  error_reason: [128]u8,
+  error_reason_len: usize,
   emit_root: bool,
   writer: *DcfWriter,
   depth: usize,
@@ -76,11 +85,21 @@ struct DcfParser {
   last_header_len: usize,
 }
 
-fn dcf_fail(p: *DcfParser) bool {
+fn dcf_fail_reason(p: *DcfParser, reason: str) bool {
   if p.error_line == 0 {
     p.error_line = p.line
   }
+  if p.error_reason_len == 0 && reason.len > 0 {
+    n := reason.len
+    if n > p.error_reason.len { n = p.error_reason.len }
+    _ = dcf_slice.copy(p.error_reason[..n], reason[..n])
+    p.error_reason_len = n
+  }
   return false
+}
+
+fn dcf_fail(p: *DcfParser) bool {
+  return dcf_fail_reason(p, "syntax error")
 }
 
 const DcfAlpha: u8 = 1
@@ -230,57 +249,57 @@ fn dcf_read_quoted(p: *DcfParser, out: []u8, out_len: *usize) bool {
       out_len.* = len
       return true
     }
-    if b == '\n' || b == '\r' || b == 0 || (b < 32 && b != '\t') { return dcf_fail(p) }
+    if b == '\n' || b == '\r' || b == 0 || (b < 32 && b != '\t') { return dcf_fail_reason(p, "unclosed string") }
     if b == '\\' {
       p.at += 1
-      if p.at >= p.source.len { return dcf_fail(p) }
+      if p.at >= p.source.len { return dcf_fail_reason(p, "unclosed string") }
       esc := p.source[p.at]
       p.at += 1
       if esc == '"' || esc == '\\' {
-        if len >= out.len { return dcf_fail(p) }
+        if len >= out.len { return dcf_fail_reason(p, "string value too long") }
         out[len] = esc
         len += 1
       } else if esc == 't' {
-        if len >= out.len { return dcf_fail(p) }
+        if len >= out.len { return dcf_fail_reason(p, "string value too long") }
         out[len] = '\t'
         len += 1
       } else if esc == 'n' || esc == 'r' {
         // Line-oriented config values cannot contain raw newlines.
-        return dcf_fail(p)
+        return dcf_fail_reason(p, "newline escape not allowed in config string")
       } else if esc == 'u' {
-        if p.at >= p.source.len || p.source[p.at] != '{' { return dcf_fail(p) }
+        if p.at >= p.source.len || p.source[p.at] != '{' { return dcf_fail_reason(p, "invalid unicode escape") }
         p.at += 1
         cp: u32 = 0
         digits: usize = 0
         for p.at < p.source.len && p.source[p.at] != '}' {
           d := dcf_hex_digit(p.source[p.at])
-          if d < 0 || digits >= 6 { return dcf_fail(p) }
+          if d < 0 || digits >= 6 { return dcf_fail_reason(p, "invalid unicode escape") }
           cp = (cp << 4) | #cast(u32, d)
           digits += 1
           p.at += 1
         }
-        if digits == 0 || p.at >= p.source.len || p.source[p.at] != '}' { return dcf_fail(p) }
+        if digits == 0 || p.at >= p.source.len || p.source[p.at] != '}' { return dcf_fail_reason(p, "invalid unicode escape") }
         p.at += 1
         if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0 || cp == 10 || cp == 13 {
-          return dcf_fail(p)
+          return dcf_fail_reason(p, "invalid unicode code point")
         }
-        if !dcf_append_utf8(out, &len, cp) { return dcf_fail(p) }
+        if !dcf_append_utf8(out, &len, cp) { return dcf_fail_reason(p, "string value too long") }
       } else {
-        return dcf_fail(p)
+        return dcf_fail_reason(p, "invalid escape sequence")
       }
       continue
     }
-    if len >= out.len { return dcf_fail(p) }
+    if len >= out.len { return dcf_fail_reason(p, "string value too long") }
     out[len] = b
     len += 1
     p.at += 1
   }
-  return dcf_fail(p)
+  return dcf_fail_reason(p, "unclosed string")
 }
 
 // Parse a DCF raw string (`...`) into out, returning raw byte length.
 fn dcf_read_raw(p: *DcfParser, out: []u8, out_len: *usize) bool {
-  if p.at >= p.source.len || p.source[p.at] != '`' { return dcf_fail(p) }
+  if p.at >= p.source.len || p.source[p.at] != '`' { return dcf_fail_reason(p, "expected raw string") }
   p.at += 1
   len: usize = 0
   for p.at < p.source.len {
@@ -290,32 +309,33 @@ fn dcf_read_raw(p: *DcfParser, out: []u8, out_len: *usize) bool {
       out_len.* = len
       return true
     }
-    if b == '\n' || b == '\r' || b == 0 { return dcf_fail(p) }
-    if len >= out.len { return dcf_fail(p) }
+    if b == '\n' || b == '\r' || b == 0 { return dcf_fail_reason(p, "unclosed raw string") }
+    if len >= out.len { return dcf_fail_reason(p, "string value too long") }
     out[len] = b
     len += 1
     p.at += 1
   }
-  return dcf_fail(p)
+  return dcf_fail_reason(p, "unclosed raw string")
 }
 
 // Parse a dotted key path, pushing each segment onto p.segments.
 fn dcf_read_key_path(p: *DcfParser) bool {
   for {
-    if p.depth >= 8 || p.at >= p.source.len { return dcf_fail(p) }
+    if p.depth >= 8 { return dcf_fail_reason(p, "block nesting too deep") }
+    if p.at >= p.source.len { return dcf_fail_reason(p, "expected key") }
     slot := p.depth
     seg_len: usize = 0
     if p.source[p.at] == '"' {
-      if !dcf_read_quoted(p, p.segments[slot][..], &seg_len) || seg_len == 0 { return dcf_fail(p) }
+      if !dcf_read_quoted(p, p.segments[slot][..], &seg_len) || seg_len == 0 { return dcf_fail_reason(p, "empty quoted key") }
     } else if dcf_is_key_start(p.source[p.at]) {
       for p.at < p.source.len && dcf_is_key_cont(p.source[p.at]) {
-        if seg_len >= 255 { return dcf_fail(p) }
+        if seg_len >= 255 { return dcf_fail_reason(p, "key name too long") }
         p.segments[slot][seg_len] = p.source[p.at]
         seg_len += 1
         p.at += 1
       }
     } else {
-      return dcf_fail(p)
+      return dcf_fail_reason(p, "expected key name")
     }
     p.seg_lens[slot] = seg_len
     p.depth += 1
@@ -455,35 +475,35 @@ fn dcf_read_number_or_duration(p: *DcfParser, out: []u8, out_len: *usize) bool {
         if int_val % 1000000 != 0 { return dcf_fail(p) }
         ms = int_val / 1000000
       }
-      _ => { return dcf_fail(p) }
+      _ => { return dcf_fail_reason(p, "unknown duration suffix") }
     }
     w := DcfWriter{ output: out }
     dcf_put_u64(&w, ms)
-    if w.overflow { return dcf_fail(p) }
+    if w.overflow { return dcf_fail_reason(p, "number value too long") }
     out_len.* = w.used
     return true
   }
 
-  if !dcf_is_delim(p, p.at) { return dcf_fail(p) }
+  if !dcf_is_delim(p, p.at) { return dcf_fail_reason(p, "invalid number literal") }
   out_len.* = len
   return true
 }
 
 // Parse a DCF string list (`[a, b, ...]`) into TOML string list (`["a", "b"]`).
 fn dcf_read_list(p: *DcfParser, out: []u8, out_len: *usize) bool {
-  if p.at >= p.source.len || p.source[p.at] != '[' { return dcf_fail(p) }
+  if p.at >= p.source.len || p.source[p.at] != '[' { return dcf_fail_reason(p, "expected '['") }
   p.at += 1
   w := DcfWriter{ output: out }
   dcf_put(&w, '[')
   count: usize = 0
   for {
     dcf_skip_ws_and_comments(p)
-    if p.at >= p.source.len { return dcf_fail(p) }
+    if p.at >= p.source.len { return dcf_fail_reason(p, "unclosed list") }
     if p.source[p.at] == ']' {
       p.at += 1
       break
     }
-    if p.source[p.at] == ',' { return dcf_fail(p) }
+    if p.source[p.at] == ',' { return dcf_fail_reason(p, "unexpected ',' in list") }
     if count > 0 {
       dcf_put_slice(&w, ", ")
     }
@@ -628,21 +648,21 @@ fn dcf_parse_body(p: *DcfParser, closing_brace: bool, emitted_any: *bool) bool {
   for {
     dcf_skip_ws_and_comments(p)
     if closing_brace {
-      if p.at >= p.source.len { return dcf_fail(p) }
+      if p.at >= p.source.len { return dcf_fail_reason(p, "unclosed block (missing '}')") }
       if p.source[p.at] == '}' {
         p.at += 1
         return true
       }
     } else {
       if p.at >= p.source.len { return true }
-      if p.source[p.at] == '}' { return dcf_fail(p) }
+      if p.source[p.at] == '}' { return dcf_fail_reason(p, "unexpected '}'") }
     }
-    if p.source[p.at] == ',' { return dcf_fail(p) }
+    if p.source[p.at] == ',' { return dcf_fail_reason(p, "unexpected ','") }
 
     saved_depth := p.depth
     if !dcf_read_key_path(p) { return false }
     dcf_skip_hspace(p)
-    if p.at >= p.source.len { return dcf_fail(p) }
+    if p.at >= p.source.len { return dcf_fail_reason(p, "expected '=' or '{'") }
 
     is_block := false
     if p.source[p.at] == '{' {
@@ -656,7 +676,7 @@ fn dcf_parse_body(p: *DcfParser, closing_brace: bool, emitted_any: *bool) bool {
         p.at += 1
       }
     } else {
-      return dcf_fail(p)
+      return dcf_fail_reason(p, "expected '=' or '{'")
     }
 
     if is_block {
@@ -692,7 +712,7 @@ fn dcf_parse_body(p: *DcfParser, closing_brace: bool, emitted_any: *bool) bool {
         dcf_put_slice(p.writer, " = ")
         dcf_put_slice(p.writer, val_buf[..val_len])
         dcf_put(p.writer, '\n')
-        if p.writer.overflow { return dcf_fail(p) }
+        if p.writer.overflow { return dcf_fail_reason(p, "config exceeds buffer limit") }
       }
     }
     p.depth = saved_depth
@@ -722,7 +742,7 @@ fn dcf_parse_body(p: *DcfParser, closing_brace: bool, emitted_any: *bool) bool {
       } else {
         if p.at >= p.source.len { continue }
       }
-      return dcf_fail(p)
+      return dcf_fail_reason(p, "expected newline or ',' between entries")
     }
   }
 }
@@ -732,10 +752,14 @@ pub fn normalize_dcf(source: str, output: []u8) DcfResult {
   // Pass 1: validate entire DCF document and emit top-level keys first.
   pass1 := DcfParser{ source: source, line: 1, emit_root: true, writer: &writer }
   any1 := false
-  if !dcf_parse_body(&pass1, false, &any1) { return .{ ok: false, error_line: pass1.error_line } }
+  if !dcf_parse_body(&pass1, false, &any1) {
+    return .{ ok: false, error_line: pass1.error_line, error_reason: pass1.error_reason, error_reason_len: pass1.error_reason_len }
+  }
   // Pass 2: emit all sectioned keys and blocks in file order.
   pass2 := DcfParser{ source: source, line: 1, emit_root: false, writer: &writer }
   any2 := false
-  if !dcf_parse_body(&pass2, false, &any2) { return .{ ok: false, error_line: pass2.error_line } }
+  if !dcf_parse_body(&pass2, false, &any2) {
+    return .{ ok: false, error_line: pass2.error_line, error_reason: pass2.error_reason, error_reason_len: pass2.error_reason_len }
+  }
   return .{ ok: true, length: writer.used, error_line: 0 }
 }

@@ -16,13 +16,32 @@ extern fn tty_execv "execv"(path: cstr, arguments: *const cstr) i32
 // thread starts, so every later thread inherits the mask.
 tty_session: terminal_lib.Session
 tty_signals: signal_lib.Watch
+tty_owned_fd: i32 = -1
 
 fn tty_enter_host() bool {
   modes := terminal_lib.Modes{
     alternate_screen: true, hide_cursor: true, bracketed_paste: true,
     mouse: true, mouse_motion: true, kitty_keyboard: true, crash_restore: true,
   }
-  terminal_lib.enter(&tty_session, #cast(isize, tty_input), #cast(isize, tty_output), modes) catch { return false }
+  entered := true
+  terminal_lib.enter(&tty_session, #cast(isize, tty_input), #cast(isize, tty_output), modes) catch { entered = false }
+  if !entered && tty_input == 0 {
+    // When stdin was piped (e.g. `echo hi | dna --tui -`), reopen `/dev/tty` for interactive input.
+    tty_path: []const u8 = "/dev/tty\x00"
+    fd := rec_open(&tty_path[0], 2, 0)
+    if fd >= 0 {
+      ok2 := true
+      terminal_lib.enter(&tty_session, #cast(isize, fd), #cast(isize, tty_output), modes) catch { ok2 = false }
+      if ok2 {
+        tty_input = fd
+        tty_owned_fd = fd
+        entered = true
+      } else {
+        _ = rec_close(fd)
+      }
+    }
+  }
+  if !entered { return false }
   tty_entered()
   if !tty_signals.active {
     tty_signals = signal_lib.watch(signal_lib.Set{ window_change: true, suspend: true, continue: true }) catch signal_lib.Watch{}
@@ -42,6 +61,11 @@ fn tty_leave_host() {
   tty_write_all(&shape[0], shape.len)
   terminal_lib.leave(&tty_session) catch {}
   signal_lib.close(&tty_signals)
+  if tty_owned_fd >= 0 {
+    _ = rec_close(tty_owned_fd)
+    tty_owned_fd = -1
+    tty_input = 0
+  }
 }
 
 fn tty_register_handlers() {

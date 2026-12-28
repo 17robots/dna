@@ -17,6 +17,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+from bundle_grammars import bundle_core_grammars
 OUT = ROOT / 'build/packages'
 DEPS = ROOT / 'build/deps'
 NAME = 'dna-preview-windows-x86_64'
@@ -30,6 +31,9 @@ def sha(path: Path) -> str:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--skip-build', action='store_true')
+    parser.add_argument('--grammars-dir', type=Path, default=None)
+    parser.add_argument('--install-core-grammars', action='store_true')
+    parser.add_argument('--no-bundle-grammars', action='store_true')
     args = parser.parse_args()
     if os.name != 'nt':
         raise SystemExit('package_windows.py requires a Windows host')
@@ -66,6 +70,17 @@ def main():
             shutil.copy2(ROOT / extra, share / extra)
         for doc in ('PLUGINS.md', 'PRERELEASE.md', 'LICENSE'):
             shutil.copy2(ROOT / doc, tree / doc)
+        bundled_grammars = []
+        if not args.no_bundle_grammars:
+            bundled_grammars = bundle_core_grammars(
+                ROOT,
+                DEPS / 'install',
+                share / 'languages',
+                grammars_dir=args.grammars_dir,
+                install_missing=args.install_core_grammars,
+                helper=DEPS / 'install/bin/dna-language.exe',
+                allow_offline=True,
+            )
         (tree / 'README.md').write_text(
             '# DNA Windows preview\n\n'
             'Run `dna.exe [file-or-directory]` from this folder, or add this folder to PATH.\n'
@@ -76,6 +91,7 @@ def main():
         (tree / 'build-info.json').write_text(json.dumps({
             'version': VERSION,
             'platform': 'windows-x86_64',
+            'bundled_grammars': bundled_grammars,
         }, indent=2) + '\n', encoding='utf-8')
 
         sums = []

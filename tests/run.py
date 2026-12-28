@@ -47,6 +47,7 @@ TEST = [
     'tests/json_scratch.py',
     'tests/owned_arena.py',
     'tests/font_startup.py',
+    'tests/bundle_grammars.py',
     'scripts/test.py',
 ]
 # Smoke adds these to TEST.
@@ -98,6 +99,7 @@ CHECKS = [
     'tests/completion_escape.py',
     'tests/completion_window.py',
     'tests/buffer_close.py',
+    'tests/day1_ux.py',
     'tests/presentation_policy.py',
     'tests/status_focus.py',
     'tests/status_file_motion.py',

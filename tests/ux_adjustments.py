@@ -155,14 +155,14 @@ for binary in binaries:
             wait(lambda: 'New file' in screen(), 'Ctrl-w w reached docked tree with multiple splits open')
             session.send(b'\x1b', 0.15)
             # In the focused tree, pressing 'v' on a file opens it in a vertical split;
-            # Space c from the tree closes the tree without closing the open buffer.
+            # Space x from the tree closes the tree without closing the open buffer.
             session.send(b'j', 0.1)
             session.send(b'v', 0.3)
             wait(lambda: 'NORMAL' in screen(), 'v opened tree file in vertical split')
             session.send(b' E', 0.2)
-            session.send(b' c', 0.2)
-            wait(lambda: 'NORMAL' in screen(), 'Space c closed tree without exiting editor')
-            print(f'PASS tree focus, multi-pane window hop, resize/swap, buffer bar, Alt-v split, v-split, Space c, rename, and format_on_save ({binary.name})', flush=True)
+            session.send(b' x', 0.2)
+            wait(lambda: 'NORMAL' in screen(), 'Space x closed tree without exiting editor')
+            print(f'PASS tree focus, multi-pane window hop, resize/swap, buffer bar, Alt-v split, v-split, Space x, rename, and format_on_save ({binary.name})', flush=True)
         finally:
             session.close()
 
@@ -357,7 +357,7 @@ for binary in binaries:
         (pkg / 'secret.tmp').write_text('NESTED_IGNORED\n')
         (pkg / 'sub' / 'deep_skip.txt').write_text('GLOBSTAR_IGNORED\n')
         cfg = directory / 'config.dcf'
-        cfg.write_text('reduced_motion = true\nautomatic_completion = false\nreload_config = false\nfiles {\n  trim_trailing_whitespace = true\n}\n')
+        cfg.write_text('reduced_motion = true\nautomatic_completion = false\nreload_config = false\nindent_width = 4\nauto_pairs = false\nfiles {\n  trim_trailing_whitespace = true\n}\n')
         new_file = project / 'brand_new.txt'
         session, screen, wait = run_pty(
             binary,

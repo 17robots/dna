@@ -1,3 +1,23 @@
+# DNA 0.1.0-preview.63
+
+Experimental preview built with the published Dyn **0.1.0-preview.100** compiler,
+SDK and runtime (`dna --version` reports `dna 0.1.0-preview.63`). Linux packages
+continue to target glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 40 and Arch),
+alongside macOS ARM64 and Windows x64 release bundles.
+
+## Since preview 62
+
+- **Day-1 UX, onboarding, and CLI ergonomics:**
+  - Added welcome overlay, improved chrome/mouse/picker/settings-view UX, and day-1 UX smoke coverage (`tests/day1_ux.py`).
+  - Added `dna doctor`, `dna completions <bash|zsh|fish>`, and `--check-config` CLI commands.
+  - Added optional pre-compiled Tree-sitter core grammar bundling (`scripts/bundle_grammars.py`) across Linux, macOS, and Windows packaging workflows, plus `deck.dcf` task recipes.
+- **Dyn 0.1.0-preview.100 & `kit v0.11.17` upgrade:**
+  - Updated pinned Dyn SDK to `0.1.0-preview.100` (`mise.toml`, `.github/workflows/site.yml`) and `kit` to `v0.11.17` (`dyn.dcf`, `dyn.lock`).
+
+## Verification
+
+- `dyn fmt --check` (all `.dyn` directories), `dyn vet src`, `dyn vet site`, `dyn check src`, `dyn check site`, `scripts/platform_api.py`, `scripts/check_targets.py` (all 12 targets), `tests/run.py test`, `tests/day1_ux.py`, `tests/bundle_grammars.py`, `tests/version.py`, and `tests/site.py`: pass with Dyn `0.1.0-preview.100`.
+
 # DNA 0.1.0-preview.62
 
 Experimental preview built with the published Dyn **0.1.0-preview.98** compiler,

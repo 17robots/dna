@@ -70,7 +70,7 @@ start, so they can respond only with a message.
 | changes | `c` | `change_selection` | responds |
 | changes | `<A-c>` | `change_selection_noyank` | responds |
 | changes | `<C-a>` | `increment` | responds |
-| changes | `<C-x>` | `decrement` | responds (editor exited) |
+| changes | `<C-x>` | `decrement` | responds |
 | changes | `Q` | `record_macro` | responds |
 | changes | `Q l Q q` | `replay_macro` | responds |
 | shell | `\|` | `shell_pipe` | responds |
@@ -104,7 +104,7 @@ start, so they can respond only with a message.
 | selection | `<A-J>` | `join_selections_space` | responds |
 | selection | `% S K` | `keep_selections` | responds |
 | selection | `% S <A-K>` | `remove_selections` | no effect |
-| selection | `<C-c>` | `toggle_comments` | no effect |
+| selection | `<C-c>` | `toggle_comments` | responds |
 | selection | `<A-o>` | `expand_selection` | responds |
 | selection | `<A-o> <A-i>` | `shrink_selection` | no effect |
 | selection | `<A-p>` | `select_prev_sibling` | responds |
@@ -187,9 +187,9 @@ start, so they can respond only with a message.
 | space | `<Space> h` | `select_references_to_symbol_under_cursor` | responds |
 | space | `<Space> '` | `last_picker` | responds |
 | space | `<Space> w` | `window_mode` | responds |
-| space | `<Space> c` | `toggle_comments` | responds (editor exited) |
-| space | `<Space> C` | `toggle_block_comments` | responds (editor exited) |
-| space | `<Space> <A-c>` | `toggle_line_comments` | responds (editor exited) |
+| space | `<Space> c` | `toggle_comments` | responds |
+| space | `<Space> C` | `toggle_block_comments` | no effect |
+| space | `<Space> <A-c>` | `toggle_line_comments` | no effect |
 | space | `y <Space> p` | `paste_clipboard_after` | responds |
 | space | `y <Space> P` | `paste_clipboard_before` | responds |
 | space | `<Space> y` | `yank_to_clipboard` | responds |
@@ -220,7 +220,7 @@ start, so they can respond only with a message.
 | unimpaired | `] <Space>` | `add_newline_below` | responds |
 | unimpaired | `[ <Space>` | `add_newline_above` | responds |
 | insert | `i <C-s>` | `commit_undo_checkpoint` | no effect |
-| insert | `i <C-x>` | `completion` | responds (editor exited) |
+| insert | `i <C-x>` | `completion` | safe (no exit; use `Ctrl-Space` for completion) |
 | insert | `" a y i <C-r> a` | `insert_register` | responds |
 | insert | `i <C-w>` | `delete_word_backward` | responds |
 | insert | `i <A-BS>` | `delete_word_backward` | responds |
@@ -247,7 +247,7 @@ start, so they can respond only with a message.
 | Keys | Why |
 | --- | --- |
 | `=` | Formats the buffer through the active language server (`textDocument/formatting`), falling back to the configured external formatter (`:format`). |
-| `<C-c>` | Intentional difference: Ctrl-C copies in DNA. Use `:comment` or `Space c` to toggle comments. |
+| `<C-c>` | In Helix normal mode `Ctrl-C`, `Space c`, and `gc` toggle comments; in insert mode `Ctrl-C` copies to the clipboard. |
 | `i <C-s>` | Works, with nothing to see: it closes the current undo step. |
 | `*`, `<A-*>` | Work, with nothing to see: they set the search pattern for `n` / `N` (the `* n` row responds). |
 | `<A-o> <A-i>` | Needs a grammar; this run installs none (`<A-o>` alone reports that). |

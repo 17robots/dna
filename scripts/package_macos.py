@@ -18,6 +18,8 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from bundle_grammars import bundle_core_grammars
 OUT = ROOT / 'build/packages'
 DEPS = ROOT / 'build/deps'
 PREFIX = DEPS / 'install'
@@ -66,6 +68,9 @@ def resolve_dylib(dep: str, search_dirs: list[Path]) -> Path | None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--skip-build', action='store_true')
+    parser.add_argument('--grammars-dir', type=Path, default=None)
+    parser.add_argument('--install-core-grammars', action='store_true')
+    parser.add_argument('--no-bundle-grammars', action='store_true')
     args = parser.parse_args()
     if sys.platform != 'darwin':
         raise SystemExit('package_macos.py requires a macOS host')
@@ -105,6 +110,17 @@ def main():
             shutil.copy2(ROOT / extra, tree / 'share/dna' / extra)
         for doc in ('PLUGINS.md', 'PRERELEASE.md', 'LICENSE'):
             shutil.copy2(ROOT / doc, tree / doc)
+        bundled_grammars = []
+        if not args.no_bundle_grammars:
+            bundled_grammars = bundle_core_grammars(
+                ROOT,
+                PREFIX,
+                tree / 'share/dna/languages',
+                grammars_dir=args.grammars_dir,
+                install_missing=args.install_core_grammars,
+                helper=PREFIX / 'bin/dna-language',
+                allow_offline=True,
+            )
 
         # Collect transitive non-system dylibs plus dynamically loaded text providers.
         providers = []
@@ -177,6 +193,11 @@ def main():
                 run(['install_name_tool', '-add_rpath', desired_rpath, image])
             run(['codesign', '--force', '--sign', '-', image])
 
+        # Ad-hoc sign any bundled pre-compiled Tree-sitter parsers.
+        for parser_lib in sorted((tree / 'share/dna/languages').rglob('parser.*')) if (tree / 'share/dna/languages').is_dir() else []:
+            if parser_lib.suffix in ('.so', '.dylib'):
+                run(['codesign', '--force', '--sign', '-', parser_lib])
+
         launcher = tree / 'dna'
         launcher.write_text(
             '#!/bin/sh\n'
@@ -204,6 +225,7 @@ def main():
         (tree / 'build-info.json').write_text(json.dumps({
             'version': VERSION,
             'platform': f'macos-{ARCH}',
+            'bundled_grammars': bundled_grammars,
             'libraries': inventory,
         }, indent=2) + '\n')
 
