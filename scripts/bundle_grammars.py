@@ -31,6 +31,29 @@ CORE_GRAMMARS = (
 )
 
 PARSER_NAMES = ('parser.so', 'parser.dylib', 'parser.dll')
+WINDOWS_POINTER_MAGIC = b'DNA language version 1\n'
+
+
+def _resolve_windows_pointer(candidate: Path) -> Path | None:
+    if not candidate.is_file() or candidate.is_symlink():
+        return None
+    try:
+        raw = candidate.read_bytes()
+    except OSError:
+        return None
+    if not raw.startswith(WINDOWS_POINTER_MAGIC) or len(raw) > 8192:
+        return None
+    target_text = raw[len(WINDOWS_POINTER_MAGIC):].decode('utf-8', errors='strict').strip()
+    if not target_text or '\n' in target_text or '\r' in target_text:
+        return None
+    parent_resolved = candidate.parent.resolve()
+    target = Path(target_text)
+    if not target.is_absolute():
+        target = parent_resolved / target
+    target_resolved = target.resolve()
+    if target_resolved == parent_resolved or not target_resolved.is_relative_to(parent_resolved):
+        return None
+    return target_resolved if target_resolved.is_dir() else None
 
 
 def _resolve_current_target(directory: Path, current: Path) -> Path | None:
@@ -45,6 +68,11 @@ def _resolve_current_target(directory: Path, current: Path) -> Path | None:
 
 
 def _has_compiled_grammar(directory: Path) -> bool:
+    if directory.is_file():
+        pointed = _resolve_windows_pointer(directory)
+        if pointed is None:
+            return False
+        directory = pointed
     if not directory.is_dir():
         return False
     if any((directory / name).is_file() for name in PARSER_NAMES) and (directory / 'highlights.scm').is_file():
@@ -70,14 +98,18 @@ def _find_grammar(lang: str, search_dirs: list[Path]) -> Path | None:
 def _copy_grammar(source: Path, dest: Path) -> None:
     if dest.exists():
         shutil.rmtree(dest)
-    # Materialize versioned/symlinked layouts into a clean flat package dir so
-    # archives are portable across POSIX and Windows without dangling symlinks.
-    current = source / 'current'
+    # Materialize versioned/symlinked/Windows-pointer layouts into a clean flat
+    # package dir so archives are portable across POSIX and Windows.
     payload = source
+    if source.is_file():
+        pointed = _resolve_windows_pointer(source)
+        if pointed is not None:
+            payload = pointed
+    current = payload / 'current'
     if current.is_dir():
         payload = current.resolve()
     elif current.is_file():
-        pointed = _resolve_current_target(source, current)
+        pointed = _resolve_current_target(payload, current)
         if pointed is not None:
             payload = pointed
     shutil.copytree(payload, dest, symlinks=False, ignore=shutil.ignore_patterns('*.dyncache*', '__pycache__'))
