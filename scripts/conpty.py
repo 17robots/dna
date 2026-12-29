@@ -10,6 +10,7 @@ import platform
 import struct
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -59,23 +60,38 @@ def _download(url, path, size, digest):
     data = _read_verified(path, size, digest)
     if data is not None:
         return data
-    deadline = time.monotonic() + 90
-    request = urllib.request.Request(url, headers={'User-Agent': 'DNA-native-build'})
-    chunks, total = [], 0
-    with urllib.request.urlopen(request, timeout=30) as response:
-        declared = response.headers.get('Content-Length')
-        if declared is not None and int(declared) != size:
-            raise RuntimeError('Unexpected ConPTY download size: ' + url)
-        while True:
-            if time.monotonic() >= deadline:
-                raise TimeoutError('ConPTY download deadline: ' + url)
-            block = response.read(min(65536, size + 1 - total))
-            if not block:
-                break
-            chunks.append(block)
-            total += len(block)
-            if total > size:
-                raise RuntimeError('ConPTY download exceeds pinned size: ' + url)
+    last_err = None
+    for attempt in range(5):
+        if attempt > 0:
+            time.sleep(min(2 ** attempt, 16))
+        deadline = time.monotonic() + 90
+        request = urllib.request.Request(url, headers={'User-Agent': 'DNA-native-build'})
+        chunks, total = [], 0
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                declared = response.headers.get('Content-Length')
+                if declared is not None and int(declared) != size:
+                    raise RuntimeError('Unexpected ConPTY download size: ' + url)
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('ConPTY download deadline: ' + url)
+                    block = response.read(min(65536, size + 1 - total))
+                    if not block:
+                        break
+                    chunks.append(block)
+                    total += len(block)
+                    if total > size:
+                        raise RuntimeError('ConPTY download exceeds pinned size: ' + url)
+            last_err = None
+            break
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code not in (429, 500, 502, 503, 504):
+                raise
+        except (urllib.error.URLError, TimeoutError) as err:
+            last_err = err
+    if last_err is not None:
+        raise last_err
     data = b''.join(chunks)
     if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
         raise RuntimeError('ConPTY download does not match pinned SHA-256: ' + url)
