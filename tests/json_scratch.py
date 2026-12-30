@@ -98,14 +98,14 @@ fn main() {
   if lsp_json_document(encoded[..0], document, 0, document.length).len != 0 { #panic("document JSON empty output") }
   // Past LspParallelEscape the encoder splits across threads; slices meet at
   // arbitrary bytes, so the result must still match the serial encoding.
-  large := #alloc([]u8, 20000003)
+  large := #alloc_many(u8, 20000003)
   pattern: [10]u8 = [97, 98, 34, 92, 10, 9, 1, 195, 169, 122]
   for index in 0..large.len { large[index] = pattern[index % 10] }
   large_document := buffer.allocate()
   defer buffer.release(large_document)
   if !buffer.load(large_document, large) { #panic("large fixture") }
-  parallel := #alloc([]u8, large.len * 6 + 2)
-  serial := #alloc([]u8, large.len * 6 + 2)
+  parallel := #alloc_many(u8, large.len * 6 + 2)
+  serial := #alloc_many(u8, large.len * 6 + 2)
   whole := lsp_json_document(parallel, large_document, 0, large_document.length)
   serial_used: usize = 1
   serial[0] = '"'
@@ -144,7 +144,7 @@ fixture += '''  output: [16]u8
   node := #cast(*json.Value, &node_storage[0])
   node.* = json.Value{ kind: json.Kind.Null }
   before := node_storage
-  if lsp_json_encode(#slice(#cast(*u8, node), #sizeof(json.Value)), node).len != 0 { #panic("node alias accepted") }
+  if lsp_json_encode(#slice(#cast(*u8, node), #typeof(json.Value).size), node).len != 0 { #panic("node alias accepted") }
   for index in 0..before.len { if before[index] != node_storage[index] { #panic("node alias changed metadata") } }
   }
 }

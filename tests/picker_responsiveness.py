@@ -14,7 +14,7 @@ use fuzzy "core/text/fuzzy"
 use "./buffer"
 use platform "./platform"
 struct RegionSlab { mem: region }
-fn slab_release(slab: *RegionSlab) { dropped := #take(&slab.mem); _ = dropped }
+fn slab_release(slab: *RegionSlab) { _ = #take(&slab.mem) }
 struct Entry {name:[512]u8,length:usize,directory:bool}
 enum Panel {None,Open,SaveAs}
 enum ResourceKind {None,Themes,Layouts,Settings,Recovery,TaskOutput,Languages,VcsStatus,Diagnostics,Jumps}
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix='dna-picker-state-',dir=ROOT/'build') as
  (stage/'platform').mkdir();(stage/'platform/platform.dyn').write_text('pub fn ticks()u64{return 100}\n')
  completion=(source/'completion.dyn').read_text()
  completion=completion[:completion.index('fn complete_path(')]
- start=completion.index('fn expand_home(');end=completion.index('// Bounded, cached',start)
+ start=completion.index('fn user_home_dir(');end=completion.index('// Bounded, cached',start)
  completion=completion[:start]+completion[end:]
  index=(source/'picker_index.dyn').read_text();index=index[index.index('fn picker_index_submit('):]
  helpers=(source/'text_helpers.dyn').read_text();start=helpers.index('fn path_leaf_start(');index+='\n'+helpers[start:helpers.index('\n}\n',start)+3]

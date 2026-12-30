@@ -177,7 +177,7 @@ fn main() {
  gui_free(#cast(rawptr,second_clip))
  native_check(native_gui.clipboards==nil,"clipboard free balances owners")
  region {
-  large:=#alloc([]u8,1200002)
+  large:=#alloc_many(u8,1200002)
   for i in 0..1200001 {large[i]=97}
   large[1200001]=0
   native_check(gui_clipboard_set(&large[0]),"large clipboard offer without truncation")

@@ -147,7 +147,7 @@ fn main(){
  check(!text.selection(handle,0,source.len,capture,&result) && result.count==1)
  // A long selected line walks cells once rather than querying each prefix.
  region {
-  bytes:=#alloc([]u8,20000)
+  bytes:=#alloc_many(u8,20000)
   for i in 0..bytes.len {bytes[i]=97}
   check(text.set(handle,&bytes[0],bytes.len))
   result=Captured{}

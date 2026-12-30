@@ -71,9 +71,9 @@ code += ['int main(void) {']
 checks = []
 for dyn, native, fields in LAYOUTS:
     code.append(f'printf("%zu ", sizeof({native}));')
-    checks.append((f'#sizeof({dyn})', dyn+' size'))
+    checks.append((f'#typeof({dyn}).size', dyn+' size'))
     code.append(f'printf("%zu ", _Alignof({native}));')
-    checks.append((f'#alignof({dyn})', dyn+' alignment'))
+    checks.append((f'#typeof({dyn}).alignment', dyn+' alignment'))
     for item in fields.split():
         native_field, _, dyn_field = item.partition(':')
         dyn_field = dyn_field or native_field

@@ -22,8 +22,7 @@ HEADER='''use buffer "./buffer"
 use host "./host"
 use platform "./platform"
 struct RegionSlab { mem: region }
-fn slab_release(slab: *RegionSlab) { dropped := #take(&slab.mem)
- _ = dropped }
+fn slab_release(slab: *RegionSlab) { _ = #take(&slab.mem) }
 struct LspShadow {snapshot:buffer.TextSnapshot,ready:bool}
 struct LspDocument {shadow:LspShadow,identity:u64,revision:u64,observed:u64,changed:u64,path:[4096]u8}
 struct LanguageServer {documents:[]LspDocument,documents_slab:RegionSlab,allocation_retry_due:u64,ready:bool,dirty_first:*Slot,attach_scan:bool}

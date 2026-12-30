@@ -42,7 +42,7 @@ pub fn environment(name: str) str!io.IoErr in region {
   if mode == 4 {
     return ""
   }
-  value := #alloc([]u8, 3)
+  value := #alloc_many(u8, 3)
   value[0] = 97
   value[1] = 98
   value[2] = 99
@@ -171,7 +171,7 @@ with tempfile.TemporaryDirectory(prefix='dna-host-targets-') as directory:
     stage = Path(directory)
     for module in ('host', 'cstring'):
         shutil.copytree(ROOT / 'src' / module, stage / module)
-    (stage / 'main.dyn').write_text('use host "./host"\nfn main() { storage: [32]u8\n _ = host.environment("PATH", storage[..]) catch storage[..0] }\n')
+    (stage / 'main.dyn').write_text('use host "./host"\nfn main() { storage: [32]u8\n _ = host.environment("PATH", storage[..]) catch {} }\n')
     for target in ('x86_64-macos', 'aarch64-macos', 'x86_64-windows', 'aarch64-windows'):
         subprocess.run([DYN, 'check', str(stage), '--target', target], check=True, timeout=120)
 print('PASS Windows environment preflight, UTF-16 boundaries, diagnostics and bounded borrowed output (mock wrapper; no native Windows runtime)')

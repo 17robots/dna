@@ -53,8 +53,8 @@ fn main() {
   max_width:=host.width
   max_height:=host.height
   check(max_width>0 && max_height>0,"sequence dimensions")
-  pixels:=#alloc([]u8,#cast(usize,max_width)*#cast(usize,max_height)*4)
-  readback:=#alloc([]u8,pixels.len)
+  pixels:=#alloc_many(u8,#cast(usize,max_width)*#cast(usize,max_height)*4)
+  readback:=#alloc_many(u8,pixels.len)
   // A stable background and glyph-like stripes make a lost text row or whole
   // pane visible to the exact comparison. Only a small region changes per frame.
   for y in 0..max_height {

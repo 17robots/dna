@@ -69,10 +69,7 @@ fn main() {
  pointer:=gui_clipboard_get()
  if pointer==nil || window_api.polls!=200 {#panic("slow valid clipboard abandoned")}
  if native_gui.clipboards.bytes[0]!=115 || native_gui.clipboards.bytes[14]!=0 {#panic("clipboard snapshot ownership")}
- {
-  dropped:=#take(&native_gui.clipboards.owner.mem)
-  _=dropped
- }
+ _=#take(&native_gui.clipboards.owner.mem)
  native_gui.clipboards=nil
  window_api.success=false
  if gui_clipboard_get()!=nil {#panic("failed transfer published")}

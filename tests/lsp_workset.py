@@ -30,6 +30,8 @@ parser.add_argument('--baseline',type=Path,help='old language_server.dyn; must f
 args=parser.parse_args()
 with tempfile.TemporaryDirectory(prefix='dna-lsp-workset-') as directory:
     work=Path(directory);stage=work/'editor'
+    shutil.copyfile(ROOT/'dyn.dcf',work/'dyn.dcf')
+    shutil.copytree(ROOT/'deps/kit',work/'deps/kit')
     shutil.copytree(ROOT/'src',stage)
     main=stage/'main.dyn'
     main.write_text(main.read_text().replace('fn main() i32 {','fn unused_editor_entry() i32 {',1)+'\n'+(ROOT/'tests/lsp_workset/main.dyn').read_text())

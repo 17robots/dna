@@ -30,7 +30,7 @@ fn main() {
   record:=InstallWinDirectoryRecord{}
   rename:=InstallWinRename{}
   attributes:=InstallWinAttributes{}
-  if #cast(usize,&record.name[0])-#cast(usize,&record)!=104 || #cast(usize,&rename.name[0])-#cast(usize,&rename)!=20 || #sizeof(InstallWinUnicode)!=16 || #sizeof(InstallWinAttributes)!=48 || #sizeof(InstallWinStatus)!=16 { #panic("native directory ABI layout") }
+  if #cast(usize,&record.name[0])-#cast(usize,&record)!=104 || #cast(usize,&rename.name[0])-#cast(usize,&rename)!=20 || #typeof(InstallWinUnicode).size!=16 || #typeof(InstallWinAttributes).size!=48 || #typeof(InstallWinStatus).size!=16 { #panic("native directory ABI layout") }
   root:[]const u8="parent\0"
   moved:[]const u8="renamed-parent\0"
   leaf:[]const u8="café 日本語.txt\0"

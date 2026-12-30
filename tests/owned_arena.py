@@ -17,11 +17,11 @@ fn cstr_ok(storage: []u8, text: []const u8) bool {
   return true
 }
 fn try_bytes(count: usize) bool in region {
-  _ = #try_alloc([]u8, count) catch { return false }
+  _ = #try_alloc_many(u8, count) catch { return false }
   return true
 }
 fn try_words(count: usize) bool in region {
-  _ = #try_alloc([]u64, count) catch { return false }
+  _ = #try_alloc_many(u64, count) catch { return false }
   return true
 }
 fn main() {
@@ -34,7 +34,7 @@ fn main() {
   in slab {
     check(!try_bytes(#cast(usize, -1)))
     check(!try_bytes(#cast(usize, -1) - 4095))
-    bytes = #try_alloc([]u8, 2500000) catch { #panic("slab allocation") }
+    bytes = #try_alloc_many(u8, 2500000) catch { #panic("slab allocation") }
   }
   bytes[0] = 11
   bytes[2499999] = 99
@@ -47,21 +47,15 @@ fn main() {
   check(bytes[0] == 11 && bytes[2499999] == 99)
   #clear(&slab)
   in slab {
-    again := #try_alloc([]u8, 2500000) catch { #panic("slab reuse") }
+    again := #try_alloc_many(u8, 2500000) catch { #panic("slab reuse") }
     check(again.len == 2500000 && again[0] == 0 && again[2499999] == 0)
   }
   transferred := #take(&slab)
-  {
-    dropped := #take(&slab)
-    _ = dropped
-  }
-  {
-    dropped := #take(&transferred)
-    _ = dropped
-  }
+  _ = #take(&slab)
+  _ = #take(&transferred)
   lazy: region
   in lazy {
-    _ = #alloc([]u8, 32)
+    _ = #alloc_many(u8, 32)
   }
   storage: [5]u8 = [7,7,7,7,7]
   check(!cstr_ok(storage[..], "large") && storage[0] == 7)

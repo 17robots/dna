@@ -34,8 +34,7 @@ use fs "std/fs"
 use platform "./platform"
 struct RegionSlab { mem: region }
 fn slab_release(slab: *RegionSlab) {
-  dropped := #take(&slab.mem)
-  _ = dropped
+  _ = #take(&slab.mem)
 }
 extern fn fill "__memset_chk"(target:*u8,byte:i32,length:usize,room:usize) rawptr
 struct Terminal {handle:rawptr}
@@ -60,6 +59,7 @@ fn check(value:bool) {if !value {#panic("recovery capture safety")}}
 fn pane_init(app:*App) {}
 fn pane_store(app:*App) {}
 fn notice(app:*App,text:[]const u8) {app.notices+=1}
+fn status_error(app:*App,text:[]const u8) {app.logs+=1}
 fn plugin_log(app:*App,text:[]const u8) {app.logs+=1}
 fn recovery_delay(app:*const App) u64 {return 1}
 fn recovery_allowed(app:*App) bool {return true}
@@ -73,7 +73,7 @@ fn recovery_submit(worker:rawptr,bytes:*const u8,length:usize) i32 {
   buf:[]u8
   in box {
    owner=#alloc(RecordOwner)
-   buf=#alloc([]u8,290000000)
+   buf=#alloc_many(u8,290000000)
   }
   owner.mem=#take(&box)
   record_owner=owner
@@ -200,7 +200,7 @@ fn main() {
  check(buffer.equal(buffer.range(restored,middle,middle+3),"XYZ"))
  // New text past the former 256 MiB patch bound still fits one record.
  region {
-  inserted:=#alloc([]u8,280000000)
+  inserted:=#alloc_many(u8,280000000)
   _=fill(&inserted[0],98,inserted.len,inserted.len)
   document.anchor=1000
   document.cursor=1000

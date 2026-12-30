@@ -30,7 +30,7 @@ fn main() {
  first_height:=ttf_font_height(font)
  check(first_height>0)
  check(native_libraries.fonts==1)
- if #sizeof(NativeFont)>16384 {#panic("font metadata startup budget")}
+ if #typeof(NativeFont).size>16384 {#panic("font metadata startup budget")}
  // Verify the real HarfBuzz blob shares the font bytes we retain, rather than
  // silently copying an entire font file again.
  get_face:=#cast(fn(rawptr)rawptr,dynlib.symbol(native_libraries.harfbuzz,"hb_font_get_face") catch nil)
@@ -158,7 +158,7 @@ fn main() {
  check(ttf_substring(text,2,&hit) && hit.y==50 && hit.height==50)
  // A large one-off layout/measurement must not remain as reusable scratch.
  region {
-  large_bytes:=#alloc([]u8,20000)
+  large_bytes:=#alloc_many(u8,20000)
   for index in 0..large_bytes.len {large_bytes[index]=120}
   check(ttf_set(text,&large_bytes[0],large_bytes.len))
   check(ttf_measure(font,&large_bytes[0],large_bytes.len,&a_width,nil))

@@ -118,25 +118,33 @@ def main():
         subprocess.run([sys.executable, str(ROOT / 'scripts/build_native.py'),
                         '--source', str(stage), '--mode', mode,
                         '--output', str(output)], check=True)
-    elif sys.platform == 'win32':
-        from dyn_path import real_dyn
-        from native_windows import dependencies, environment as windows_environment, snapshot_runtime
-        dependencies()
-        subprocess.run([sys.executable, ROOT/'scripts/compile.py', real_dyn(), 'build', stage,
-                        '--'+mode, '--output', output], env=windows_environment(real_dyn()), check=True)
-        snapshot_runtime((deps/'install/lib/dna_native.dll',), output.parent, tools=True)
-    elif sys.platform == 'darwin':
-        from dyn_path import real_dyn
-        from native_macos import linker_environment
-        environment, links = linker_environment(real_dyn())
-        subprocess.run([sys.executable, ROOT/'scripts/compile.py', real_dyn(), 'build', stage,
-                        '--'+mode, '--output', output, *links], env=environment, check=True)
     else:
-        environment = dict(os.environ, DYN_LIBRARY_PATH=str(deps / 'tui-static'))
-        subprocess.run([sys.executable, str(ROOT / 'scripts/compile.py'), os.environ.get('DYN', 'dyn'),
-                        'build', str(stage), f'--{mode}', '--output', str(output),
-                        '--link', f'--version-script={deps / "hide-runtime.map"}'],
-                       check=True, env=environment)
+        kit_link = deps / 'kit'
+        if not kit_link.exists():
+            deps.mkdir(parents=True, exist_ok=True)
+            if sys.platform == 'win32':
+                shutil.copytree(ROOT / 'deps/kit', kit_link)
+            else:
+                kit_link.symlink_to(ROOT / 'deps/kit', target_is_directory=True)
+        if sys.platform == 'win32':
+            from dyn_path import real_dyn
+            from native_windows import dependencies, environment as windows_environment, snapshot_runtime
+            dependencies()
+            subprocess.run([sys.executable, ROOT/'scripts/compile.py', real_dyn(), 'build', stage,
+                            '--'+mode, '--output', output], env=windows_environment(real_dyn()), check=True)
+            snapshot_runtime((deps/'install/lib/dna_native.dll',), output.parent, tools=True)
+        elif sys.platform == 'darwin':
+            from dyn_path import real_dyn
+            from native_macos import linker_environment
+            environment, links = linker_environment(real_dyn())
+            subprocess.run([sys.executable, ROOT/'scripts/compile.py', real_dyn(), 'build', stage,
+                            '--'+mode, '--output', output, *links], env=environment, check=True)
+        else:
+            environment = dict(os.environ, DYN_LIBRARY_PATH=str(deps / 'tui-static'))
+            subprocess.run([sys.executable, str(ROOT / 'scripts/compile.py'), os.environ.get('DYN', 'dyn'),
+                            'build', str(stage), f'--{mode}', '--output', str(output),
+                            '--link', f'--version-script={deps / "hide-runtime.map"}'],
+                           check=True, env=environment)
     print(f'built {output} (profile {name}: ' + '; '.join(f'{slot} {", ".join(chosen[slot])}' for slot in SLOTS) + ')')
 
 

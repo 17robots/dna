@@ -278,7 +278,7 @@ fn capture_frame() {
     buf: []u8
     in box {
       owner = #alloc(NativeOwner)
-      buf = #alloc([]u8, size)
+      buf = #alloc_many(u8, size)
     }
     owner.mem = #take(&box)
     frame_capture.owner = owner

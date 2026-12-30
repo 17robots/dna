@@ -56,7 +56,7 @@ fn native_probe_pixels()[]const u8 {
   buf:[]u8
   in box {
    owner=#alloc(NativeOwner)
-   buf=#alloc([]u8,size)
+   buf=#alloc_many(u8,size)
   }
   owner.mem=#take(&box)
   native_probe_owner=owner

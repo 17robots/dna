@@ -31,7 +31,7 @@ fn dna_watch(fd:i32,writing:i32) { _=fd
   _=writing }
 fn dna_unwatch(fd:i32) { _=fd }
 pub fn test_open(cwd,shell,command:*const u8) rawptr {
-  terminal:=#cast(*Terminal,rec_alloc(1,#sizeof(Terminal)))
+  terminal:=#cast(*Terminal,rec_alloc(1,#typeof(Terminal).size))
   if terminal==nil { return nil }
   terminal.fd = -1
   terminal.input_fd = -1

@@ -166,9 +166,9 @@ fn main() {
  check(renderer!=nil && !native_gui.direct,"software reference")
  region {
  size:=#cast(usize,native_gui.surface.width*native_gui.surface.height)*4
- reference:=#alloc([]u8,size)
- popup_reference:=#alloc([]u8,size)
- actual:=#alloc([]u8,size)
+ reference:=#alloc_many(u8,size)
+ popup_reference:=#alloc_many(u8,size)
+ actual:=#alloc_many(u8,size)
  scene(renderer,0)
  snapshot(reference)
  popup_scene(renderer)
@@ -246,7 +246,7 @@ fn main() {
  // be submitted before their texels are overwritten by the new generation.
  tile_w:=native_gui.gpu.atlas_size
  tile_h:=native_gui.gpu.atlas_size/2
- large:=#alloc([]u8,#cast(usize,tile_w*tile_h))
+ large:=#alloc_many(u8,#cast(usize,tile_w*tile_h))
  clear:=Rect{x:250.0,y:150.0,width:3.0,height:1.0}
  check(gui_color(renderer,0,0,0,255) && gui_fill(renderer,&clear),"rollover background")
  check(gui_scale(renderer,1.0/#cast(f32,tile_w),1.0/#cast(f32,tile_h)),"rollover scale")

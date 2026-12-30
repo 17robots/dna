@@ -100,8 +100,7 @@ use "./files"
 fn raw_bytes_const(ptr: *const u8, length: usize) []const u8 { return #slice(ptr, length) }
 fn raw_bytes_mut(ptr: *u8, length: usize) []u8 { return #slice(ptr, length) }
 struct RegionSlab { mem: region }
-fn slab_release(slab: *RegionSlab) { dropped := #take(&slab.mem)
- _ = dropped }
+fn slab_release(slab: *RegionSlab) { _ = #take(&slab.mem) }
 #link("c")
 extern fn puts "puts"(message:*const u8) i32
 probe_filetypes:usize=0
@@ -237,9 +236,9 @@ fn probe_number(value:usize) {
 fn main() {
   region {
   app:=#alloc(App)
-  slots:=#alloc([]Slot,80)
-  docs:=#alloc([]buffer.Document,80)
-  pointers:=#alloc([]*Slot,80)
+  slots:=#alloc_many(Slot,80)
+  docs:=#alloc_many(buffer.Document,80)
+  pointers:=#alloc_many(*Slot,80)
   colors: [32]u8
   app.recovery.ready=true
   app.config.syntax_enabled=true

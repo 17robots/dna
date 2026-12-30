@@ -32,7 +32,7 @@ fn dna_unwatch(fd:i32) { _=fd }
 pub fn test_open(command:*const u8, directory:*const u8, shell:i32) rawptr {
   first:=proc_open(command, directory, shell!=0)
   if first.pid==0 { return nil }
-  owned:=#cast(*OwnedProcess, rec_alloc(1, #sizeof(OwnedProcess)))
+  owned:=#cast(*OwnedProcess, rec_alloc(1, #typeof(OwnedProcess).size))
   if owned==nil { proc_close(&first)
     return nil }
   owned.*=proc_take(&first)
@@ -63,7 +63,7 @@ pub fn test_close(pointer:rawptr) {
   rec_free(pointer)
 }
 pub fn test_layout() i32 {
-  if #sizeof(WinProcStartup)!=112 || #sizeof(WinProcLimits)!=144 { return 0 }
+  if #typeof(WinProcStartup).size!=112 || #typeof(WinProcLimits).size!=144 { return 0 }
   return 1
 }
 fn main() {}
